@@ -78,6 +78,12 @@ and reconnect backoff are shared with TCP. Cloudflare Access service-token
 headers are currently supported by the sending shim, not by nodes. For nodes,
 use a direct VPS TLS endpoint or a private route without interactive Access.
 
+Direct WSS clients use Rustls's AWS-LC provider, which offers hybrid
+post-quantum and classical fallback key exchanges. Some public TLS paths reset
+classical-only ClientHellos before the WebSocket upgrade; forcing ring's
+classical-only provider is therefore unsupported. Private TCP routing and hub
+authentication are unchanged.
+
 A home node can also stay on its private hub. Configure only that hub to dial
 the public hub with `HUB_NAME=edger` and
 `HUB_PEERS=hub=wss://hub.yjpark.org`. The private hub authenticates and
