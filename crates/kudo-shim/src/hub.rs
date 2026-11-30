@@ -261,11 +261,12 @@ async fn dial_lane(
 }
 
 /// Open a WebSocket Vox connection, including optional Cloudflare Access credentials.
+// task: 121773a05a00a5f037f3731f80e8aabba984117755de881bb991ae8a6ae2e4e2@d92c085d6cf6ffd6e38d781dff29a438cf90060abb5c77c1ef924d1ffd62e4da
 async fn dial_websocket(
     addr: &str,
     session: Option<&SessionEndpoint>,
 ) -> Result<vox::ConnectionHandle, ShimError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let access = cloudflare_access_from_env().map_err(|detail| ShimError::HubHandshake {
         addr: addr.to_string(),
         detail,
