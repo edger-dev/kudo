@@ -10,7 +10,7 @@
 //! implements: 121ac6ebe48b717b93e775f5a0526076a9230ec0e10e748dbcbaf181bf758120
 //! implements: 1d90deaa708a39eb606d0190ebbbab5169902bb5fb78a8e76acff87904e91414
 //! implements: deda3d32832baaaaeb5814a0f1a859f80451d081d5f8e70d1def0a3d989c9dfe
-//! implements: websocket-client@474e30c5309a55eb09aab1757f4a9c69717004aaabf715b091e989efe2a6e7d9
+//! implements: websocket-client@3ee1906ffeac02f99d525da70f9f890f3ddcf8b9558ba1119eeb983a9a6cba50
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -661,6 +661,22 @@ impl HubClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn websocket_client_offers_hybrid_and_classical_key_exchange() {
+        let _ = dial_websocket("ws://127.0.0.1:1", None).await;
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("dial_websocket installs a crypto provider");
+        let groups: Vec<_> = provider.kx_groups.iter().map(|group| group.name()).collect();
+        assert!(
+            groups.contains(&rustls::NamedGroup::X25519MLKEM768),
+            "WSS must offer a hybrid post-quantum group, got {groups:?}"
+        );
+        assert!(
+            groups.contains(&rustls::NamedGroup::X25519),
+            "WSS must retain a classical fallback, got {groups:?}"
+        );
+    }
 
     #[test]
     fn cloudflare_service_tokens_are_websocket_headers() {
