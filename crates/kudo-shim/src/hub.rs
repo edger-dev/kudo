@@ -668,7 +668,11 @@ mod tests {
         let _ = dial_websocket("ws://127.0.0.1:1", None).await;
         let provider = rustls::crypto::CryptoProvider::get_default()
             .expect("dial_websocket installs a crypto provider");
-        let groups: Vec<_> = provider.kx_groups.iter().map(|group| group.name()).collect();
+        let groups: Vec<_> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
         assert!(
             groups.contains(&rustls::NamedGroup::X25519MLKEM768),
             "WSS must offer a hybrid post-quantum group, got {groups:?}"
