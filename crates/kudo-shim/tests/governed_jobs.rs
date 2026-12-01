@@ -22,7 +22,7 @@ use node::Connectors;
 use node::reconnect::{Backoff, DialOutcome};
 
 use kudo_node::JobConnector;
-use kudo_node::rules::{RulesConnector, RULES_CONNECTOR};
+use kudo_node::rules::{RULES_CONNECTOR, RulesConnector};
 use kudo_shim::hub::HubClient;
 use kudo_shim::jobs::{self, DEFAULT_JOB_CONNECTOR};
 use kudo_shim::route::Target;
