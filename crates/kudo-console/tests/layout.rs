@@ -246,6 +246,21 @@ fn the_stylesheet_drills_only_on_a_narrow_screen() {
     assert!(html.contains("<style"), "the page carries its stylesheet");
 }
 
+/// A drag at the top must scroll the pane, not reload the page: the stylesheet
+/// suppresses the browser's pull-to-refresh and keeps overscroll in the panes.
+#[test]
+fn a_top_drag_does_not_reload_the_page() {
+    let css = kudo_console::style::STYLE;
+    assert!(
+        css.contains("overscroll-behavior-y: none"),
+        "the document must not chain the refresh gesture: {css}"
+    );
+    assert!(
+        css.contains("overscroll-behavior-y: contain"),
+        "the shell and panes must contain overscroll: {css}"
+    );
+}
+
 /// A back control appears once something is selected, and where you are is
 /// named in the top bar.
 #[test]
