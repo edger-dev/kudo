@@ -25,6 +25,7 @@ pub mod jobs;
 pub mod mesh;
 pub mod panes;
 pub mod route;
+pub mod rules;
 pub mod server;
 pub mod session;
 pub mod startup;
