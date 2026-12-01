@@ -1,16 +1,16 @@
 //! The page's live connection: what counts as alive, when to retry, and what
 //! the top bar says.
 //!
-//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e
+//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@3562cfa8de559d6d7780429d903d52034be66082504d3e7e68120ff09bd272c9
 //! implements: 5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c@5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c
 
 use std::time::Duration;
 
 /// How long the server holds one long-poll.
-pub const POLL_HOLD: Duration = Duration::from_secs(25);
+pub const POLL_HOLD: Duration = Duration::from_secs(5);
 
 /// How long the page waits for an answer before it treats the request as dead.
-pub const DEADLINE: Duration = Duration::from_secs(35);
+pub const DEADLINE: Duration = Duration::from_secs(15);
 
 /// The first retry delay, doubled per attempt.
 pub const BACKOFF_MIN: Duration = Duration::from_millis(500);
@@ -252,6 +252,13 @@ mod tests {
 
     fn ms(value: Duration) -> u64 {
         u64::try_from(value.as_millis()).unwrap()
+    }
+
+    #[test]
+    fn the_beat_is_five_seconds_and_the_deadline_fifteen() {
+        assert_eq!(POLL_HOLD, Duration::from_secs(5));
+        assert_eq!(DEADLINE, Duration::from_secs(15));
+        assert!(DEADLINE > POLL_HOLD, "the page outlives one server hold");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //!
 //! implements: c528784984b47760ebd631769b982975d30c7c10de5c2d98733b7a85571b1410@c528784984b47760ebd631769b982975d30c7c10de5c2d98733b7a85571b1410
 //! implements: 2dd989d6ce0f4135c0d8d3ab6e99e065ed03fe3dbf1827d5621d289458cd4351@2dd989d6ce0f4135c0d8d3ab6e99e065ed03fe3dbf1827d5621d289458cd4351
-//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e
+//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@3562cfa8de559d6d7780429d903d52034be66082504d3e7e68120ff09bd272c9
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -58,7 +58,7 @@ const PROBE_MS: u32 = 10_000;
 /// The long-poll's client-side deadline, in milliseconds.
 #[cfg(target_arch = "wasm32")]
 fn deadline_ms() -> u32 {
-    u32::try_from(crate::connection::DEADLINE.as_millis()).unwrap_or(35_000)
+    u32::try_from(crate::connection::DEADLINE.as_millis()).unwrap_or(15_000)
 }
 
 /// The wall clock: sleep and resume move it; timers may not.

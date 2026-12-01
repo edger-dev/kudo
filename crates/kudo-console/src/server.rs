@@ -3,7 +3,7 @@
 //! version the page waits on.
 //!
 //! implements: 03045b42c8f5eb9f6b68ffe4b372e8560b43d4da21c4a77c6ddab998713b7c6d@03045b42c8f5eb9f6b68ffe4b372e8560b43d4da21c4a77c6ddab998713b7c6d
-//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e
+//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@3562cfa8de559d6d7780429d903d52034be66082504d3e7e68120ff09bd272c9
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -448,7 +448,7 @@ pub(crate) async fn wait_version(after: u64) -> u64 {
     if now != after {
         return now;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(25), moved().notified()).await;
+    let _ = tokio::time::timeout(crate::connection::POLL_HOLD, moved().notified()).await;
     VERSION.load(Ordering::Relaxed)
 }
 

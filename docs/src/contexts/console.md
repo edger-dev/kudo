@@ -273,7 +273,7 @@ unreadable — redeploy it.
 ## Live updates
 
 The server subscribes to the hub's `kudo/` events and the page long-polls a
-version they bump, so it re-reads only when something moved (and at least
-every 25 seconds). A hub without the event channel (older than the
-`828a6b0` revision) still serves nodes; the page then refreshes on that
-25-second beat.
+version they bump, so it re-reads when something moved (and at least every
+5 seconds, which is also how quickly a newly waiting approval appears). A hub
+without the event channel (older than the `828a6b0` revision) still serves
+nodes; the page then refreshes on that 5-second beat.
