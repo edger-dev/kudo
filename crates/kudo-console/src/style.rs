@@ -98,6 +98,12 @@ html, body { margin: 0; padding: 0; overscroll-behavior-y: none; }
 }
 .kudo-panes > [data-pane="where"] { max-width: 360px; background: var(--panel); }
 
+.rules { margin: 4px 0 10px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.rule { display: flex; gap: 6px; align-items: baseline; padding: 2px 0; }
+.rule .state { min-width: 42px; font-weight: 600; }
+.rule[data-rule="deny"] .state { color: var(--bad); }
+.rule[data-rule="allow"] .state { color: var(--ok); }
+
 .item { padding: 6px 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; }
 .item:hover { background: var(--hover); }
 .item[data-selected="true"] { border-color: var(--accent); }

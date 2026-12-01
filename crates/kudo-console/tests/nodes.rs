@@ -9,7 +9,7 @@ mod common;
 
 use common::{focused, markup, panes};
 use kudo_console::layout::THREE_PANES;
-use kudo_console::model::{ConsoleData, JobOutput, JobView, NodeJobs};
+use kudo_console::model::{ConsoleData, JobOutput, JobView, NodeJobs, NodeRuleView, NodeRulesView};
 use kudo_console::selection::Selection;
 
 fn job(id: &str, state: &str, tone: &str, argv: &str, live: bool) -> JobView {
@@ -34,6 +34,8 @@ fn data() -> ConsoleData {
                 job("j-1", "done:0", "ok", "df -h", false),
             ],
             error: None,
+            rules: None,
+            rules_error: None,
         }),
         ..ConsoleData::default()
     }
@@ -78,6 +80,64 @@ fn a_node_lists_its_jobs() {
     }
 }
 
+fn rules() -> NodeRulesView {
+    NodeRulesView {
+        allowed_root: "/srv".into(),
+        approval_timeout_s: 1_800,
+        seed_path: Some("/nix/store/seed.styx".into()),
+        standing_path: "/var/lib/kudo-node/standing-rules.styx".into(),
+        rules: vec![
+            NodeRuleView {
+                disposition: "allow".into(),
+                argv: vec!["uptime".into()],
+                sources: vec!["seed".into()],
+            },
+            NodeRuleView {
+                disposition: "deny".into(),
+                argv: vec!["rm".into(), "-rf".into(), "/".into()],
+                sources: vec!["standing".into()],
+            },
+        ],
+    }
+}
+
+/// A node's effective rules are shown with disposition, exact argv and source.
+#[test]
+fn a_node_lists_its_rules() {
+    let mut d = data();
+    if let Some(jobs) = &mut d.jobs {
+        jobs.rules = Some(rules());
+    }
+    let html = render_with(THREE_PANES, d, on_node(None));
+    for text in [
+        "allowed root /srv",
+        "30 min",
+        "seed /nix/store/seed.styx",
+        "standing /var/lib/kudo-node/standing-rules.styx",
+        "uptime",
+        " · seed",
+        "rm -rf /",
+        " · standing",
+        "data-rule=\"deny\"",
+    ] {
+        assert!(html.contains(text), "{text:?} missing from {html}");
+    }
+}
+
+/// A node that cannot answer the rules says so, rather than showing none.
+#[test]
+fn unavailable_rules_say_so() {
+    let mut d = data();
+    if let Some(jobs) = &mut d.jobs {
+        jobs.rules_error = Some("the rules connector is missing".into());
+    }
+    let html = render_with(THREE_PANES, d, on_node(None));
+    assert!(
+        html.contains("rules unavailable: the rules connector is missing"),
+        "{html}"
+    );
+}
+
 /// A node whose jobs could not be read says so, rather than listing none.
 #[test]
 fn an_unreadable_node_says_so() {
@@ -88,6 +148,8 @@ fn an_unreadable_node_says_so() {
                 node: "pc".into(),
                 jobs: vec![],
                 error: Some("the hub did not answer".into()),
+                rules: None,
+                rules_error: None,
             }),
             ..ConsoleData::default()
         },
@@ -102,6 +164,8 @@ fn an_unreadable_node_says_so() {
                 node: "pc".into(),
                 jobs: vec![],
                 error: None,
+                rules: None,
+                rules_error: None,
             }),
             ..ConsoleData::default()
         },

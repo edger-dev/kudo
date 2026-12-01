@@ -216,33 +216,70 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// A node's governed jobs, in words; a node that cannot be read says why.
+/// A node's governed jobs and effective rules, in words; a node that cannot be
+/// read says why.
 // implements: 2d5dba56c923d44ea12676229e18088a19394679ab5dfcbbb25b10b08b438655@2d5dba56c923d44ea12676229e18088a19394679ab5dfcbbb25b10b08b438655
+// implements: 1e1653b56492ba38217e53c4e0ef62a1a9fc9eb5211f5fb62d2314c9915b6c1d@1e1653b56492ba38217e53c4e0ef62a1a9fc9eb5211f5fb62d2314c9915b6c1d
 pub(crate) async fn node_jobs(node: String) -> NodeJobs {
-    let read = async {
-        let hub = hub().await?;
-        let ask = kudo_shim::jobs::list(
-            &hub,
-            kudo_shim::route::Target::node(node.clone()),
-            kudo_shim::jobs::DEFAULT_JOB_CONNECTOR,
-        );
-        match tokio::time::timeout(Duration::from_secs(3), ask).await {
-            Ok(Ok(reply)) => Ok(reply.jobs),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(_) => Err(format!("{node} did not answer")),
+    let hub = match hub().await {
+        Ok(hub) => hub,
+        Err(e) => {
+            return NodeJobs {
+                node,
+                error: Some(e.clone()),
+                rules_error: Some(e),
+                ..NodeJobs::default()
+            };
         }
     };
-    match read.await {
-        Ok(jobs) => NodeJobs {
-            jobs: crate::views::job_views(jobs, now_ms()),
-            node,
-            error: None,
-        },
-        Err(e) => NodeJobs {
-            node,
-            jobs: Vec::new(),
-            error: Some(e),
-        },
+    let jobs_ask = kudo_shim::jobs::list(
+        &hub,
+        kudo_shim::route::Target::node(node.clone()),
+        kudo_shim::jobs::DEFAULT_JOB_CONNECTOR,
+    );
+    let rules_ask = kudo_shim::rules::list(
+        &hub,
+        kudo_shim::route::Target::node(node.clone()),
+        kudo_shim::rules::DEFAULT_RULES_CONNECTOR,
+    );
+    let (jobs, rules) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3), jobs_ask),
+        tokio::time::timeout(Duration::from_secs(3), rules_ask),
+    );
+    let (jobs, error) = match jobs {
+        Ok(Ok(reply)) => (crate::views::job_views(reply.jobs, now_ms()), None),
+        Ok(Err(e)) => (Vec::new(), Some(e.to_string())),
+        Err(_) => (Vec::new(), Some(format!("{node} did not answer"))),
+    };
+    let (rules, rules_error) = match rules {
+        Ok(Ok(reply)) => (Some(rules_view(reply)), None),
+        Ok(Err(e)) => (None, Some(e.to_string())),
+        Err(_) => (None, Some(format!("{node} did not answer"))),
+    };
+    NodeJobs {
+        node,
+        jobs,
+        error,
+        rules,
+        rules_error,
+    }
+}
+
+fn rules_view(reply: kudo_shim::rules::RulesReply) -> crate::model::NodeRulesView {
+    crate::model::NodeRulesView {
+        allowed_root: reply.allowed_root,
+        approval_timeout_s: reply.approval_timeout_s,
+        seed_path: reply.seed_path,
+        standing_path: reply.standing_path,
+        rules: reply
+            .rules
+            .into_iter()
+            .map(|r| crate::model::NodeRuleView {
+                disposition: r.disposition,
+                argv: r.argv,
+                sources: r.sources,
+            })
+            .collect(),
     }
 }
 

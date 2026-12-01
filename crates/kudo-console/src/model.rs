@@ -134,6 +134,30 @@ pub struct NodeJobs {
     pub jobs: Vec<JobView>,
     /// Why the jobs could not be read: then the list is not "none".
     pub error: Option<String>,
+    /// The node's effective job rules, when its rules connector answered.
+    #[serde(default)]
+    pub rules: Option<NodeRulesView>,
+    /// Why the rules could not be read (for example, an older node).
+    #[serde(default)]
+    pub rules_error: Option<String>,
+}
+
+/// A node's effective job rules, as the node answered.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRulesView {
+    pub allowed_root: String,
+    pub approval_timeout_s: u64,
+    pub seed_path: Option<String>,
+    pub standing_path: String,
+    pub rules: Vec<NodeRuleView>,
+}
+
+/// One exact-argv rule in the node view.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRuleView {
+    pub disposition: String,
+    pub argv: Vec<String>,
+    pub sources: Vec<String>,
 }
 
 /// One job on a node, in words.

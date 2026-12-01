@@ -580,6 +580,32 @@ fn JobsPane(data: ConsoleData, selection: Selection) -> Element {
     };
     rsx! {
         h3 { "{node_icon(&node)} {node} · jobs" }
+        if let Some(rules) = &jobs.rules {
+            div { class: "rules",
+                div { class: "muted",
+                    "allowed root {rules.allowed_root} · verdict in {rules.approval_timeout_s.div_ceil(60)} min"
+                }
+                if let Some(seed) = &rules.seed_path {
+                    div { class: "muted", "seed {seed}" }
+                }
+                div { class: "muted", "standing {rules.standing_path}" }
+                if rules.rules.is_empty() {
+                    p { class: "muted", "no rules; every argv waits for a verdict" }
+                }
+                for rule in rules.rules.iter() {
+                    div {
+                        key: "{rule.argv:?}",
+                        class: "rule",
+                        "data-rule": rule.disposition.clone(),
+                        span { class: "state", "{rule.disposition}" }
+                        " {crate::model::argv_text(&rule.argv)}"
+                        span { class: "muted", " · {rule.sources.join(\"+\")}" }
+                    }
+                }
+            }
+        } else if let Some(error) = &jobs.rules_error {
+            p { class: "muted", "rules unavailable: {error}" }
+        }
         if let Some(error) = &jobs.error {
             p { class: "kudo-band", "the jobs on {node} could not be read: {error}" }
         } else if jobs.jobs.is_empty() {

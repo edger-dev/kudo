@@ -19,6 +19,7 @@ are then not offered, or, if a hub address is set but the hub is down, answer
 | `nodes` | What machines and connectors exist. |
 | `job_list` | Every job on a node, with owner, status and port. |
 | `recipes` | A node's own named commands: what each is for, what it runs, where. |
+| `job_rules` | A node's effective job rules: the merged seed and standing allow/deny argvs, each with its exact argv and source. Read-only; a node without the rules connector is named. |
 | `job_read` | A job's findings, through its machine view. **Prefer this.** |
 | `job_screen` | What a redrawing job looks like right now. |
 | `job_tail` | Exact output; pass `next_offset` to resume. |

@@ -270,6 +270,11 @@ Reading a node's jobs needs a node with the moco revision whose listing
 carries each job's argv (`1842948` or later); an older node's jobs show as
 unreadable — redeploy it.
 
+When the node offers its rules connector (`rules-0`), the same view lists its
+effective job rules: the allowed root, the approval timeout, and each seed or
+standing rule's disposition, exact argv and source. A node too old to offer it
+says the rules are unavailable rather than showing an empty list — redeploy it.
+
 ## Live updates
 
 The server subscribes to the hub's `kudo/` events and the page long-polls a
