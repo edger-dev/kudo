@@ -37,6 +37,22 @@ parses lands on the list. Nothing typed ever goes into the URL.
 The theme follows the system unless you pick one: **◐** cycles system → dark →
 light → system, remembered in that browser only.
 
+## Live updates and reconnection
+
+The top bar carries the page's connection state: **live** (a read completed
+recently), **checking** (a resumed page is probing), **reconnecting** with the
+time since the last successful read, or **offline** with that age. The state
+comes from completed reads, not from a request being in flight.
+
+A page never waits forever on its update request. A long-poll that has not
+answered within its deadline is treated as dead and retried with jittered
+backoff (500 ms doubling to 30 s). Sleeping the phone, backgrounding the
+browser, switching networks, or restoring the page abandons the stalled request
+at once and re-reads the console, so approvals and other state that arrived
+while the page was away appear without a reload. While the connection is not
+live the approvals badge reads **stale** rather than a trustworthy zero; the
+last data stays visible, marked.
+
 ## Running it
 
 In the dev shell (`nix develop`), from the repository root:

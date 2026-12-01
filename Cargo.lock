@@ -4151,10 +4151,12 @@ version = "0.1.0"
 dependencies = [
  "dioxus",
  "dioxus-ssr",
+ "futures-channel",
  "futures-util",
  "gloo-timers",
  "hub-protocol",
  "jiff",
+ "js-sys",
  "kudo-context",
  "kudo-intake",
  "kudo-shim",

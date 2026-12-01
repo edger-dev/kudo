@@ -2,6 +2,7 @@
 //! hub — nothing a second face would need lives here.
 //!
 //! implements: d7562b1ac2f15d346f0a98561dc3da3351fabcd807f4ce4bbcd614f2f2a73c1f@9ac5369cd207a2da44b4ac1698c0b6725ef7ab4d94798e3411253a0c60d32c29
+//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e
 
 use dioxus::prelude::*;
 
@@ -40,6 +41,14 @@ pub async fn enqueue(context: String, ask: String) -> Result<String, ServerFnErr
 pub async fn wait_version(after: u64) -> Result<u64, ServerFnError> {
     crate::server::guarded().await?;
     Ok(crate::server::wait_version(after).await)
+}
+
+/// The server's event version now, without waiting or reading the store: the
+/// cheap probe a resumed page makes before it reads.
+#[server]
+pub async fn console_version() -> Result<u64, ServerFnError> {
+    crate::server::guarded().await?;
+    Ok(crate::server::console_version())
 }
 
 /// Start a worker for `context` on `node`, in a pane the console can take

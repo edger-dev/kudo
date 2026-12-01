@@ -3,6 +3,7 @@
 //!
 //! implements: 2dd989d6ce0f4135c0d8d3ab6e99e065ed03fe3dbf1827d5621d289458cd4351@2dd989d6ce0f4135c0d8d3ab6e99e065ed03fe3dbf1827d5621d289458cd4351
 //! implements: 77d223e031a8cefaf954bd0d4708fc301867286d9d92c547811d5335d7caeb90@77d223e031a8cefaf954bd0d4708fc301867286d9d92c547811d5335d7caeb90
+//! implements: 5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c@5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c
 
 /// The stylesheet the shell carries. No component names a colour: each
 /// reads a token, and a theme is a set of tokens.
@@ -75,8 +76,15 @@ html, body { margin: 0; padding: 0; }
 
 .badge { border-radius: 999px; padding: 2px 10px; white-space: nowrap; }
 .badge[data-badge="none"] { color: var(--muted); }
+.badge[data-badge="stale"] { color: var(--warn); border-color: var(--warn); }
 .badge[data-badge="waiting"] { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); font-weight: 600; }
 .badge[data-badge="unknown"] { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
+
+.kudo-top .conn { font-size: 11px; white-space: nowrap; color: var(--muted); }
+.kudo-top .conn[data-conn="live"] { color: var(--ok); }
+.kudo-top .conn[data-conn="checking"],
+.kudo-top .conn[data-conn="reconnecting"] { color: var(--warn); }
+.kudo-top .conn[data-conn="offline"] { color: var(--bad); }
 
 .kudo-panes { flex: 1; display: flex; min-height: 0; }
 .kudo-panes[data-direction="column"] { flex-direction: column; }

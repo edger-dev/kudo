@@ -6,11 +6,13 @@
 //! implements: ed06836e3296e0ea5caad3e2ca7a972c911743ad1a4f87f149c069132dadac35@115b689ab32e5a9a4ace6a21d50e463c4927e1f41c42513e2b0de4a21166cd97
 //! implements: 77d223e031a8cefaf954bd0d4708fc301867286d9d92c547811d5335d7caeb90@77d223e031a8cefaf954bd0d4708fc301867286d9d92c547811d5335d7caeb90
 //! implements: 85f973554ab08ddde3cb91944354db7fb14ff55a0da506daea7c4643c8646339@85f973554ab08ddde3cb91944354db7fb14ff55a0da506daea7c4643c8646339
+//! implements: 5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c@5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c
 
 use dioxus::prelude::*;
 
-use crate::badge::badge;
+use crate::badge::{Badge, badge};
 use crate::confirm::{CONFIRM_MS, kill_text, second_tap, verdict_hint};
+use crate::connection::{ConnectionView, LinkState, age_label};
 use crate::layout::{Direction, Layout, Narrow, PaneKind};
 use crate::model::ConsoleData;
 use crate::selection::{Notice, Outcome, Selection, Tab};
@@ -18,7 +20,11 @@ use crate::theme::Theme;
 
 /// The panes of `layout`, drawn from `data`, under the page's selection.
 #[component]
-pub fn Shell(layout: Layout, data: ConsoleData) -> Element {
+pub fn Shell(
+    layout: Layout,
+    data: ConsoleData,
+    #[props(default)] connection: ConnectionView,
+) -> Element {
     let selection = try_consume_context::<Signal<Selection>>();
     let sel = selection.map(|s| s.read().clone()).unwrap_or_default();
     let theme = try_consume_context::<Signal<Theme>>()
@@ -47,7 +53,7 @@ pub fn Shell(layout: Layout, data: ConsoleData) -> Element {
                 }
             },
             style { dangerous_inner_html: crate::style::STYLE }
-            TopBar { data: data.clone(), selection: sel.clone() }
+            TopBar { data: data.clone(), selection: sel.clone(), connection }
             if let Some(error) = data.error.clone() {
                 div { class: "kudo-band", "{error}" }
             }
@@ -210,11 +216,24 @@ fn crumb(data: &ConsoleData, sel: &Selection) -> String {
 }
 
 #[component]
-fn TopBar(data: ConsoleData, selection: Selection) -> Element {
+fn TopBar(data: ConsoleData, selection: Selection, connection: ConnectionView) -> Element {
     let state = badge(
         data.approvals.len() + data.mcp_approvals.len(),
         data.approvals_unknown.len(),
     );
+    // A stale view never shows a trustworthy zero.
+    let stale = connection.state != LinkState::Live && matches!(state, Badge::None);
+    let label = if stale {
+        "approvals · stale".to_owned()
+    } else {
+        state.label()
+    };
+    let badge_state = if stale { "stale" } else { state.state() };
+    let hint = if stale {
+        "the console is not live; this may be stale"
+    } else {
+        state.hint()
+    };
     let theme = try_consume_context::<Signal<Theme>>();
     let current = theme.map(|t| t()).unwrap_or_default();
     rsx! {
@@ -223,12 +242,13 @@ fn TopBar(data: ConsoleData, selection: Selection) -> Element {
                 button { "data-back": "true", onclick: move |_| step_back(), "‹ back" }
             }
             span { class: "crumb", "data-crumb": "true", "{crumb(&data, &selection)}" }
+            ConnectionIndicator { connection }
             button {
                 class: "badge",
-                "data-badge": state.state(),
-                title: state.hint(),
+                "data-badge": badge_state,
+                title: hint,
                 onclick: move |_| select(|s| s.tray = true),
-                "{state.label()}"
+                "{label}"
             }
             button {
                 class: "theme",
@@ -241,6 +261,29 @@ fn TopBar(data: ConsoleData, selection: Selection) -> Element {
                 },
                 "◐"
             }
+        }
+    }
+}
+
+/// The top bar's connection state: live, checking, reconnecting or offline.
+#[component]
+fn ConnectionIndicator(connection: ConnectionView) -> Element {
+    let age = age_label(connection.age);
+    let (label, title) = match connection.state {
+        LinkState::Live => ("live".to_owned(), "the console is reading live state"),
+        LinkState::Checking => ("checking".to_owned(), "checking the connection"),
+        LinkState::Reconnecting => (
+            format!("reconnecting {age}"),
+            "the connection was lost; retrying",
+        ),
+        LinkState::Offline => (format!("offline {age}"), "the network is away"),
+    };
+    rsx! {
+        span {
+            class: "conn",
+            "data-conn": connection.state.attr(),
+            title,
+            "{label}"
         }
     }
 }

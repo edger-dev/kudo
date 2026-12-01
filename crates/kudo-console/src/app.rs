@@ -4,9 +4,24 @@
 //!
 //! implements: c528784984b47760ebd631769b982975d30c7c10de5c2d98733b7a85571b1410@c528784984b47760ebd631769b982975d30c7c10de5c2d98733b7a85571b1410
 //! implements: 2dd989d6ce0f4135c0d8d3ab6e99e065ed03fe3dbf1827d5621d289458cd4351@2dd989d6ce0f4135c0d8d3ab6e99e065ed03fe3dbf1827d5621d289458cd4351
+//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use dioxus::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
+use std::time::Duration;
+
+#[cfg(target_arch = "wasm32")]
+use futures_util::StreamExt;
+#[cfg(target_arch = "wasm32")]
+use futures_util::future::{Either, select};
+
+#[cfg(target_arch = "wasm32")]
+use crate::connection::Connection;
+use crate::connection::{ConnectionView, Wake};
 use crate::history::{History, Write};
 use crate::layout::{Layout, THREE_PANES};
 use crate::model::{ConsoleData, JobOutput};
@@ -30,6 +45,247 @@ pub(crate) async fn pause(millis: u32) {
     gloo_timers::future::TimeoutFuture::new(millis).await;
     #[cfg(not(target_arch = "wasm32"))]
     let _ = millis;
+}
+
+/// The longest a page waits for a read before it treats the request as dead.
+#[cfg(target_arch = "wasm32")]
+const READ_MS: u32 = 15_000;
+
+/// The longest a resumed page waits for its cheap version probe.
+#[cfg(target_arch = "wasm32")]
+const PROBE_MS: u32 = 10_000;
+
+/// The long-poll's client-side deadline, in milliseconds.
+#[cfg(target_arch = "wasm32")]
+fn deadline_ms() -> u32 {
+    u32::try_from(crate::connection::DEADLINE.as_millis()).unwrap_or(35_000)
+}
+
+/// The wall clock: sleep and resume move it; timers may not.
+#[cfg(target_arch = "wasm32")]
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+/// Sleep for `wait`.
+#[cfg(target_arch = "wasm32")]
+async fn pause_ms(wait: Duration) {
+    pause(u32::try_from(wait.as_millis()).unwrap_or(u32::MAX)).await;
+}
+
+/// How long to wait before the next retry, jittered.
+#[cfg(target_arch = "wasm32")]
+fn retry_wait(connection: &Connection) -> Duration {
+    connection.jittered_backoff(now_ms() as u32)
+}
+
+/// `future`, but a page never waits forever: a read past `READ_MS` is an
+/// error. On the server there is no page and no timeout.
+async fn bounded<T>(
+    future: impl std::future::Future<Output = Result<T, ServerFnError>>,
+) -> Result<T, ServerFnError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let call = Box::pin(future);
+        let timeout = Box::pin(gloo_timers::future::TimeoutFuture::new(READ_MS));
+        match select(call, timeout).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), _)) => Err(ServerFnError::new("the console server did not answer")),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        future.await
+    }
+}
+
+/// What one long-poll beat ended as.
+#[cfg(target_arch = "wasm32")]
+enum Beat {
+    Version(Result<u64, ServerFnError>),
+    Timeout,
+    Wake(Wake),
+    Lost,
+}
+
+/// Wait for the version to move, the deadline, or a wake.
+#[cfg(target_arch = "wasm32")]
+async fn beat(
+    seen: u64,
+    wake: Option<&mut futures_channel::mpsc::UnboundedReceiver<Wake>>,
+) -> Beat {
+    let poll = Box::pin(crate::api::wait_version(seen));
+    match wake {
+        Some(wake) => {
+            let timeout = Box::pin(gloo_timers::future::TimeoutFuture::new(deadline_ms()));
+            let next = Box::pin(wake.next());
+            let either = Box::pin(select(timeout, next));
+            match select(poll, either).await {
+                Either::Left((result, _)) => Beat::Version(result),
+                Either::Right((Either::Left(((), _)), _)) => Beat::Timeout,
+                Either::Right((Either::Right((Some(wake), _)), _)) => Beat::Wake(wake),
+                Either::Right((Either::Right((None, _)), _)) => Beat::Lost,
+            }
+        }
+        None => {
+            let timeout = Box::pin(gloo_timers::future::TimeoutFuture::new(deadline_ms()));
+            match select(poll, timeout).await {
+                Either::Left((result, _)) => Beat::Version(result),
+                Either::Right(((), _)) => Beat::Timeout,
+            }
+        }
+    }
+}
+
+/// The cheap version probe a resumed page makes before it reads the store.
+#[cfg(target_arch = "wasm32")]
+async fn probe() -> Option<u64> {
+    let call = Box::pin(crate::api::console_version());
+    let timeout = Box::pin(gloo_timers::future::TimeoutFuture::new(PROBE_MS));
+    match select(call, timeout).await {
+        Either::Left((Ok(version), _)) => Some(version),
+        _ => None,
+    }
+}
+
+/// Turn the browser's visibility and network events into wakes.
+#[cfg(target_arch = "wasm32")]
+async fn listen(wake_tx: &mut futures_channel::mpsc::UnboundedSender<Wake>) {
+    let mut events = document::eval(
+        r#"
+        const send = (reason) => { try { dioxus.send(reason); } catch (e) {} };
+        document.addEventListener("visibilitychange", () => { if (!document.hidden) send("visible"); });
+        window.addEventListener("focus", () => send("focus"));
+        window.addEventListener("pageshow", () => send("pageshow"));
+        window.addEventListener("online", () => send("online"));
+        window.addEventListener("offline", () => send("offline"));
+        await new Promise(() => {});
+        "#,
+    );
+    while let Ok(reason) = events.recv::<String>().await {
+        let wake = match reason.as_str() {
+            "offline" => Wake::Offline,
+            "online" => Wake::Online,
+            "focus" => Wake::Focus,
+            "pageshow" => Wake::PageShow,
+            _ => Wake::Visible,
+        };
+        let _ = wake_tx.unbounded_send(wake);
+    }
+}
+
+/// Apply a wake to the policy and the top bar.
+#[cfg(target_arch = "wasm32")]
+fn handle_wake(
+    wake: Wake,
+    connection: &mut Connection,
+    mut view: Signal<ConnectionView>,
+    now: u64,
+) {
+    match wake {
+        Wake::Offline => connection.went_offline(),
+        Wake::Online | Wake::Visible | Wake::Focus | Wake::PageShow => {
+            if connection.is_offline() {
+                connection.came_online(now);
+            } else {
+                let _ = connection.woke(now);
+            }
+        }
+    }
+    view.set(connection.view(now));
+}
+
+/// The page's one live loop: probe, long-poll, resync, and back off, with the
+/// deadline and the wake channel able to end any wait.
+#[cfg(target_arch = "wasm32")]
+async fn pulse(
+    wake_rx: Rc<RefCell<Option<futures_channel::mpsc::UnboundedReceiver<Wake>>>>,
+    mut connection: Signal<ConnectionView>,
+    mut tick: Signal<u64>,
+) {
+    let Some(mut wake_rx) = wake_rx.borrow_mut().take() else {
+        return;
+    };
+    let mut conn = Connection::new(now_ms());
+    let mut seen = 0u64;
+    let mut probe_now = false;
+    let mut wake_open = true;
+    connection.set(conn.view(now_ms()));
+    loop {
+        if conn.is_offline() {
+            match wake_rx.next().await {
+                Some(wake) => handle_wake(wake, &mut conn, connection, now_ms()),
+                None => {
+                    wake_open = false;
+                    pause(5_000).await;
+                }
+            }
+            continue;
+        }
+        if probe_now {
+            conn.begin(now_ms());
+            match probe().await {
+                Some(version) => {
+                    let _ = conn.succeeded(now_ms());
+                    seen = version;
+                    connection.set(conn.view(now_ms()));
+                    tick += 1;
+                }
+                None => {
+                    let _ = conn.failed(now_ms());
+                    let wait = retry_wait(&conn);
+                    connection.set(conn.view(now_ms()));
+                    pause_ms(wait).await;
+                    probe_now = true;
+                    continue;
+                }
+            }
+        }
+        conn.begin(now_ms());
+        let next = if wake_open {
+            beat(seen, Some(&mut wake_rx)).await
+        } else {
+            beat(seen, None).await
+        };
+        match next {
+            Beat::Version(Ok(version)) => {
+                let _ = conn.succeeded(now_ms());
+                seen = version;
+                connection.set(conn.view(now_ms()));
+                tick += 1;
+                probe_now = false;
+            }
+            Beat::Version(Err(_)) => {
+                let _ = conn.failed(now_ms());
+                let wait = retry_wait(&conn);
+                connection.set(conn.view(now_ms()));
+                pause_ms(wait).await;
+                probe_now = true;
+            }
+            Beat::Timeout => {
+                let now = now_ms();
+                if !conn.timed_out(now) {
+                    let _ = conn.failed(now);
+                }
+                let wait = retry_wait(&conn);
+                connection.set(conn.view(now_ms()));
+                pause_ms(wait).await;
+                probe_now = true;
+            }
+            Beat::Wake(wake) => {
+                handle_wake(wake, &mut conn, connection, now_ms());
+                probe_now = true;
+            }
+            Beat::Lost => {
+                wake_open = false;
+                let _ = conn.failed(now_ms());
+                let wait = retry_wait(&conn);
+                connection.set(conn.view(now_ms()));
+                pause_ms(wait).await;
+                probe_now = true;
+            }
+        }
+    }
 }
 
 /// Step back through the browser's history, when the entry behind is the
@@ -181,24 +437,30 @@ pub fn App() -> Element {
     )]
     let mut screen_tick = use_signal(|| 0u64);
     // Bumped on every long-poll answer: something moved, or a while passed.
-    let mut tick = use_signal(|| 0u64);
-    use_future(move || async move {
-        let mut seen = 0u64;
-        let mut backoff = 500u32;
-        loop {
-            match crate::api::wait_version(seen).await {
-                Ok(v) => {
-                    seen = v;
-                    backoff = 500;
-                    tick += 1;
-                }
-                // The server is down, or was rebuilt under this page: back
-                // off rather than spin.
-                Err(_) => {
-                    pause(backoff).await;
-                    backoff = (backoff * 2).min(30_000);
-                }
-            }
+    let tick = use_signal(|| 0u64);
+    // The live connection: what counts as alive, when to retry, and what the
+    // top bar says. One channel carries the browser's wakes into the pulse.
+    let connection = use_signal(ConnectionView::default);
+    let (wake_tx, wake_rx) = use_hook(|| {
+        let (tx, rx) = futures_channel::mpsc::unbounded::<Wake>();
+        (tx, Rc::new(RefCell::new(Some(rx))))
+    });
+    use_future(move || {
+        let mut wake_tx = wake_tx.clone();
+        async move {
+            #[cfg(target_arch = "wasm32")]
+            listen(&mut wake_tx).await;
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = &mut wake_tx;
+        }
+    });
+    use_future(move || {
+        let wake_rx = wake_rx.clone();
+        async move {
+            #[cfg(target_arch = "wasm32")]
+            pulse(wake_rx, connection, tick).await;
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = (wake_rx, connection, tick);
         }
     });
     // A pane being taken over, and a node's jobs, have no events: re-read
@@ -251,7 +513,7 @@ pub fn App() -> Element {
                 continue;
             }
             let from = held.as_ref().map_or(0, |o| o.next_offset);
-            let read = crate::api::job_output(node.clone(), job.clone(), from).await;
+            let read = bounded(crate::api::job_output(node.clone(), job.clone(), from)).await;
             // A job that cannot be read at all (gone, a stale link) says so,
             // rather than "reading" forever; a live one that fails a read
             // keeps what it had and tries again.
@@ -306,14 +568,14 @@ pub fn App() -> Element {
     let data = use_resource(move || {
         let _ = tick();
         let selected = selection.read().context.clone();
-        async move { crate::api::console_data(selected).await }
+        async move { bounded(crate::api::console_data(selected)).await }
     });
     let terminal = use_resource(move || {
         let _ = screen_tick();
         let pane = selection.read().pane.clone();
         async move {
             match pane {
-                Some(pane) => crate::api::pane_screen(pane).await.ok(),
+                Some(pane) => bounded(crate::api::pane_screen(pane)).await.ok(),
                 None => None,
             }
         }
@@ -324,7 +586,7 @@ pub fn App() -> Element {
         let node = selection.read().node.clone();
         async move {
             match node {
-                Some(node) => crate::api::node_jobs(node).await.ok(),
+                Some(node) => bounded(crate::api::node_jobs(node)).await.ok(),
                 None => None,
             }
         }
@@ -346,7 +608,7 @@ pub fn App() -> Element {
             d.terminal = terminal.read().clone().flatten();
             d.jobs = jobs.read().clone().flatten();
             d.output = output.read().clone();
-            rsx! { Shell { layout: LAYOUT, data: d } }
+            rsx! { Shell { layout: LAYOUT, data: d, connection: connection() } }
         }
         None => match &*data.read() {
             Some(Err(e)) => rsx! { p { "{e}" } },
