@@ -204,7 +204,7 @@ impl Connection {
         self.backoff
     }
 
-    /// The delay before the next retry, jittered up to 20% by `random`.
+    /// The delay before the next retry, jittered down by up to 20% by `random`.
     pub fn jittered_backoff(&self, random: u32) -> Duration {
         let base = millis(self.backoff);
         let span = base / 5;
@@ -213,7 +213,7 @@ impl Connection {
         } else {
             u64::from(random) % (span + 1)
         };
-        Duration::from_millis((base + bump).min(millis(BACKOFF_MAX)))
+        Duration::from_millis(base.saturating_sub(bump))
     }
 
     /// How long the in-flight request has left, if one is in flight.
@@ -336,12 +336,53 @@ mod tests {
         let backoff = connection.backoff();
         for random in [0, 1, 7, u32::MAX] {
             let jittered = connection.jittered_backoff(random);
-            assert!(jittered >= backoff, "{jittered:?} below {backoff:?}");
             assert!(
-                jittered <= backoff + backoff / 5,
-                "{jittered:?} above 20% over {backoff:?}"
+                jittered >= backoff - backoff / 5,
+                "{jittered:?} below 20% under {backoff:?}"
             );
+            assert!(jittered <= backoff, "{jittered:?} above {backoff:?}");
         }
+    }
+
+    #[test]
+    fn jitter_still_applies_at_the_cap() {
+        let mut connection = Connection::new(0);
+        for _ in 0..8 {
+            connection.failed(0);
+        }
+        assert_eq!(connection.backoff(), BACKOFF_MAX);
+        let full = connection.jittered_backoff(0);
+        let least = connection.jittered_backoff(u32::MAX);
+        assert_eq!(full, BACKOFF_MAX);
+        assert!(least >= BACKOFF_MAX - BACKOFF_MAX / 5);
+        assert!(least < full, "the cap still decorrelates clients");
+    }
+
+    #[test]
+    fn failing_while_offline_stays_offline() {
+        let mut connection = Connection::new(0);
+        connection.went_offline();
+        connection.failed(0);
+        assert_eq!(connection.state(), LinkState::Offline);
+    }
+
+    #[test]
+    fn nothing_in_flight_cannot_time_out() {
+        let mut connection = Connection::new(0);
+        assert!(!connection.timed_out(100_000));
+        assert_eq!(connection.state(), LinkState::Checking);
+    }
+
+    #[test]
+    fn the_deadline_counts_from_the_request() {
+        let mut connection = Connection::new(0);
+        assert_eq!(connection.deadline_left(0), None);
+        connection.begin(1_000);
+        assert_eq!(connection.deadline_left(1_000), Some(DEADLINE));
+        assert_eq!(
+            connection.deadline_left(1_000 + ms(DEADLINE) - 1),
+            Some(Duration::from_millis(1))
+        );
     }
 
     #[test]

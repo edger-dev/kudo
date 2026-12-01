@@ -79,6 +79,7 @@ html, body { margin: 0; padding: 0; }
 .badge[data-badge="stale"] { color: var(--warn); border-color: var(--warn); }
 .badge[data-badge="waiting"] { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); font-weight: 600; }
 .badge[data-badge="unknown"] { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
+.badge[data-stale="true"] { outline: 1px solid var(--warn); outline-offset: 1px; }
 
 .kudo-top .conn { font-size: 11px; white-space: nowrap; color: var(--muted); }
 .kudo-top .conn[data-conn="live"] { color: var(--ok); }

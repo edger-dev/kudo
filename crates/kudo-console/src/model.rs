@@ -168,6 +168,17 @@ pub struct JobOutput {
     pub state: String,
     pub tone: String,
     pub live: bool,
+    /// The last read failed in a way worth retrying: keep following.
+    #[serde(default)]
+    pub retrying: bool,
+}
+
+impl JobOutput {
+    /// Whether the follow should keep asking: the job may still move, or the
+    /// last read failed in a way worth retrying.
+    pub fn follow(&self) -> bool {
+        self.live || self.retrying
+    }
 }
 
 /// A job waiting for the author's verdict.
@@ -207,4 +218,28 @@ pub fn argv_text(argv: &[String]) -> String {
 /// — an edit never quietly becomes the original command.
 pub fn argv_parse(line: &str) -> Option<Vec<String>> {
     shlex::split(line).filter(|argv| !argv.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_follow_continues_for_a_live_job_or_a_retryable_read() {
+        assert!(!JobOutput::default().follow(), "an ended job is done");
+        assert!(
+            JobOutput {
+                live: true,
+                ..JobOutput::default()
+            }
+            .follow()
+        );
+        assert!(
+            JobOutput {
+                retrying: true,
+                ..JobOutput::default()
+            }
+            .follow()
+        );
+    }
 }

@@ -327,6 +327,7 @@ pub fn job_output(
         ),
         state,
         tone: tone.to_owned(),
+        retrying: false,
     }
 }
 

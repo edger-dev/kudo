@@ -21,7 +21,7 @@ use futures_util::future::{Either, select};
 
 #[cfg(target_arch = "wasm32")]
 use crate::connection::Connection;
-use crate::connection::{ConnectionView, Wake};
+use crate::connection::{ConnectionView, LinkState, Wake};
 use crate::history::{History, Write};
 use crate::layout::{Layout, THREE_PANES};
 use crate::model::{ConsoleData, JobOutput};
@@ -67,16 +67,20 @@ fn now_ms() -> u64 {
     js_sys::Date::now() as u64
 }
 
-/// Sleep for `wait`.
-#[cfg(target_arch = "wasm32")]
-async fn pause_ms(wait: Duration) {
-    pause(u32::try_from(wait.as_millis()).unwrap_or(u32::MAX)).await;
-}
-
 /// How long to wait before the next retry, jittered.
 #[cfg(target_arch = "wasm32")]
 fn retry_wait(connection: &Connection) -> Duration {
     connection.jittered_backoff(now_ms() as u32)
+}
+
+/// What a bounded read says when the page gives up on it.
+#[cfg(target_arch = "wasm32")]
+const NO_ANSWER: &str = "the console server did not answer";
+
+/// Whether `error` is the page's own timeout, rather than a hard failure.
+#[cfg(target_arch = "wasm32")]
+fn no_answer(error: &ServerFnError) -> bool {
+    error.to_string().contains(NO_ANSWER)
 }
 
 /// `future`, but a page never waits forever: a read past `READ_MS` is an
@@ -90,7 +94,7 @@ async fn bounded<T>(
         let timeout = Box::pin(gloo_timers::future::TimeoutFuture::new(READ_MS));
         match select(call, timeout).await {
             Either::Left((result, _)) => result,
-            Either::Right(((), _)) => Err(ServerFnError::new("the console server did not answer")),
+            Either::Right(((), _)) => Err(ServerFnError::new(NO_ANSWER)),
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -137,14 +141,91 @@ async fn beat(
     }
 }
 
-/// The cheap version probe a resumed page makes before it reads the store.
+/// What a probe ended as.
 #[cfg(target_arch = "wasm32")]
-async fn probe() -> Option<u64> {
-    let call = Box::pin(crate::api::console_version());
-    let timeout = Box::pin(gloo_timers::future::TimeoutFuture::new(PROBE_MS));
-    match select(call, timeout).await {
-        Either::Left((Ok(version), _)) => Some(version),
-        _ => None,
+enum Probed {
+    Version(Option<u64>),
+    Woke(Wake),
+    Lost,
+}
+
+/// The cheap version probe a resumed page makes before it reads the store.
+/// It steps once a second so the indicator's age stays current, and a wake can
+/// end it at once.
+#[cfg(target_arch = "wasm32")]
+async fn probe(
+    mut wake: Option<&mut futures_channel::mpsc::UnboundedReceiver<Wake>>,
+    connection: &Connection,
+    mut view: Signal<ConnectionView>,
+) -> Probed {
+    let mut call = Box::pin(crate::api::console_version());
+    let deadline = now_ms().saturating_add(u64::from(PROBE_MS));
+    loop {
+        let now = now_ms();
+        view.set(connection.view(now));
+        if now >= deadline {
+            return Probed::Version(None);
+        }
+        let step = (deadline - now).min(1_000);
+        let timer = Box::pin(gloo_timers::future::TimeoutFuture::new(
+            u32::try_from(step).unwrap_or(u32::MAX),
+        ));
+        if let Some(rx) = wake.as_mut() {
+            let next = Box::pin(rx.next());
+            let either = Box::pin(select(timer, next));
+            match select(&mut call, either).await {
+                Either::Left((result, _)) => return Probed::Version(result.ok()),
+                Either::Right((Either::Left(((), _)), _)) => {}
+                Either::Right((Either::Right((Some(wake), _)), _)) => return Probed::Woke(wake),
+                Either::Right((Either::Right((None, _)), _)) => return Probed::Lost,
+            }
+        } else {
+            match select(&mut call, timer).await {
+                Either::Left((result, _)) => return Probed::Version(result.ok()),
+                Either::Right(((), _)) => {}
+            }
+        }
+    }
+}
+
+/// What a backoff ended as.
+#[cfg(target_arch = "wasm32")]
+enum Rest {
+    Elapsed,
+    Woke(Wake),
+    Lost,
+}
+
+/// Sleep in one-second steps (so the indicator's age stays current), ending
+/// early on a wake.
+#[cfg(target_arch = "wasm32")]
+async fn rest(
+    wait: Duration,
+    mut wake: Option<&mut futures_channel::mpsc::UnboundedReceiver<Wake>>,
+    connection: &Connection,
+    mut view: Signal<ConnectionView>,
+) -> Rest {
+    let deadline = now_ms().saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+    loop {
+        let now = now_ms();
+        view.set(connection.view(now));
+        if now >= deadline {
+            return Rest::Elapsed;
+        }
+        let step = (deadline - now).min(1_000);
+        let timer = Box::pin(gloo_timers::future::TimeoutFuture::new(
+            u32::try_from(step).unwrap_or(u32::MAX),
+        ));
+        if let Some(rx) = wake.as_mut() {
+            let next = Box::pin(rx.next());
+            match select(timer, next).await {
+                Either::Left(((), _)) => {}
+                Either::Right((Some(wake), _)) => return Rest::Woke(wake),
+                Either::Right((None, _)) => return Rest::Lost,
+            }
+        } else {
+            timer.await;
+        }
     }
 }
 
@@ -213,29 +294,78 @@ async fn pulse(
     connection.set(conn.view(now_ms()));
     loop {
         if conn.is_offline() {
-            match wake_rx.next().await {
-                Some(wake) => handle_wake(wake, &mut conn, connection, now_ms()),
-                None => {
-                    wake_open = false;
-                    pause(5_000).await;
+            match rest(
+                Duration::from_secs(30),
+                if wake_open { Some(&mut wake_rx) } else { None },
+                &conn,
+                connection,
+            )
+            .await
+            {
+                Rest::Woke(wake) => {
+                    handle_wake(wake, &mut conn, connection, now_ms());
+                    probe_now = true;
+                }
+                Rest::Lost => wake_open = false,
+                Rest::Elapsed => {
+                    // A missed `online` event must not park the page: probe
+                    // once a while, and recover if the server answers.
+                    conn.begin(now_ms());
+                    if let Probed::Version(Some(version)) = probe(None, &conn, connection).await {
+                        conn.came_online(now_ms());
+                        let _ = conn.succeeded(now_ms());
+                        seen = version;
+                        connection.set(conn.view(now_ms()));
+                        tick += 1;
+                        probe_now = false;
+                    }
                 }
             }
             continue;
         }
         if probe_now {
             conn.begin(now_ms());
-            match probe().await {
-                Some(version) => {
+            match probe(
+                if wake_open { Some(&mut wake_rx) } else { None },
+                &conn,
+                connection,
+            )
+            .await
+            {
+                Probed::Version(Some(version)) => {
                     let _ = conn.succeeded(now_ms());
                     seen = version;
                     connection.set(conn.view(now_ms()));
                     tick += 1;
                 }
-                None => {
+                Probed::Version(None) => {
                     let _ = conn.failed(now_ms());
                     let wait = retry_wait(&conn);
-                    connection.set(conn.view(now_ms()));
-                    pause_ms(wait).await;
+                    match rest(
+                        wait,
+                        if wake_open { Some(&mut wake_rx) } else { None },
+                        &conn,
+                        connection,
+                    )
+                    .await
+                    {
+                        Rest::Woke(wake) => handle_wake(wake, &mut conn, connection, now_ms()),
+                        Rest::Lost => wake_open = false,
+                        Rest::Elapsed => {}
+                    }
+                    probe_now = true;
+                    continue;
+                }
+                Probed::Woke(wake) => {
+                    handle_wake(wake, &mut conn, connection, now_ms());
+                    probe_now = true;
+                    continue;
+                }
+                Probed::Lost => {
+                    wake_open = false;
+                    let _ = conn.failed(now_ms());
+                    let wait = retry_wait(&conn);
+                    let _ = rest(wait, None, &conn, connection).await;
                     probe_now = true;
                     continue;
                 }
@@ -258,8 +388,18 @@ async fn pulse(
             Beat::Version(Err(_)) => {
                 let _ = conn.failed(now_ms());
                 let wait = retry_wait(&conn);
-                connection.set(conn.view(now_ms()));
-                pause_ms(wait).await;
+                match rest(
+                    wait,
+                    if wake_open { Some(&mut wake_rx) } else { None },
+                    &conn,
+                    connection,
+                )
+                .await
+                {
+                    Rest::Woke(wake) => handle_wake(wake, &mut conn, connection, now_ms()),
+                    Rest::Lost => wake_open = false,
+                    Rest::Elapsed => {}
+                }
                 probe_now = true;
             }
             Beat::Timeout => {
@@ -268,8 +408,18 @@ async fn pulse(
                     let _ = conn.failed(now);
                 }
                 let wait = retry_wait(&conn);
-                connection.set(conn.view(now_ms()));
-                pause_ms(wait).await;
+                match rest(
+                    wait,
+                    if wake_open { Some(&mut wake_rx) } else { None },
+                    &conn,
+                    connection,
+                )
+                .await
+                {
+                    Rest::Woke(wake) => handle_wake(wake, &mut conn, connection, now_ms()),
+                    Rest::Lost => wake_open = false,
+                    Rest::Elapsed => {}
+                }
                 probe_now = true;
             }
             Beat::Wake(wake) => {
@@ -280,8 +430,7 @@ async fn pulse(
                 wake_open = false;
                 let _ = conn.failed(now_ms());
                 let wait = retry_wait(&conn);
-                connection.set(conn.view(now_ms()));
-                pause_ms(wait).await;
+                let _ = rest(wait, None, &conn, connection).await;
                 probe_now = true;
             }
         }
@@ -508,7 +657,7 @@ pub fn App() -> Element {
                 .peek()
                 .clone()
                 .filter(|o| o.node == node && o.job == job);
-            if held.as_ref().is_some_and(|o| !o.live) {
+            if held.as_ref().is_some_and(|o| !o.follow()) {
                 pause(1000).await;
                 continue;
             }
@@ -516,13 +665,15 @@ pub fn App() -> Element {
             let read = bounded(crate::api::job_output(node.clone(), job.clone(), from)).await;
             // A job that cannot be read at all (gone, a stale link) says so,
             // rather than "reading" forever; a live one that fails a read
-            // keeps what it had and tries again.
+            // keeps what it had and tries again. A page timeout is retryable:
+            // the node may simply have been slow.
             if let (Err(e), None) = (&read, &held) {
                 output.set(Some(JobOutput {
                     node,
                     job,
                     state: format!("could not be read: {e}"),
                     tone: "bad".to_owned(),
+                    retrying: no_answer(e),
                     ..JobOutput::default()
                 }));
                 pause(1000).await;
@@ -544,10 +695,12 @@ pub fn App() -> Element {
                         o.state = next.state;
                         o.tone = next.tone;
                         o.live = next.live;
+                        o.retrying = false;
                         o
                     }
                     None => {
                         let mut o = next;
+                        o.retrying = false;
                         keep_tail(&mut o.text);
                         o
                     }
@@ -602,13 +755,19 @@ pub fn App() -> Element {
         .read()
         .as_ref()
         .and_then(|result| result.as_ref().err().map(|error| error.to_string()));
+    let mut shown = connection();
+    if refresh_error.is_some() {
+        // The console's own read failed or timed out: the view is stale even
+        // if the long-poll still answers.
+        shown.state = LinkState::Reconnecting;
+    }
     match settled() {
         Some(mut d) => {
             d.error = refresh_error.or(d.error);
             d.terminal = terminal.read().clone().flatten();
             d.jobs = jobs.read().clone().flatten();
             d.output = output.read().clone();
-            rsx! { Shell { layout: LAYOUT, data: d, connection: connection() } }
+            rsx! { Shell { layout: LAYOUT, data: d, connection: shown } }
         }
         None => match &*data.read() {
             Some(Err(e)) => rsx! { p { "{e}" } },

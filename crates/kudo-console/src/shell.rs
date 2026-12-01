@@ -221,14 +221,20 @@ fn TopBar(data: ConsoleData, selection: Selection, connection: ConnectionView) -
         data.approvals.len() + data.mcp_approvals.len(),
         data.approvals_unknown.len(),
     );
-    // A stale view never shows a trustworthy zero.
-    let stale = connection.state != LinkState::Live && matches!(state, Badge::None);
-    let label = if stale {
+    // A stale view never shows a trustworthy zero, and a stale count is
+    // marked rather than styled as an authoritative one.
+    let stale = connection.state != LinkState::Live;
+    let zero = matches!(state, Badge::None);
+    let label = if stale && zero {
         "approvals · stale".to_owned()
     } else {
         state.label()
     };
-    let badge_state = if stale { "stale" } else { state.state() };
+    let badge_state = if stale && zero {
+        "stale"
+    } else {
+        state.state()
+    };
     let hint = if stale {
         "the console is not live; this may be stale"
     } else {
@@ -246,6 +252,7 @@ fn TopBar(data: ConsoleData, selection: Selection, connection: ConnectionView) -
             button {
                 class: "badge",
                 "data-badge": badge_state,
+                "data-stale": if stale { "true" } else { "false" },
                 title: hint,
                 onclick: move |_| select(|s| s.tray = true),
                 "{label}"

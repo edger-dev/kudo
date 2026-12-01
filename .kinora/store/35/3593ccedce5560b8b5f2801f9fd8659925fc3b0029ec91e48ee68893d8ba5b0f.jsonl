@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"5c70ac7c6b1eac17b72f8385f1476e43ec252e2dbf30abad017049da544d7eb3","hash":"2d8112aa899ce79dfcbd6ac6784921290f57bd484f8d8750d58a6da93dfc2c23","parents":["c80ec1671ccf675ff0abbf20aefc1ae11237f6db68e3660dc390d3974f47cfe6"],"ts":"2026-12-01T10:10:14.326036187Z","author":"YJ Park","provenance":"design","metadata":{"name":"kudo::plan::console-connection-recovery","status::resolved":"false"}}

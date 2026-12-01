@@ -124,6 +124,7 @@ fn a_job_shows_its_output_and_a_kill_while_it_runs() {
         state: "running".into(),
         tone: "ok".into(),
         live: true,
+        retrying: false,
     });
     let html = render_with(THREE_PANES, d.clone(), on_node(Some("j-2")));
     assert_eq!(focused(&html), Some("job"));

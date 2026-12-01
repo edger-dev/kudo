@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use kudo_console::connection::{ConnectionView, LinkState};
 use kudo_console::layout::THREE_PANES;
-use kudo_console::model::ConsoleData;
+use kudo_console::model::{ApprovalView, ConsoleData};
 use kudo_console::selection::Selection;
 
 fn view(state: LinkState, age_s: u64) -> ConnectionView {
@@ -68,4 +68,34 @@ fn a_live_view_shows_none() {
     let html = common::markup(&html);
     assert!(html.contains("approvals · none"), "{html}");
     assert!(html.contains("data-badge=\"none\""), "{html}");
+}
+
+fn waiting() -> ApprovalView {
+    ApprovalView {
+        node: "pc".into(),
+        job: "j-1".into(),
+        argv: vec!["df".into(), "-h".into()],
+        cwd: "/tmp".into(),
+        owner: "/tmp".into(),
+        waited_s: 10,
+        left_s: 1_700,
+        context: None,
+    }
+}
+
+#[test]
+fn a_stale_count_is_still_marked() {
+    let html = common::render_connected(
+        THREE_PANES,
+        ConsoleData {
+            approvals: vec![waiting()],
+            ..ConsoleData::default()
+        },
+        Selection::default(),
+        view(LinkState::Reconnecting, 12),
+    );
+    let html = common::markup(&html);
+    assert!(html.contains("1 approval"), "{html}");
+    assert!(html.contains("data-badge=\"waiting\""), "{html}");
+    assert!(html.contains("data-stale=\"true\""), "{html}");
 }
