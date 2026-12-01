@@ -32,6 +32,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let node = kudo_worker::env::node_name();
     let link = std::env::var("NODE_LINK").unwrap_or_else(|_| LinkLabel::STABLE.to_string());
     let connector_id = std::env::var("KUDO_JOB_CONNECTOR").unwrap_or_else(|_| "jobs-0".to_string());
+    let rules_id = std::env::var("KUDO_RULES_CONNECTOR")
+        .unwrap_or_else(|_| kudo_node::rules::RULES_CONNECTOR.to_string());
+    let seed_path = std::env::var("KUDO_NODE_RULES").ok();
 
     let hub = std::env::args()
         .nth(1)
@@ -50,6 +53,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ConnectorDescriptor {
             id: WORKER_CONNECTOR.to_string(),
             kind: ConnectorKind::ProcessManager,
+        },
+        ConnectorDescriptor {
+            id: rules_id.clone(),
+            kind: ConnectorKind::Other("job-rules".into()),
         },
     ];
     if intake.is_some() {
@@ -169,6 +176,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     connectors.register(Box::new(JobConnector::new(
         connector_id.clone(),
         registry.clone(),
+    )));
+    // The read-only rules capability: the engine's seed + standing, for a
+    // caller that cannot read the node's files.
+    connectors.register(Box::new(kudo_node::rules::RulesConnector::new(
+        rules_id.clone(),
+        registry.clone(),
+        node.clone(),
+        seed_path,
     )));
     // Worker panes: composed by this node, beside which kudo-shim is installed.
     let shim = std::env::current_exe()

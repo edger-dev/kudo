@@ -26,6 +26,7 @@ pub mod rules;
 pub mod worker;
 
 pub use job::JobConnector;
+pub use rules::RulesConnector;
 
 /// The node's job registry: governed by `policy`, kept in `state` (with its
 /// audit file), and named `node`, so a manifest entry's `hosts` match it.
