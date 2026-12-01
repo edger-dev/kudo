@@ -248,6 +248,7 @@ fn the_stylesheet_drills_only_on_a_narrow_screen() {
 
 /// A drag at the top must scroll the pane, not reload the page: the stylesheet
 /// suppresses the browser's pull-to-refresh and keeps overscroll in the panes.
+// implements: 73164263e37f1ff43c1bd5df867f5a085792a9570a35bb69879d50eb2db718dc@73164263e37f1ff43c1bd5df867f5a085792a9570a35bb69879d50eb2db718dc
 #[test]
 fn a_top_drag_does_not_reload_the_page() {
     let css = kudo_console::style::STYLE;

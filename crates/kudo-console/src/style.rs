@@ -4,11 +4,12 @@
 //! implements: 2dd989d6ce0f4135c0d8d3ab6e99e065ed03fe3dbf1827d5621d289458cd4351@2dd989d6ce0f4135c0d8d3ab6e99e065ed03fe3dbf1827d5621d289458cd4351
 //! implements: 77d223e031a8cefaf954bd0d4708fc301867286d9d92c547811d5335d7caeb90@77d223e031a8cefaf954bd0d4708fc301867286d9d92c547811d5335d7caeb90
 //! implements: 5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c@5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c
+//! implements: 73164263e37f1ff43c1bd5df867f5a085792a9570a35bb69879d50eb2db718dc@73164263e37f1ff43c1bd5df867f5a085792a9570a35bb69879d50eb2db718dc
 
 /// The stylesheet the shell carries. No component names a colour: each
 /// reads a token, and a theme is a set of tokens.
 pub const STYLE: &str = r#"
-html, body { margin: 0; padding: 0; }
+html, body { margin: 0; padding: 0; overscroll-behavior-y: none; }
 .kudo-shell {
   --bg: #fafafa; --fg: #1d1d1f; --muted: #6b6b70; --line: #d9d9de;
   --panel: #ffffff; --hover: #f0f0f3; --accent: #2a5bd7;
@@ -40,6 +41,7 @@ html, body { margin: 0; padding: 0; }
   background: var(--bg); color: var(--fg);
   font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
+  overscroll-behavior-y: contain;
 }
 .kudo-shell * { box-sizing: border-box; }
 .kudo-shell button {
@@ -92,6 +94,7 @@ html, body { margin: 0; padding: 0; }
 .kudo-panes > [data-pane] {
   overflow: auto; padding: 8px 10px; min-width: 0; min-height: 0;
   border-right: 1px solid var(--line);
+  overscroll-behavior-y: contain;
 }
 .kudo-panes > [data-pane="where"] { max-width: 360px; background: var(--panel); }
 

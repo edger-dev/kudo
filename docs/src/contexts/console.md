@@ -37,6 +37,9 @@ parses lands on the list. Nothing typed ever goes into the URL.
 The theme follows the system unless you pick one: **◐** cycles system → dark →
 light → system, remembered in that browser only.
 
+A downward drag at the top of a pane scrolls the pane; it does not reload the
+page — the console suppresses the browser's pull-to-refresh.
+
 ## Live updates and reconnection
 
 The top bar carries the page's connection state: **live** (a read completed
