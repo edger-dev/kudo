@@ -10,6 +10,7 @@
 - [The three lenses](./process-manager/lenses.md)
 - [Agent tools](./process-manager/tools.md)
 - [Deployment](./process-manager/deployment.md)
+- [A remote MCP client](./process-manager/remote-client.md)
 
 # Contexts
 

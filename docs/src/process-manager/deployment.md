@@ -180,8 +180,11 @@ records the launching harness in session discovery. Bare accepted messages use
 `~/.local/state/kudo/sessions`. `HUB_PRIVATE_KEY_FILE`: this machine's Ed25519
 private key; consumer and session lanes sign the hub's fresh challenge instead
 of sending a shared token. Reconnects retain the same key. `HUB_AUTH_TOKEN`
-remains available only for migration. The context store's mirror: see [The
-context store mirror](../contexts/mirror.md).
+remains available only for migration. A machine that is only a client — no
+node, no worker — is set up as in [A remote MCP client](./remote-client.md);
+generating a compatible identity key is in the hub README's [Generating a
+key](https://github.com/edger-dev/hub#generating-a-key). The context store's
+mirror: see [The context store mirror](../contexts/mirror.md).
 
 ## Checking it works
 
