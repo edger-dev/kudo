@@ -262,6 +262,7 @@ fn handle_wake(
     connection: &mut Connection,
     mut view: Signal<ConnectionView>,
     now: u64,
+    mut tick: Signal<u64>,
 ) {
     match wake {
         Wake::Offline => connection.went_offline(),
@@ -271,6 +272,10 @@ fn handle_wake(
             } else {
                 let _ = connection.woke(now);
             }
+            // A resume re-reads the console at once, rather than waiting for
+            // the probe or the next beat: an approval may have arrived while
+            // the page was away.
+            tick += 1;
         }
     }
     view.set(connection.view(now));
@@ -303,7 +308,7 @@ async fn pulse(
             .await
             {
                 Rest::Woke(wake) => {
-                    handle_wake(wake, &mut conn, connection, now_ms());
+                    handle_wake(wake, &mut conn, connection, now_ms(), tick);
                     probe_now = true;
                 }
                 Rest::Lost => wake_open = false,
@@ -349,7 +354,9 @@ async fn pulse(
                     )
                     .await
                     {
-                        Rest::Woke(wake) => handle_wake(wake, &mut conn, connection, now_ms()),
+                        Rest::Woke(wake) => {
+                            handle_wake(wake, &mut conn, connection, now_ms(), tick)
+                        }
                         Rest::Lost => wake_open = false,
                         Rest::Elapsed => {}
                     }
@@ -357,7 +364,7 @@ async fn pulse(
                     continue;
                 }
                 Probed::Woke(wake) => {
-                    handle_wake(wake, &mut conn, connection, now_ms());
+                    handle_wake(wake, &mut conn, connection, now_ms(), tick);
                     probe_now = true;
                     continue;
                 }
@@ -396,7 +403,7 @@ async fn pulse(
                 )
                 .await
                 {
-                    Rest::Woke(wake) => handle_wake(wake, &mut conn, connection, now_ms()),
+                    Rest::Woke(wake) => handle_wake(wake, &mut conn, connection, now_ms(), tick),
                     Rest::Lost => wake_open = false,
                     Rest::Elapsed => {}
                 }
@@ -416,14 +423,14 @@ async fn pulse(
                 )
                 .await
                 {
-                    Rest::Woke(wake) => handle_wake(wake, &mut conn, connection, now_ms()),
+                    Rest::Woke(wake) => handle_wake(wake, &mut conn, connection, now_ms(), tick),
                     Rest::Lost => wake_open = false,
                     Rest::Elapsed => {}
                 }
                 probe_now = true;
             }
             Beat::Wake(wake) => {
-                handle_wake(wake, &mut conn, connection, now_ms());
+                handle_wake(wake, &mut conn, connection, now_ms(), tick);
                 probe_now = true;
             }
             Beat::Lost => {
