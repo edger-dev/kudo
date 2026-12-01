@@ -140,13 +140,20 @@ back into the backlog.
 <!-- jig:rust -->
 ## Rust Workflow
 
-bacon is running in the background and continuously writes compiler
-diagnostics to `.bacon-claude-diagnostics` in the project root.
+`bacon` writes compiler diagnostics to `.bacon-claude-diagnostics` in the
+project root. It does not have to be running all the time: start it yourself
+when you need it.
 
-Before attempting to fix compiler errors, read `.bacon-claude-diagnostics` to see
-current errors and warnings with their exact file/line/column locations.
-Prefer reading this file over running `cargo check` yourself — it's
-already up to date and costs no compile time.
+- Start it in the background with `mise run _bacon-claude-diagnostics`
+  (`bacon --headless claude-diagnostics`). It watches the workspace and
+  rewrites `.bacon-claude-diagnostics` after each change.
+- Read `.bacon-claude-diagnostics` for errors and warnings with exact
+  file/line/column locations.
+- Without bacon, `cargo check --workspace` or
+  `cargo clippy --workspace --all-targets` is authoritative. Use it for a
+  one-shot check, or when the file is absent or stale.
+- After a change, re-read the file if bacon is running, or run the check
+  yourself.
 
 Each line in `.bacon-claude-diagnostics` uses a pipe-delimited format:
 
@@ -160,16 +167,12 @@ level|:|file|:|line_start|:|line_end|:|message|:|rendered
 - `message` — short diagnostic message
 - `rendered` — full cargo-rendered output including code context and suggestions
 
-After making changes, wait a moment for bacon to recompile, then re-read
-`.bacon-claude-diagnostics` to verify the fix.
-
 **All compiler warnings must be fixed before committing.** Zero warnings is the
-standard. Check `.bacon-claude-diagnostics` for warnings (not just errors) and
-resolve them as part of every change.
+standard. Check `.bacon-claude-diagnostics` (or clippy) for warnings, not just
+errors, and resolve them as part of every change.
 
-If `.bacon-claude-diagnostics` is absent or clearly stale (e.g. the file doesn't
-exist after the first save), warn the user that bacon does not appear to
-be running and ask them to start it in a Zellij pane with `mise run _bacon-claude-diagnostics`.
+No human needs to start bacon: start it yourself when it is useful, and use
+`cargo check`/`cargo clippy` when it is not.
 
 ## Test-Driven Development
 
