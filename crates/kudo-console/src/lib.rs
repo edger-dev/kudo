@@ -7,6 +7,7 @@ pub mod api;
 pub mod app;
 pub mod badge;
 pub mod confirm;
+pub mod connection;
 #[cfg(feature = "server")]
 pub mod guard;
 pub mod history;

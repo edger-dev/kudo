@@ -1,0 +1,285 @@
+//! The page's live connection: what counts as alive, when to retry, and what
+//! the top bar says.
+//!
+//! implements: 1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e@1915546ff9a9c5d37b444c880e04ceb50ef92a8d5e6b018a086a871c79560c6e
+//! implements: 5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c@5392d00d71b2d61f1888b14860ea16287e700851eb0f22a57e8cbf6b163b1d1c
+
+use std::time::Duration;
+
+/// How long the server holds one long-poll.
+pub const POLL_HOLD: Duration = Duration::from_secs(25);
+
+/// How long the page waits for an answer before it treats the request as dead.
+pub const DEADLINE: Duration = Duration::from_secs(35);
+
+/// The first retry delay, doubled per attempt.
+pub const BACKOFF_MIN: Duration = Duration::from_millis(500);
+
+/// The retry delay's ceiling.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Why a wake happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The page became visible again.
+    Visible,
+    /// The window gained focus.
+    Focus,
+    /// The page was shown, including from the back/forward cache.
+    PageShow,
+    /// The network came back.
+    Online,
+    /// The network went away.
+    Offline,
+}
+
+/// What the top bar says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    /// A resumed page is probing; nothing has succeeded yet.
+    Checking,
+    /// A read completed recently.
+    Live,
+    /// A read failed or timed out; retrying.
+    Reconnecting,
+    /// The browser says the network is away.
+    Offline,
+}
+
+impl LinkState {
+    /// The value the stylesheet names.
+    pub fn attr(self) -> &'static str {
+        match self {
+            LinkState::Checking => "checking",
+            LinkState::Live => "live",
+            LinkState::Reconnecting => "reconnecting",
+            LinkState::Offline => "offline",
+        }
+    }
+}
+
+/// What the page hands the top bar: state plus how long since the last read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionView {
+    pub state: LinkState,
+    pub age: Duration,
+    pub attempts: u32,
+}
+
+impl Default for ConnectionView {
+    fn default() -> Self {
+        Self {
+            state: LinkState::Checking,
+            age: Duration::ZERO,
+            attempts: 0,
+        }
+    }
+}
+
+/// The policy: one in-flight request at a time, a deadline, backoff, and the
+/// last completed read as the only evidence of a live connection.
+#[derive(Clone, Debug)]
+pub struct Connection {
+    state: LinkState,
+    last_ok_ms: Option<u64>,
+    started_ms: u64,
+    in_flight_since: Option<u64>,
+    attempts: u32,
+    backoff: Duration,
+    offline: bool,
+}
+
+impl Connection {
+    /// A page that has not completed a read yet.
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            state: LinkState::Checking,
+            last_ok_ms: None,
+            started_ms: now_ms,
+            in_flight_since: None,
+            attempts: 0,
+            backoff: BACKOFF_MIN,
+            offline: false,
+        }
+    }
+
+    /// A request is now in flight.
+    pub fn begin(&mut self, now_ms: u64) {
+        self.in_flight_since = Some(now_ms);
+    }
+
+    /// A read completed; whether the page now has to resync (it was not live).
+    pub fn succeeded(&mut self, _now_ms: u64) -> bool {
+        false
+    }
+
+    /// A read failed; how long to wait before the next one.
+    pub fn failed(&mut self, _now_ms: u64) -> Duration {
+        BACKOFF_MIN
+    }
+
+    /// The in-flight request is past its deadline; whether it was declared dead.
+    pub fn timed_out(&mut self, _now_ms: u64) -> bool {
+        false
+    }
+
+    /// The page woke (or came online); whether to probe now.
+    pub fn woke(&mut self, _now_ms: u64) -> bool {
+        !self.offline
+    }
+
+    /// The browser says the network is away.
+    pub fn went_offline(&mut self) {
+        self.offline = true;
+        self.state = LinkState::Offline;
+        self.in_flight_since = None;
+    }
+
+    /// The browser says the network is back.
+    pub fn came_online(&mut self, _now_ms: u64) {
+        self.offline = false;
+        self.state = LinkState::Checking;
+    }
+
+    /// Whether the network is away.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// What the top bar says now.
+    pub fn state(&self) -> LinkState {
+        self.state
+    }
+
+    /// The delay before the next retry.
+    pub fn backoff(&self) -> Duration {
+        self.backoff
+    }
+
+    /// The delay before the next retry, jittered up to 20% by `random`.
+    pub fn jittered_backoff(&self, _random: u32) -> Duration {
+        self.backoff
+    }
+
+    /// How long the in-flight request has left, if one is in flight.
+    pub fn deadline_left(&self, _now_ms: u64) -> Option<Duration> {
+        None
+    }
+
+    /// What the top bar draws at `now_ms`.
+    pub fn view(&self, now_ms: u64) -> ConnectionView {
+        let since = self.last_ok_ms.unwrap_or(self.started_ms);
+        ConnectionView {
+            state: self.state,
+            age: Duration::from_millis(now_ms.saturating_sub(since)),
+            attempts: self.attempts,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+    use super::*;
+
+    fn ms(value: Duration) -> u64 {
+        u64::try_from(value.as_millis()).unwrap()
+    }
+
+    #[test]
+    fn a_new_page_is_checking() {
+        let connection = Connection::new(1_000);
+        assert_eq!(connection.state(), LinkState::Checking);
+        let view = connection.view(6_000);
+        assert_eq!(view.state, LinkState::Checking);
+        assert_eq!(ms(view.age), 5_000);
+    }
+
+    #[test]
+    fn a_poll_past_the_deadline_is_dead() {
+        let mut connection = Connection::new(0);
+        connection.begin(1_000);
+        assert!(!connection.timed_out(1_000 + ms(DEADLINE) - 1));
+        assert!(connection.timed_out(1_000 + ms(DEADLINE)));
+        assert_eq!(connection.state(), LinkState::Reconnecting);
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        let mut connection = Connection::new(0);
+        let waits: Vec<u64> = (0..8)
+            .map(|_| ms(connection.failed(0)))
+            .collect();
+        assert_eq!(waits, [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+    }
+
+    #[test]
+    fn success_is_the_only_liveness() {
+        let mut connection = Connection::new(0);
+        connection.begin(0);
+        assert!(connection.succeeded(1_000), "the first success resyncs");
+        assert_eq!(connection.state(), LinkState::Live);
+        assert_eq!(connection.backoff(), BACKOFF_MIN);
+        connection.begin(1_000);
+        assert!(!connection.succeeded(2_000), "a live success needs no resync");
+    }
+
+    #[test]
+    fn a_gap_resyncs() {
+        let mut connection = Connection::new(0);
+        connection.begin(0);
+        assert!(connection.succeeded(1_000));
+        connection.begin(1_000);
+        connection.failed(2_000);
+        connection.begin(2_500);
+        assert!(connection.succeeded(3_000), "a reconnect resyncs");
+    }
+
+    #[test]
+    fn waking_resets_backoff_and_probes() {
+        let mut connection = Connection::new(0);
+        connection.failed(0);
+        connection.failed(0);
+        assert_eq!(connection.backoff(), Duration::from_secs(1));
+        assert!(connection.woke(0));
+        assert_eq!(connection.state(), LinkState::Checking);
+        assert_eq!(connection.backoff(), BACKOFF_MIN);
+    }
+
+    #[test]
+    fn offline_waits_for_online() {
+        let mut connection = Connection::new(0);
+        connection.went_offline();
+        assert_eq!(connection.state(), LinkState::Offline);
+        assert!(!connection.woke(0), "no probe while offline");
+        connection.came_online(0);
+        assert_eq!(connection.state(), LinkState::Checking);
+        assert!(connection.woke(0));
+    }
+
+    #[test]
+    fn jitter_stays_bounded() {
+        let mut connection = Connection::new(0);
+        connection.failed(0);
+        let backoff = connection.backoff();
+        for random in [0, 1, 7, u32::MAX] {
+            let jittered = connection.jittered_backoff(random);
+            assert!(jittered >= backoff, "{jittered:?} below {backoff:?}");
+            assert!(
+                jittered <= backoff + backoff / 5,
+                "{jittered:?} above 20% over {backoff:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_view_reports_the_last_success() {
+        let mut connection = Connection::new(1_000);
+        connection.begin(1_000);
+        connection.succeeded(2_000);
+        let view = connection.view(5_000);
+        assert_eq!(view.state, LinkState::Live);
+        assert_eq!(ms(view.age), 3_000);
+    }
+}
