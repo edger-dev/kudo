@@ -5,6 +5,8 @@
 //!
 //! implements: 379526770f6af9e64c76932e51b9e01391534bb980d6a4955b0ce43e45dfb970@379526770f6af9e64c76932e51b9e01391534bb980d6a4955b0ce43e45dfb970
 
+use std::fmt::Write;
+
 use hub_protocol::routing::RoutedCall;
 use serde::Deserialize;
 
@@ -60,8 +62,34 @@ pub async fn list(
 }
 
 /// The answer as lines a person reads.
-pub fn render_rules(_reply: &RulesReply) -> String {
-    String::new()
+pub fn render_rules(reply: &RulesReply) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{} · {}", reply.node, reply.connector);
+    let minutes = reply.approval_timeout_s.div_ceil(60);
+    let _ = writeln!(
+        out,
+        "allowed root {} · verdict in {} min",
+        reply.allowed_root, minutes
+    );
+    match &reply.seed_path {
+        Some(path) => {
+            let _ = writeln!(out, "seed {path}");
+        }
+        None => {
+            let _ = writeln!(out, "seed (none)");
+        }
+    }
+    let _ = writeln!(out, "standing {}", reply.standing_path);
+    if reply.rules.is_empty() {
+        let _ = writeln!(out, "no rules — every argv waits for a verdict");
+        return out;
+    }
+    for rule in &reply.rules {
+        let argv = serde_json::to_string(&rule.argv).unwrap_or_else(|_| "[]".to_owned());
+        let sources = rule.sources.join("+");
+        let _ = writeln!(out, "{:<5} {argv} ({sources})", rule.disposition);
+    }
+    out
 }
 
 #[cfg(test)]

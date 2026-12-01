@@ -27,6 +27,7 @@ use crate::hub::HubClient;
 use crate::jobs::{self, DEFAULT_JOB_CONNECTOR};
 use crate::mesh::render_mesh;
 use crate::route::Target;
+use crate::rules::{self, DEFAULT_RULES_CONNECTOR};
 use crate::worker_tools;
 use kudo_context::Now;
 use kudo_worker::WorkerSetup;
@@ -48,6 +49,17 @@ pub struct NodeArgs {
     /// falls back to `stable` if the named link is not connected.
     pub link: Option<String>,
     /// The job connector's id on that node. Omit for the conventional default.
+    pub connector: Option<String>,
+}
+
+/// Which node's rules to read.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct RulesArgs {
+    /// The node's registry name, as shown by `nodes`.
+    pub node: String,
+    /// Which link of that node. Omit for the node's default (`stable`).
+    pub link: Option<String>,
+    /// The rules connector's id on that node. Omit for `rules-0`.
     pub connector: Option<String>,
 }
 
@@ -955,6 +967,29 @@ impl ShimServer {
     }
 
     #[tool(
+        name = "job_rules",
+        description = "List a node's effective job rules: the merged seed and standing \
+                       allow/deny argvs, each with its exact argv and source. Read-only; a \
+                       node that does not offer the rules connector is named rather than shown \
+                       as having no rules."
+    )]
+    async fn job_rules(
+        &self,
+        Parameters(args): Parameters<RulesArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let connector = args.connector.as_deref().unwrap_or(DEFAULT_RULES_CONNECTOR);
+        reply(
+            rules::list(&hub, target(&args.node, &args.link), connector)
+                .await
+                .map(|r| rules::render_rules(&r)),
+        )
+    }
+
+    #[tool(
         name = "recipes",
         description = "List a node's own recipes: named commands its manifest declares, each \
                        with what it is for, what it runs and where. Start one with job_start, \
@@ -1515,6 +1550,16 @@ mod tests {
         let start = tools.iter().find(|t| t.name == "job_start").unwrap();
         let schema = serde_json::to_value(&*start.input_schema).unwrap();
         assert!(schema["properties"]["node_recipe"].is_object(), "{schema}");
+    }
+
+    /// The rules capability is a tool with a node and an optional connector.
+    #[test]
+    fn job_rules_lists_a_nodes_effective_rules() {
+        let tools = ShimServer::tool_router().list_all();
+        let tool = tools.iter().find(|t| t.name == "job_rules").unwrap();
+        let schema = serde_json::to_value(&*tool.input_schema).unwrap();
+        assert!(schema["properties"]["node"].is_object(), "{schema}");
+        assert!(schema["properties"]["connector"].is_object(), "{schema}");
     }
 
     /// A worker session sees the worker tools beside the job tools.

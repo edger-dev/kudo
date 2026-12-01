@@ -22,9 +22,11 @@ use node::Connectors;
 use node::reconnect::{Backoff, DialOutcome};
 
 use kudo_node::JobConnector;
+use kudo_node::rules::{RulesConnector, RULES_CONNECTOR};
 use kudo_shim::hub::HubClient;
 use kudo_shim::jobs::{self, DEFAULT_JOB_CONNECTOR};
 use kudo_shim::route::Target;
+use kudo_shim::rules::{self, DEFAULT_RULES_CONNECTOR, RuleRow};
 use kudo_shim::worker_tools;
 use kudo_worker::WorkerSetup;
 
@@ -58,16 +60,28 @@ async fn mesh() -> (String, Arc<JobRegistry>) {
         DEFAULT_JOB_CONNECTOR,
         registry.clone(),
     )));
+    connectors.register(Box::new(RulesConnector::new(
+        RULES_CONNECTOR,
+        registry.clone(),
+        "alpha",
+        None,
+    )));
     let connectors = Arc::new(connectors);
 
     let cfg = node::NodeConfig::new(
         NodeId("alpha".to_string()),
         LinkLabel::stable(),
         Some(node::HubEndpoint(format!("tcp://{addr}"))),
-        vec![Connector {
-            id: DEFAULT_JOB_CONNECTOR.to_string(),
-            kind: ConnectorKind::ProcessManager,
-        }],
+        vec![
+            Connector {
+                id: DEFAULT_JOB_CONNECTOR.to_string(),
+                kind: ConnectorKind::ProcessManager,
+            },
+            Connector {
+                id: RULES_CONNECTOR.to_string(),
+                kind: ConnectorKind::Other("job-rules".into()),
+            },
+        ],
         "test".to_string(),
     )
     .expect("node config");
@@ -150,6 +164,41 @@ async fn a_start_says_whether_it_waits_for_a_verdict() {
         .unwrap();
     assert_eq!(pending.jobs.len(), 1);
     assert_eq!(pending.jobs[0].id, asked.id);
+}
+
+/// A node's effective rules are readable from any host: the seed's allow and
+/// deny with their exact argv and source, and the policy that applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nodes_effective_rules_are_readable() {
+    let (addr, _registry) = mesh().await;
+    let client = connected(&addr).await;
+    let reply = rules::list(&client, alpha(), DEFAULT_RULES_CONNECTOR)
+        .await
+        .unwrap();
+    assert_eq!(reply.node, "alpha");
+    assert_eq!(reply.connector, DEFAULT_RULES_CONNECTOR);
+    assert_eq!(reply.allowed_root, "/");
+    assert_eq!(reply.approval_timeout_s, 20);
+    assert!(
+        reply.standing_path.ends_with("standing-rules.styx"),
+        "{}",
+        reply.standing_path
+    );
+    assert_eq!(
+        reply.rules,
+        vec![
+            RuleRow {
+                disposition: "deny".into(),
+                argv: vec!["echo".into(), "barred".into()],
+                sources: vec!["seed".into()],
+            },
+            RuleRow {
+                disposition: "allow".into(),
+                argv: vec!["echo".into(), "seeded".into()],
+                sources: vec!["seed".into()],
+            },
+        ]
+    );
 }
 
 /// Waiting on a pending job within a short budget says it is still waiting;
