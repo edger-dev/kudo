@@ -22,6 +22,7 @@
 pub mod governance;
 pub mod intake;
 pub mod job;
+pub mod rules;
 pub mod worker;
 
 pub use job::JobConnector;

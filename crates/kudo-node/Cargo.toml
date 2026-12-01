@@ -24,6 +24,8 @@ node = { workspace = true }
 moco-job = { workspace = true }
 tokio = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
