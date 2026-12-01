@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"73164263e37f1ff43c1bd5df867f5a085792a9570a35bb69879d50eb2db718dc","hash":"73164263e37f1ff43c1bd5df867f5a085792a9570a35bb69879d50eb2db718dc","parents":[],"ts":"2026-12-01T10:42:36.028669059Z","author":"YJ Park","provenance":"design","metadata":{"name":"kudo::console::pull-to-refresh-is-suppressed"}}
+{"event_kind":"assign","kind":"kin::assign","id":"73164263e37f1ff43c1bd5df867f5a085792a9570a35bb69879d50eb2db718dc","hash":"73164263e37f1ff43c1bd5df867f5a085792a9570a35bb69879d50eb2db718dc","parents":[],"ts":"2026-12-01T10:42:36.028669059Z","author":"YJ Park","provenance":"design","metadata":{"kin::target_root":"specs"}}
