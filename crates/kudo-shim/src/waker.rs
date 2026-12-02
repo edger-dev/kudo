@@ -55,18 +55,26 @@ impl Backoff {
     }
 }
 
-/// The panes under `ctx` that never traced and are past [`PANE_GRACE`]: a
-/// worker stuck at a startup prompt, or dead. Stopped before another starts.
+/// The panes under `ctx` past [`PANE_GRACE`] whose lease traced no work:
+/// nothing at all, or only its own start. A worker that reached SessionStart
+/// and then hung before its first Stop looks exactly like that, and without
+/// this it would outlive every replacement. Stopped before another starts.
+// implements: 1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b@1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b
 pub fn stale_panes(
     store: &ContextStore,
     ctx: &ContextId,
     now: Now,
 ) -> Result<Vec<kudo_context::PaneRecord>, Error> {
-    let traced: Vec<String> = store.trace(ctx)?.into_iter().map(|e| e.lease).collect();
+    let events = store.trace(ctx)?;
+    let worked: std::collections::HashSet<&str> = events
+        .iter()
+        .filter(|e| !matches!(e.event, TraceEvent::LeaseStart))
+        .map(|e| e.lease.as_str())
+        .collect();
     Ok(store
         .panes(ctx)?
         .into_iter()
-        .filter(|p| now - p.at > PANE_GRACE && !traced.contains(&p.lease))
+        .filter(|p| now - p.at > PANE_GRACE && !worked.contains(p.lease.as_str()))
         .collect())
 }
 
@@ -249,8 +257,8 @@ pub async fn wake_once(
             continue;
         }
         backoff.woke(&wake.context, now);
-        // A pane that never traced is stuck or dead: stop it first, so panes
-        // do not pile up on the node.
+        // A pane that traced only its start is stuck before its first Stop:
+        // stop it first, so panes do not pile up on the node.
         let stale = {
             let (store, ctx) = (store.clone(), wake.context.clone());
             tokio::task::spawn_blocking(move || stale_panes(&store, &ctx, now))
@@ -271,7 +279,7 @@ pub async fn wake_once(
             )
             .await;
             said.push(format!(
-                "stopped pane {} on {} (never traced)",
+                "stopped pane {} on {} (stalled before its first turn)",
                 pane.job, pane.node
             ));
         }

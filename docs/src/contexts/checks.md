@@ -95,8 +95,9 @@ waker's own node. The waker starts workers only on the nodes in
 context has an explicit wake node; without one, ordinary work still waits for a
 person. A context never gets a second worker while a lease is live or a pane is
 starting, so execution is serial by default. A context it woke is not woken again for 15 minutes, then 30, doubling up
-to 4 hours while its due item stays unanswered; a pane that never traced is
-stopped before another starts. Once the lease of a
+to 4 hours while its due item stays unanswered; a pane whose lease traced only
+its start is stopped before another starts, so a session that hung before its
+first Stop cannot pile up. Once the lease of a
 pane it started has ended, it stops that pane, so a finished worker's
 session does not linger (it never stops a pane a person started); a pane
 whose job is already gone holds nothing back. Woken workers default to the
