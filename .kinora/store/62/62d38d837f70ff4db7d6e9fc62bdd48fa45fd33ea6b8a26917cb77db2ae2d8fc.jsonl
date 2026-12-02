@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b","hash":"1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b","parents":[],"ts":"2026-12-02T07:45:18.499257949Z","author":"YJ Park","provenance":"kudo-design","metadata":{"name":"kudo::waker::stalled-pane-is-stopped","status::active":"true"}}
+{"event_kind":"assign","kind":"kin::assign","id":"1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b","hash":"1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b","parents":[],"ts":"2026-12-02T07:45:18.499257949Z","author":"YJ Park","provenance":"kudo-design","metadata":{"kin::target_root":"specs"}}
