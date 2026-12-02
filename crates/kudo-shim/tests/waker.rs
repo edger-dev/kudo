@@ -183,6 +183,9 @@ fn stale_panes_are_the_untraced_past_their_grace() {
     store
         .record_trace(&ctx, "lease-b", &TraceEvent::LeaseStart, T0 + 5)
         .unwrap();
+    store
+        .record_trace(&ctx, "lease-b", &TraceEvent::Wait, T0 + 6)
+        .unwrap();
     let stale = kudo_shim::waker::stale_panes(&store, &ctx, T0 + 15 * 60 + 1).unwrap();
     let jobs: Vec<&str> = stale.iter().map(|p| p.job.as_str()).collect();
     assert_eq!(jobs, vec!["job-a"]);
@@ -190,6 +193,37 @@ fn stale_panes_are_the_untraced_past_their_grace() {
         kudo_shim::waker::stale_panes(&store, &ctx, T0 + 60)
             .unwrap()
             .is_empty()
+    );
+}
+
+/// A pane whose lease traced only its start is stale: SessionStart ran, then
+/// the session hung before its first Stop. Any later event is work.
+#[test]
+fn a_pane_that_only_traced_its_start_is_stale() {
+    let store = store();
+    let ctx = due_check(&store, "lab", T0);
+    store
+        .record_pane(&ctx, "lease-hung", "yolo", "job-hung", T0)
+        .unwrap();
+    store
+        .record_pane(&ctx, "lease-worked", "yolo", "job-worked", T0)
+        .unwrap();
+    for lease in ["lease-hung", "lease-worked"] {
+        store
+            .record_trace(&ctx, lease, &TraceEvent::LeaseStart, T0 + 5)
+            .unwrap();
+    }
+    store
+        .record_trace(&ctx, "lease-worked", &TraceEvent::Wait, T0 + 6)
+        .unwrap();
+    let stale = kudo_shim::waker::stale_panes(&store, &ctx, T0 + 15 * 60 + 1).unwrap();
+    let jobs: Vec<&str> = stale.iter().map(|p| p.job.as_str()).collect();
+    assert_eq!(jobs, vec!["job-hung"]);
+    assert!(
+        kudo_shim::waker::stale_panes(&store, &ctx, T0 + 60)
+            .unwrap()
+            .is_empty(),
+        "not before the grace"
     );
 }
 
