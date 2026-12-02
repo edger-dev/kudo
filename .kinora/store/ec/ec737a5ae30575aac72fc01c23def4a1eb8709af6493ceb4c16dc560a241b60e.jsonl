@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b","hash":"040f8fb202544671cf0b13271d4da5197f90e3b2deb54fc2f9b3bab3036c1610","parents":["1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b"],"ts":"2026-12-02T07:53:45.90723244Z","author":"YJ Park","provenance":"kudo-design","metadata":{"name":"kudo::waker::stalled-pane-is-stopped","status::active":"true"}}
