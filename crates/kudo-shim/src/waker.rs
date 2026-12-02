@@ -59,7 +59,7 @@ impl Backoff {
 /// nothing at all, or only its own start. A worker that reached SessionStart
 /// and then hung before its first Stop looks exactly like that, and without
 /// this it would outlive every replacement. Stopped before another starts.
-// implements: 1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b@1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b
+// implements: 1d0de44d3f8952166f373935b85e004d0ae197046536f0fc91f900a2bed06d3b@040f8fb202544671cf0b13271d4da5197f90e3b2deb54fc2f9b3bab3036c1610
 pub fn stale_panes(
     store: &ContextStore,
     ctx: &ContextId,
@@ -267,21 +267,58 @@ pub async fn wake_once(
                 .and_then(Result::ok)
                 .unwrap_or_default()
         };
+        // Start only once every stale pane is settled, so a stop that cannot
+        // be confirmed never lets two workers run the same context.
+        let mut cleared = true;
         for pane in stale {
-            let _ = crate::jobs::kill(
-                hub,
-                crate::route::Target::node(pane.node.clone()),
-                crate::jobs::DEFAULT_JOB_CONNECTOR,
-                moco_job::wire::KillRequest {
-                    id: pane.job.clone(),
-                    caller: moco_job::wire::WireCaller::Console,
-                },
-            )
-            .await;
-            said.push(format!(
-                "stopped pane {} on {} (stalled before its first turn)",
-                pane.job, pane.node
-            ));
+            if backoff.stopped.contains_key(&pane.job) {
+                continue;
+            }
+            let settled = match job_state(hub, &pane).await {
+                Some(false) => {
+                    said.push(format!(
+                        "pane {} on {} was already gone",
+                        pane.job, pane.node
+                    ));
+                    true
+                }
+                Some(true) | None => {
+                    match crate::jobs::kill(
+                        hub,
+                        crate::route::Target::node(pane.node.clone()),
+                        crate::jobs::DEFAULT_JOB_CONNECTOR,
+                        moco_job::wire::KillRequest {
+                            id: pane.job.clone(),
+                            caller: moco_job::wire::WireCaller::Console,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            said.push(format!(
+                                "stopped pane {} on {} (stalled before its first turn)",
+                                pane.job, pane.node
+                            ));
+                            true
+                        }
+                        Err(e) => {
+                            said.push(format!(
+                                "could not stop pane {} on {} ({e}); not starting another",
+                                pane.job, pane.node
+                            ));
+                            false
+                        }
+                    }
+                }
+            };
+            if settled {
+                backoff.stopped.insert(pane.job, now);
+            } else {
+                cleared = false;
+            }
+        }
+        if !cleared {
+            continue;
         }
         let line = match crate::panes::start_by(
             hub,

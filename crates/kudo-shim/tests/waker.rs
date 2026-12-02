@@ -205,16 +205,39 @@ fn a_pane_that_only_traced_its_start_is_stale() {
     store
         .record_pane(&ctx, "lease-hung", "yolo", "job-hung", T0)
         .unwrap();
-    store
-        .record_pane(&ctx, "lease-worked", "yolo", "job-worked", T0)
-        .unwrap();
-    for lease in ["lease-hung", "lease-worked"] {
+    for (lease, job) in [
+        ("lease-worked", "job-worked"),
+        ("lease-pulled", "job-pulled"),
+        ("lease-tool", "job-tool"),
+    ] {
+        store.record_pane(&ctx, lease, "yolo", job, T0).unwrap();
+    }
+    for lease in ["lease-hung", "lease-worked", "lease-pulled", "lease-tool"] {
         store
             .record_trace(&ctx, lease, &TraceEvent::LeaseStart, T0 + 5)
             .unwrap();
     }
     store
         .record_trace(&ctx, "lease-worked", &TraceEvent::Wait, T0 + 6)
+        .unwrap();
+    store
+        .record_trace(
+            &ctx,
+            "lease-pulled",
+            &TraceEvent::Pull(kudo_context::ClaimId("c".repeat(64))),
+            T0 + 6,
+        )
+        .unwrap();
+    store
+        .record_trace(
+            &ctx,
+            "lease-tool",
+            &TraceEvent::ToolCall {
+                command: "ls".into(),
+                exit: Some(0),
+            },
+            T0 + 6,
+        )
         .unwrap();
     let stale = kudo_shim::waker::stale_panes(&store, &ctx, T0 + 15 * 60 + 1).unwrap();
     let jobs: Vec<&str> = stale.iter().map(|p| p.job.as_str()).collect();

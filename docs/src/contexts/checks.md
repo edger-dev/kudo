@@ -94,13 +94,15 @@ waker's own node. The waker starts workers only on the nodes in
 `KUDO_CONSOLE_WORKER_NODES`. Ordinary ready work auto-starts only when the
 context has an explicit wake node; without one, ordinary work still waits for a
 person. A context never gets a second worker while a lease is live or a pane is
-starting, so execution is serial by default. A context it woke is not woken again for 15 minutes, then 30, doubling up
-to 4 hours while its due item stays unanswered; a pane whose lease traced only
-its start is stopped before another starts, so a session that hung before its
-first Stop cannot pile up. Once the lease of a
-pane it started has ended, it stops that pane, so a finished worker's
-session does not linger (it never stops a pane a person started); a pane
-whose job is already gone holds nothing back. Woken workers default to the
+starting, so execution is serial by default. A context it woke is not woken
+again for 15 minutes, then 30, doubling up to 4 hours while its due item stays
+unanswered. When a context is due again, a pane whose lease traced nothing
+beyond its own start is stale — a session that hung before its first Stop
+looks exactly like that — and the waker stops it before starting another, and
+does not start one if the stop cannot be confirmed. Once the lease of a pane
+it started has ended, it stops that pane, so a finished worker's session does
+not linger; a finished pane a person started is never stopped. A pane whose
+job is already gone holds nothing back. Woken workers default to the
 waker's own node when it is one it may start on, else the first such node.
 It refuses to run without `KUDO_CONSOLE_WORKER_NODES`. It needs `KUDO_HUB_ADDR`, and the mirror settings
 (`KUDO_CONTEXT_MIRROR`, `AWS_*`) to see what other machines queued.
