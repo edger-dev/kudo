@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"assign","kind":"kin::assign","id":"94f1cdea1dd2eaac2d80b4ee688b898e5c69a20cac380fc2521088881771c5e1","hash":"94f1cdea1dd2eaac2d80b4ee688b898e5c69a20cac380fc2521088881771c5e1","parents":[],"ts":"2026-12-03T08:02:37.764780583Z","author":"YJ Park","provenance":"agy","metadata":{"kin::target_root":"specs"}}
+{"event_kind":"store","kind":"markdown","id":"94f1cdea1dd2eaac2d80b4ee688b898e5c69a20cac380fc2521088881771c5e1","hash":"94f1cdea1dd2eaac2d80b4ee688b898e5c69a20cac380fc2521088881771c5e1","parents":[],"ts":"2026-12-03T08:02:37.764780583Z","author":"YJ Park","provenance":"agy","metadata":{"name":"kudo::puppet::agy-wakes-on-a-background-waiter"}}
