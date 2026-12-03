@@ -19,10 +19,12 @@ description: Drive a remote session that is in puppet mode. Connect with its six
    It prints this session's `id` and `nonce`. Keep the nonce: it goes into
    request ids. If it cannot resolve this session, run `/kudo-session-list`,
    identify this session, rerun with `--session <id>`, and add `--session <id>`
-   to every later `kudo-shim puppet …` and `kudo-shim wait-message` command. Then prepare the mail wake exactly as **The wake**
-   in `/kudo-puppet-enter` describes: in Claude Code, append the Stop hook to
-   `hooks.Stop` (do not replace existing hooks); in agy, the background
-   waiter, armed at the end of every turn.
+   to every later `kudo-shim puppet …` and `kudo-shim wait-message` command.
+   Then arm the wake for this session's harness (read it from
+   `/kudo-session-list`): in Claude Code run `kudo-shim puppet hook
+   [--session <id>]`; in agy, arm the background waiter at the end of every
+   turn, exactly as **The wake** in `/kudo-puppet-enter` describes. For
+   `unknown`, ask YJ instead of guessing.
 
 3. Record the target so release can find it:
 
@@ -50,6 +52,9 @@ description: Drive a remote session that is in puppet mode. Connect with its six
 - `PUPPET OK`: say `driving <target>. Type prompts; /kudo-puppet-release ends it.`
 - `PUPPET DENIED` or no answer after a turn: tell YJ the target refused, run
   `kudo-shim puppet disable`, and stop.
+- If this controller session restarts, or its id changes, run
+  `/kudo-puppet-drive <target> <code>` again: the target accepts the new
+  correct-code HELLO, tells the old controller `BYE`, and keeps the drive.
 
 Every later prompt YJ types goes to the target, except:
 

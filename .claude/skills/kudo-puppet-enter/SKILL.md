@@ -23,8 +23,10 @@ target and the controller both need the mail wake described below.
    and `kudo-shim wait-message` command from here on.
    If YJ wants a code he chose, add `--code <six digits>`.
 
-2. Prepare the wake for this harness (see **The wake** below): in Claude
-   Code, install the Stop hook; in agy, nothing to install.
+2. Read this session's harness from `/kudo-session-list`. For `claude`,
+   install the Stop hook (see **The wake**); for `agy`, nothing to install —
+   arm a waiter at the end of each turn; for `unknown`, ask YJ which harness
+   before arming, and do not guess.
 
 3. Drain old mail once (`session_messages`) and drop it: old mail is not a
    prompt.
@@ -47,24 +49,19 @@ which exits 0 with no output. If step 1 needed `--session <id>`, add it to
 every `kudo-shim` command below. Use the absolute path from `command -v kudo-shim`
 if it prints one.
 
-**Claude Code** — a Stop hook with `asyncRewake`. Read
-`.claude/settings.local.json` in this session's workspace (create `{}` if
-absent). If no Stop hook already runs `kudo-shim wait-message`, **append** one
-entry to the existing `hooks.Stop` array — do not replace the file or any
-other hook:
+**Claude Code** — a Stop hook with `asyncRewake`. Install or refresh it with:
 
-```json
-{
-  "type": "command",
-  "command": "kudo-shim wait-message",
-  "timeout": 86400,
-  "asyncRewake": true
-}
+```
+kudo-shim puppet hook [--session <id>]
 ```
 
-Claude Code reloads settings without a restart; the workspace must be trusted
-for its hooks to run. The hook re-arms itself on every stop; the mail arrives
-as a system reminder.
+It merges one `kudo-shim wait-message` Stop hook (`timeout` 86400,
+`asyncRewake` true) into `.claude/settings.local.json`, preserving every other
+setting, and updates the hook if this session's id changed. `--settings <file>`
+points at another settings file; `--remove` takes only that hook out. Claude
+Code reloads settings without a restart; the workspace must be trusted for its
+hooks to run. The hook re-arms itself on every stop; mail arrives as a system
+reminder.
 
 **agy** — a background command. agy has no async hook (its hooks block the
 loop), but it resumes an idle agent when a background task it started
@@ -112,15 +109,18 @@ re-arm.
 
 - `PUPPET HELLO <code> FROM <id>`: the sender is authenticated by the message
   envelope, not by the body. Require `<id>` to equal the envelope sender and
-  the code to match; if a different controller is already recorded, answer
-  `PUPPET DENIED`. Otherwise record the controller immediately —
+  the code to match. A later correct-code HELLO replaces the controller — a
+  controller session can restart, and re-entering with the same code must be
+  able to take over. If an old controller was recorded, send it `PUPPET BYE`
+  best-effort (id `puppet-bye-<nonce>-<old id>`). Then record the new
+  controller immediately —
 
   ```
   kudo-shim puppet state --controller <authenticated sender id>
   ```
 
   — reply `PUPPET OK` with `session_send` id `puppet-ok-<nonce>`, and tell YJ
-  `<id> is driving`.
+  `<old id> was replaced by <id>` (or `<id> is driving` when there was none).
 - `PUPPET <code> #<n>: <prompt>` from the recorded controller with the right
   code: skip it if `n` is not greater than the last number this session ran.
   Otherwise run `<prompt>` as YJ's own prompt, with every tool and skill he

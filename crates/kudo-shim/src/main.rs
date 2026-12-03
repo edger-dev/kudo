@@ -42,6 +42,8 @@ usage:
                                  with it (a Stop hook's asyncRewake)
   kudo-shim puppet <enable|disable|status|state> [--session <id>]
                                  enter, leave or inspect puppet mode
+  kudo-shim puppet hook [--session <id>] [--settings <file>] [--remove]
+                                 merge or remove the mail-wake Stop hook
   kudo-shim --version | --help
 ";
 
@@ -268,12 +270,75 @@ async fn run_wait_message(args: &[String]) -> i32 {
     }
 }
 
+/// `kudo-shim puppet hook`: merge or remove the mail-wake Stop hook.
+fn install_wake_hook(args: &[String]) -> i32 {
+    let settings = arg_value(args, "--settings")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(".claude/settings.local.json")
+        });
+    if args.iter().any(|arg| arg == "--remove") {
+        return match kudo_shim::puppet::remove_wake_hook(&settings) {
+            Ok(kudo_shim::puppet::HookChange::Removed(0)) => {
+                println!("no wake hook in {}", settings.display());
+                0
+            }
+            Ok(kudo_shim::puppet::HookChange::Removed(n)) => {
+                println!("removed {n} wake hook(s) from {}", settings.display());
+                0
+            }
+            Ok(_) => 0,
+            Err(error) => {
+                eprintln!("cannot update {}: {error}", settings.display());
+                2
+            }
+        };
+    }
+    let parent = kudo_shim::session::mailbox_parent(None);
+    let session = kudo_shim::puppet::resolve_with_parent(
+        arg_value(args, "--session"),
+        |key| std::env::var(key).ok(),
+        &parent,
+    )
+    .map(|(session, _)| session);
+    let command = match &session {
+        Some(session) => format!("{} --session {session}", kudo_shim::puppet::WAKE_COMMAND),
+        None => kudo_shim::puppet::WAKE_COMMAND.to_owned(),
+    };
+    match kudo_shim::puppet::install_wake_hook(&settings, &command) {
+        Ok(change) => {
+            let what = match change {
+                kudo_shim::puppet::HookChange::Added => "wake hook added to",
+                kudo_shim::puppet::HookChange::Updated => "wake hook updated in",
+                kudo_shim::puppet::HookChange::Unchanged => "wake hook already current in",
+                kudo_shim::puppet::HookChange::Removed(_) => "wake hook removed from",
+            };
+            println!("{what} {}", settings.display());
+            if let Some(session) = session {
+                println!("id={session}");
+            } else {
+                println!("id=resolved-by-the-hook");
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("cannot update {}: {error}", settings.display());
+            2
+        }
+    }
+}
+
 /// `kudo-shim puppet <enable|disable|status|state>`.
 fn run_puppet(args: &[String]) -> i32 {
     let Some(command) = args.first().map(String::as_str) else {
         eprintln!("usage: kudo-shim puppet <enable|disable|status|state> [--session <id>]");
         return 2;
     };
+    if command == "hook" {
+        return install_wake_hook(args);
+    }
     let (session, parent) = match puppet_target(args) {
         Ok(target) => target,
         Err(error) => {

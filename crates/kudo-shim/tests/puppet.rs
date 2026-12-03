@@ -332,3 +332,99 @@ async fn one_prompt_per_wake_leaves_the_rest() {
     assert_eq!(rest.len(), 1, "the other prompt must stay pending");
     assert_ne!(rest[0].body, woken[0].body);
 }
+
+/// The wake hook is merged without losing anything, is idempotent, follows a
+/// changed session, and can be removed.
+#[test]
+fn puppet_hook_merges_idempotently_and_removes() {
+    let store = store();
+    let settings = store.join("settings.local.json");
+    std::fs::write(
+        &settings,
+        r#"{"permissions":{"allow":["Bash(ls:*)"]},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"other-hook"}]}]}}"#,
+    )
+    .unwrap();
+    let path = settings.to_str().unwrap();
+
+    let out = shim(
+        &store,
+        &["puppet", "hook", "--settings", path, "--session", "s1"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(text.contains("other-hook"), "{text}");
+    assert!(text.contains("Bash(ls:*)"), "{text}");
+    assert_eq!(text.matches("kudo-shim wait-message").count(), 1, "{text}");
+    assert!(
+        text.contains("kudo-shim wait-message --session s1"),
+        "{text}"
+    );
+    assert!(text.contains("\"asyncRewake\": true"), "{text}");
+    assert!(text.contains("\"timeout\": 86400"), "{text}");
+
+    // Running again is a no-op; a changed session updates the one hook.
+    let again = shim(
+        &store,
+        &["puppet", "hook", "--settings", path, "--session", "s1"],
+    );
+    assert!(again.status.success());
+    let moved = shim(
+        &store,
+        &["puppet", "hook", "--settings", path, "--session", "s2"],
+    );
+    assert!(moved.status.success());
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert_eq!(text.matches("kudo-shim wait-message").count(), 1, "{text}");
+    assert!(text.contains("--session s2"), "{text}");
+    assert!(!text.contains("--session s1"), "{text}");
+    assert!(text.contains("other-hook"), "{text}");
+
+    let off = shim(&store, &["puppet", "hook", "--settings", path, "--remove"]);
+    assert!(off.status.success());
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(!text.contains("kudo-shim wait-message"), "{text}");
+    assert!(text.contains("other-hook"), "{text}");
+    assert!(text.contains("Bash(ls:*)"), "{text}");
+}
+
+/// Invalid JSON is refused, and the file is left exactly as it was.
+#[test]
+fn puppet_hook_refuses_invalid_json() {
+    let store = store();
+    let settings = store.join("settings.local.json");
+    std::fs::write(&settings, "{ not json").unwrap();
+    let out = shim(
+        &store,
+        &["puppet", "hook", "--settings", settings.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{ not json");
+}
+
+/// A missing settings file is created, nested directory and all.
+#[test]
+fn puppet_hook_creates_a_missing_file() {
+    let store = store();
+    let settings = store.join("nested/settings.local.json");
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "hook",
+            "--settings",
+            settings.to_str().unwrap(),
+            "--session",
+            "s1",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(
+        text.contains("kudo-shim wait-message --session s1"),
+        "{text}"
+    );
+}

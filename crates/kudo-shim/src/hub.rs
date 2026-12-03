@@ -22,7 +22,6 @@ use hub_protocol::service::{
     ConsumerApiClient, DiagnosticsApiClient, SessionIngressClient, SessionServiceDispatcher,
 };
 use hub_protocol::{SessionInfo, SessionMessage, SigningKey};
-use kudo_worker::harness::HARNESS_ENV;
 use kudo_worker::{WorkerSetup, session_info};
 use tokio::sync::RwLock;
 
@@ -69,7 +68,7 @@ impl SessionEndpoint {
         let info = session_info(
             session.as_deref(),
             kudo_worker::env::node_name(),
-            std::env::var(HARNESS_ENV).unwrap_or_else(|_| "unknown".into()),
+            crate::harness::session_harness(),
             std::env::current_dir()
                 .map_err(|error| ShimError::Hub(error.to_string()))?
                 .display()

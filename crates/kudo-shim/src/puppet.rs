@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use hub_protocol::SessionMessage;
 use kudo_worker::SessionMailbox;
+use serde_json::{Map, Value, json};
 
 /// Where puppet state and generations live under the mailbox parent.
 const STATE_DIR: &str = "puppet";
@@ -204,30 +205,6 @@ fn new_code() -> String {
     format!("{:06}", value % 1_000_000)
 }
 
-/// Parse `/proc/<pid>/stat` after the command name: (parent pid, start time).
-fn proc_stat(pid: u32) -> Option<(u32, String)> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = text.get(text.rfind(')')? + 1..)?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // Field 3 is the state, so the parent is the second number here and the
-    // start time (overall field 22) is the twentieth.
-    Some((fields.get(1)?.parse().ok()?, (fields.get(19)?).to_string()))
-}
-
-/// The session's ancestors as (pid, start time), nearest first.
-fn ancestors(depth: usize) -> Vec<(u32, String)> {
-    let mut chain = Vec::new();
-    let mut pid = std::os::unix::process::parent_id();
-    while pid > 1 && chain.len() < depth {
-        let Some((parent, start)) = proc_stat(pid) else {
-            break;
-        };
-        chain.push((pid, start));
-        pid = parent;
-    }
-    chain
-}
-
 /// Where the shim records its CLI session. Under `$HOME`, not the store: the
 /// shim and a hook may resolve the store path differently, and this mapping is
 /// how the hook learns both the session and the shim's store.
@@ -284,7 +261,7 @@ pub fn remember_session(parent: &Path, session: &str) {
 
 /// [`remember_session`] against an explicit mapping directory.
 pub fn remember_session_at(cli_dir: &Path, parent: &Path, session: &str) {
-    for (pid, start) in ancestors(REMEMBER_DEPTH) {
+    for (pid, start) in crate::process::ancestors(REMEMBER_DEPTH) {
         let path = by_cli_path(cli_dir, pid, &start);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -333,7 +310,7 @@ pub fn resolve_with_parent_at(
     {
         return Some((id, default_parent.to_path_buf()));
     }
-    ancestors(RESOLVE_DEPTH)
+    crate::process::ancestors(RESOLVE_DEPTH)
         .into_iter()
         .find_map(|(pid, start)| {
             let record = read_cli_record(cli_dir, pid, &start)?;
@@ -400,4 +377,172 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
 /// Render mail as the wake message: sender and reply address, one block each.
 pub fn render(messages: &[SessionMessage]) -> String {
     kudo_worker::render_messages(messages)
+}
+
+/// The command every wake hook runs.
+pub const WAKE_COMMAND: &str = "kudo-shim wait-message";
+/// How long the Stop hook may wait (24 h).
+pub const WAKE_TIMEOUT: u64 = 86_400;
+
+/// What installing or removing the wake hook changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookChange {
+    Added,
+    Updated,
+    Unchanged,
+    Removed(usize),
+}
+
+/// Install or update the `wait-message` Stop hook in `settings`, preserving
+/// everything else. `command` is the full command line the hook runs.
+// implements: ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65@ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65
+pub fn install_wake_hook(settings: &Path, command: &str) -> std::io::Result<HookChange> {
+    let mut value = read_settings(settings)?;
+    let change = merge_wake_hook(&mut value, command)?;
+    if change != HookChange::Unchanged {
+        write_settings(settings, &value)?;
+    }
+    Ok(change)
+}
+
+/// Remove every wake hook from `settings`, preserving everything else.
+pub fn remove_wake_hook(settings: &Path) -> std::io::Result<HookChange> {
+    let mut value = read_settings(settings)?;
+    let removed = drop_wake_hooks(&mut value)?;
+    if removed > 0 {
+        write_settings(settings, &value)?;
+    }
+    Ok(HookChange::Removed(removed))
+}
+
+fn read_settings(path: &Path) -> std::io::Result<Value> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {error}", path.display()),
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_settings(path: &Path, value: &Value) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    text.push('\n');
+    let tmp = path.with_extension(format!("{}.tmp", kudo_worker::new_lease_id()?));
+    std::fs::write(&tmp, text)?;
+    let mode = std::fs::metadata(path)
+        .map(|metadata| metadata.permissions().mode())
+        .unwrap_or(0o600);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    std::fs::rename(tmp, path)
+}
+
+fn as_object<'a>(value: &'a mut Value, what: &str) -> std::io::Result<&'a mut Map<String, Value>> {
+    value.as_object_mut().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{what} is not a JSON object"),
+        )
+    })
+}
+
+fn hook_command(hook: &Value) -> Option<&str> {
+    hook.get("command").and_then(Value::as_str)
+}
+
+fn is_wake_hook(hook: &Value) -> bool {
+    hook_command(hook).is_some_and(|command| command.contains(WAKE_COMMAND))
+}
+
+fn wake_hook(command: &str) -> Value {
+    json!({
+        "type": "command",
+        "command": command,
+        "timeout": WAKE_TIMEOUT,
+        "asyncRewake": true,
+    })
+}
+
+fn merge_wake_hook(root: &mut Value, command: &str) -> std::io::Result<HookChange> {
+    if !root.is_object() {
+        *root = json!({});
+    }
+    let root = as_object(root, "the settings file")?;
+    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
+    let hooks = as_object(hooks, "hooks")?;
+    let stop = hooks.entry("Stop").or_insert_with(|| json!([]));
+    let Some(stop) = stop.as_array_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "hooks.Stop is not a JSON array",
+        ));
+    };
+
+    let wanted = wake_hook(command);
+    for group in stop.iter_mut() {
+        let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for hook in inner.iter_mut() {
+            if is_wake_hook(hook) {
+                if *hook == wanted {
+                    return Ok(HookChange::Unchanged);
+                }
+                *hook = wanted;
+                return Ok(HookChange::Updated);
+            }
+        }
+    }
+    stop.push(json!({ "hooks": [wake_hook(command)] }));
+    Ok(HookChange::Added)
+}
+
+fn drop_wake_hooks(root: &mut Value) -> std::io::Result<usize> {
+    if !root.is_object() {
+        return Ok(0);
+    }
+    let root = as_object(root, "the settings file")?;
+    let Some(hooks) = root.get_mut("hooks") else {
+        return Ok(0);
+    };
+    let hooks = as_object(hooks, "hooks")?;
+    let Some(stop) = hooks.get_mut("Stop") else {
+        return Ok(0);
+    };
+    let Some(stop) = stop.as_array_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "hooks.Stop is not a JSON array",
+        ));
+    };
+    let mut removed = 0;
+    for group in stop.iter_mut() {
+        let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let before = inner.len();
+        inner.retain(|hook| !is_wake_hook(hook));
+        removed += before - inner.len();
+    }
+    stop.retain(|group| {
+        group
+            .get("hooks")
+            .and_then(Value::as_array)
+            .is_none_or(|inner| !inner.is_empty())
+    });
+    if stop.is_empty() {
+        hooks.remove("Stop");
+    }
+    if hooks.is_empty() {
+        root.remove("hooks");
+    }
+    Ok(removed)
 }

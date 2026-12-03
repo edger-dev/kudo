@@ -25,6 +25,11 @@ still finds the right mail and state. It is written for the direct parent
 only: a shared ancestor (a tmux server) would let one session resolve to
 another.
 
+A session reports its harness as `KUDO_AGENT_HARNESS` when the launcher sets
+it, else as the first recognized CLI above the shim — `claude`, `agy`, `kimi`
+(or `kimi-code`) — and only then `unknown`. That is what lets the skills
+choose the right wake; for `unknown` they ask rather than guess.
+
 Each `Stop` starts a new waiter and supersedes the old one. A superseded
 waiter that already took mail puts it back before exiting; only the newest
 waiter wakes the session, and each wake carries one message, so one prompt is
@@ -32,29 +37,17 @@ run per turn.
 
 ### Claude Code
 
-The Stop hook the skills append when it is missing:
+The skills install the Stop hook with a command, not a hand-merged file:
 
-```json
-{
-  "hooks": {
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "kudo-shim wait-message",
-            "timeout": 86400,
-            "asyncRewake": true
-          }
-        ]
-      }
-    ]
-  }
-}
+```
+kudo-shim puppet hook [--session <id>] [--settings <file>]
 ```
 
-Claude Code reloads settings edits into a running session; the workspace must
-be trusted for project hooks to run. The wake needs a long-lived interactive
+It merges one `wait-message` Stop hook (`timeout` 86400, `asyncRewake` true)
+into `.claude/settings.local.json`, preserving every other setting, updates it
+when the session id changes, and is idempotent. `--remove` takes only that
+hook out. Claude Code reloads settings edits into a running session; the
+workspace must be trusted for project hooks to run. The wake needs a long-lived interactive
 session — async hooks are killed in headless `-p` runs.
 
 ### agy
@@ -98,8 +91,10 @@ target → controller        controller → target
   PUPPET BYE
 ```
 
-A target accepts one controller after a correct `HELLO`, runs one prompt per
-wake exactly as the user would have, records the number, and replies with id
+A target accepts a correct-code `HELLO`; a later correct-code `HELLO` takes
+the controller slot from an earlier one (the old controller is told `BYE`
+best-effort), so a restarted controller can re-enter with the same code. It
+runs one prompt per wake exactly as the user would have, records the number, and replies with id
 `reply-<id of the prompt message>` so a retried prompt is not run twice. Three
 wrong codes and it leaves. The controller records the target and code,
 forwards each prompt verbatim, and shows each reply unchanged; a prompt
