@@ -55,7 +55,8 @@ mailbox admission. `kudo-shim doctor <session-id>` prints the same report from a
 consumer-only connection without registering another session.
 Worker sessions receive pending messages as their next Stop-hook prompt, with the
 authenticated sender and reply address. Bare sessions retrieve theirs with
-`session_messages`. Kudo never types a message into a terminal implicitly.
+`session_messages`, or wake on them in [puppet mode](./puppet.md). Kudo never
+types a message into a terminal implicitly.
 
 A harness may run several MCP clients for one agent. Its launcher should give all
 of them the same `KUDO_SESSION_ID`: they appear once in `session_list` and share

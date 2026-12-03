@@ -11,6 +11,7 @@
 - [Agent tools](./process-manager/tools.md)
 - [Deployment](./process-manager/deployment.md)
 - [A remote MCP client](./process-manager/remote-client.md)
+- [Puppet mode](./process-manager/puppet.md)
 
 # Contexts
 

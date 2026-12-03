@@ -1,0 +1,31 @@
+---
+name: kudo-puppet-exit
+description: Leave puppet mode on this session — tell the controller with PUPPET BYE and clear the local puppet state. Use on "/kudo-puppet-exit", "stop puppet mode", or "hand the session back".
+---
+
+# kudo-puppet-exit — take this session back
+
+1. Read the state: `kudo-shim puppet status`. It prints the role, code,
+   controller and seq, or `puppet off`.
+
+2. If a controller is recorded, tell it:
+
+   ```
+   session_send {
+     "target": "<controller>",
+     "id": "puppet-bye-<code>",
+     "body": "PUPPET BYE"
+   }
+   ```
+
+   If delivery fails (the controller is gone), say so; still continue.
+
+3. Clear the state:
+
+   ```
+   kudo-shim puppet disable
+   ```
+
+4. Tell YJ `puppet off. <n> prompt(s) ran.` Leave the inert `wait-message`
+   Stop hook in place — it does nothing without state, and removing it from a
+   shared settings file could disturb other sessions.
