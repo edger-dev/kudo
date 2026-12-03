@@ -30,7 +30,9 @@ waiter that already took mail puts it back before exiting; only the newest
 waiter wakes the session, and each wake carries one message, so one prompt is
 run per turn.
 
+### Claude Code
 
+The Stop hook the skills append when it is missing:
 
 ```json
 {
@@ -70,7 +72,10 @@ The agent arms it as the last step of every turn while puppet state exists,
 and only when no waiter task of its own is still running: a second waiter
 would supersede the first, whose exit-0 completion is a wake with no mail.
 Exit 2 carries one message; exit 0 with no output is a superseded or disabled
-waiter. Nothing else changes — the background command's ancestors reach the
+waiter; exit 0 with output is an error. When mail is already waiting, the
+waiter returns before `run_command` backgrounds it, so the tool result itself
+is the wake and must be handled in the same turn — the mail is already taken
+from the mailbox. Nothing else changes — the background command's ancestors reach the
 agy process that started the shim, so the by-CLI mapping resolves its
 session, and `puppet disable` still ends a running waiter.
 

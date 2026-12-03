@@ -19,7 +19,7 @@ description: Drive a remote session that is in puppet mode. Connect with its six
    It prints this session's `id` and `nonce`. Keep the nonce: it goes into
    request ids. If it cannot resolve this session, run `/kudo-session-list`,
    identify this session, rerun with `--session <id>`, and add `--session <id>`
-   to `wait-message` too. Then prepare the mail wake exactly as **The wake**
+   to every later `kudo-shim puppet …` and `kudo-shim wait-message` command. Then prepare the mail wake exactly as **The wake**
    in `/kudo-puppet-enter` describes: in Claude Code, append the Stop hook to
    `hooks.Stop` (do not replace existing hooks); in agy, the background
    waiter, armed at the end of every turn.
@@ -72,8 +72,10 @@ summarising, no acting on it. Then arm the wake (agy) and end the turn.
 
 ## On each wake
 
-The waiter delivers **one** message per wake. In agy, a waiter task that
-exits 0 with no output carried no mail; re-arm and end the turn. `PUPPET REPLY #<n>: <answer>`
+The waiter delivers **one** message per wake. In agy, follow the exit-code
+rules in **The wake** of `/kudo-puppet-enter`: a waiter that returns inline is
+a wake to handle now; exit 0 with no output carried no mail — arm again only
+if no waiter task is running and `kudo-shim puppet status` shows a role. `PUPPET REPLY #<n>: <answer>`
 from the target: show `<answer>` unchanged under `[<target-short> #<n>]`. Do
 not edit, summarise or continue the remote work yourself. A reply for an older
 `<n>` is shown too, labelled with its number. `PUPPET BYE` on its own means the

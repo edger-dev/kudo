@@ -2,7 +2,8 @@
 //!
 //! A target and a controller each hold a small state file keyed by session id;
 //! a Stop hook running `kudo-shim wait-message` blocks on the session's
-//! mailbox and exits 2 with the mail, which wakes an idle Claude Code session.
+//! mailbox and exits 2 with the mail, which wakes an idle Claude Code session;
+//! run as a background command, its completion wakes an idle agy session.
 //!
 //! implements: 062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008@062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008
 //! implements: f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0@eff3164ee0b1fb0893f49d1e39d6db3c3d4ae7a2ad8c73955ba3188d4f7dc930
