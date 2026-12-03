@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"assign","kind":"kin::assign","id":"43ec0efc7984f073528a905825dc2373e2b6ac4231668df491e3d5294f723e4a","hash":"43ec0efc7984f073528a905825dc2373e2b6ac4231668df491e3d5294f723e4a","parents":[],"ts":"2026-12-03T09:21:57.347917439Z","author":"YJ Park","provenance":"office keep inbox, 2026-12-03","metadata":{"kin::target_root":"inbox"}}
+{"event_kind":"store","kind":"markdown","id":"43ec0efc7984f073528a905825dc2373e2b6ac4231668df491e3d5294f723e4a","hash":"43ec0efc7984f073528a905825dc2373e2b6ac4231668df491e3d5294f723e4a","parents":[],"ts":"2026-12-03T09:21:57.347917439Z","author":"YJ Park","provenance":"office keep inbox, 2026-12-03","metadata":{"name":"note-shim-timeout-never-redials"}}
