@@ -142,6 +142,31 @@ impl SessionMailbox {
         }
         Ok(messages)
     }
+
+    /// Put taken messages back as pending: a waiter that lost its race must
+    /// not swallow them. The seen markers are cleared so `take` returns them
+    /// again; the caller holds no lock across calls, so this is its own.
+    pub fn put_back(&self, messages: &[SessionMessage]) -> std::io::Result<()> {
+        let _lock = self.lock()?;
+        for message in messages {
+            let text = facet_json::to_string(message)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            let target = self.dir.join(format!("{}.json", file_name(&message.id)));
+            let tmp = self.dir.join(format!(
+                ".{}.{}.tmp",
+                file_name(&message.id),
+                crate::new_lease_id()?
+            ));
+            std::fs::write(&tmp, &text)?;
+            std::fs::rename(tmp, target)?;
+            match std::fs::remove_file(self.seen_path(&message.id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Render pending messages with authenticated sender and reply addresses.

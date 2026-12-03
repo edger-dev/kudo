@@ -5,7 +5,7 @@
 //! mailbox and exits 2 with the mail, which wakes an idle Claude Code session.
 //!
 //! implements: 062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008@062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008
-//! implements: f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0@f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0
+//! implements: f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0@4111f9dab5ad856b9ee84e117680aa0ee9b6ec4d7e379dfd8d45dc4e6254168f
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -16,14 +16,12 @@ use kudo_worker::SessionMailbox;
 
 /// Where puppet state and generations live under the mailbox parent.
 const STATE_DIR: &str = "puppet";
-/// Where the shim records which session belongs to which CLI process.
-const BY_CLI_DIR: &str = "by-cli";
 /// How often the waiter looks at the mailbox.
 const POLL: Duration = Duration::from_millis(250);
-/// How far up the process tree the shim writes its session to.
-const REMEMBER_DEPTH: usize = 3;
-/// How far up the hook reads it. One more than the writer, so an exec'd
-/// wrapper and a shell-spawned hook still meet.
+/// The shim records only its direct parent, the CLI. Writing shared ancestors
+/// (a tmux server, a login shell) would let one session resolve to another.
+const REMEMBER_DEPTH: usize = 1;
+/// The hook may read through a shell between it and the CLI.
 const RESOLVE_DEPTH: usize = 4;
 
 /// What a session is in puppet mode for.
@@ -64,6 +62,9 @@ pub struct State {
     pub target: Option<String>,
     /// The last prompt number a target ran.
     pub seq: u64,
+    /// A fresh random token per pairing. Message ids carry it, so re-entering
+    /// with the same code does not collide with ids the mailbox has seen.
+    pub nonce: Option<String>,
 }
 
 /// What a waiter found.
@@ -122,10 +123,21 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
                 state.target = Some(value.to_owned());
             }
             Some(("seq", value)) => state.seq = value.parse().unwrap_or(0),
+            Some(("nonce", value)) if !value.is_empty() => state.nonce = Some(value.to_owned()),
             _ => {}
         }
     }
+    // A file with no role is not puppet mode; do not wait on it.
+    state.role?;
     Some(state)
+}
+
+/// A value as one state-file line: no newlines, no carriage returns.
+fn one_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect()
 }
 
 /// Replace the session's state.
@@ -134,12 +146,13 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
     let dir = path.parent().unwrap_or(parent);
     std::fs::create_dir_all(dir)?;
     let text = format!(
-        "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\n",
+        "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\nnonce={}\n",
         state.role.map_or("", Role::as_str),
-        state.code.as_deref().unwrap_or(""),
-        state.controller.as_deref().unwrap_or(""),
-        state.target.as_deref().unwrap_or(""),
-        state.seq
+        one_line(state.code.as_deref().unwrap_or("")),
+        one_line(state.controller.as_deref().unwrap_or("")),
+        one_line(state.target.as_deref().unwrap_or("")),
+        state.seq,
+        one_line(state.nonce.as_deref().unwrap_or(""))
     );
     let tmp = dir.join(format!(".{}.tmp", token(session)));
     std::fs::write(&tmp, text)?;
@@ -157,11 +170,13 @@ pub fn enable(
         role: Some(role),
         code: match role {
             Role::Target => Some(code.unwrap_or_else(new_code)),
-            Role::Drive => None,
+            // A controller keeps the code it was given, for QUIT and status.
+            Role::Drive => code,
         },
         controller: None,
         target: None,
         seq: 0,
+        nonce: kudo_worker::new_lease_id().ok(),
     };
     save(parent, session, &state)?;
     let _ = std::fs::remove_file(generation_path(parent, session));
@@ -212,19 +227,71 @@ fn ancestors(depth: usize) -> Vec<(u32, String)> {
     chain
 }
 
-fn by_cli_path(parent: &Path, pid: u32, start: &str) -> PathBuf {
-    parent.join(BY_CLI_DIR).join(format!("{pid}-{start}"))
+/// Where the shim records its CLI session. Under `$HOME`, not the store: the
+/// shim and a hook may resolve the store path differently, and this mapping is
+/// how the hook learns both the session and the shim's store.
+fn cli_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(".local/state/kudo/cli")
 }
 
-/// Record `session` against this process's ancestors, so a hook spawned by the
-/// same CLI can find the mailbox without `KUDO_SESSION_ID`.
+fn by_cli_path(cli_dir: &Path, pid: u32, start: &str) -> PathBuf {
+    cli_dir.join(format!("{pid}-{start}"))
+}
+
+/// One by-CLI mapping: the session, and the store its shim writes mail under.
+struct CliRecord {
+    session: String,
+    store: Option<PathBuf>,
+}
+
+fn read_cli_record(cli_dir: &Path, pid: u32, start: &str) -> Option<CliRecord> {
+    let text = std::fs::read_to_string(by_cli_path(cli_dir, pid, start)).ok()?;
+    let mut session = None;
+    let mut store = None;
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("id", value)) if !value.is_empty() => session = Some(value.to_owned()),
+            Some(("store", value)) if !value.is_empty() => {
+                store = Some(PathBuf::from(value));
+            }
+            _ => {}
+        }
+    }
+    if session.is_none() {
+        // An older mapping was just the id, with no store.
+        let bare = text.trim();
+        if !bare.is_empty() && !bare.contains('=') {
+            session = Some(bare.to_owned());
+        }
+    }
+    Some(CliRecord {
+        session: session?,
+        store,
+    })
+}
+
+/// Record `session` against this process's direct parent — the CLI — so a hook
+/// it spawns can find the mailbox without `KUDO_SESSION_ID`. Only the direct
+/// parent: writing shared ancestors (a tmux server, a login shell) would let
+/// one session resolve to another.
 pub fn remember_session(parent: &Path, session: &str) {
+    remember_session_at(&cli_dir(), parent, session);
+}
+
+/// [`remember_session`] against an explicit mapping directory.
+pub fn remember_session_at(cli_dir: &Path, parent: &Path, session: &str) {
     for (pid, start) in ancestors(REMEMBER_DEPTH) {
-        let path = by_cli_path(parent, pid, &start);
+        let path = by_cli_path(cli_dir, pid, &start);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, session);
+        let _ = std::fs::write(
+            path,
+            format!("id={}\nstore={}\n", one_line(session), parent.display()),
+        );
     }
 }
 
@@ -235,22 +302,45 @@ pub fn resolve_session(
     env: impl Fn(&str) -> Option<String>,
     parent: &Path,
 ) -> Option<String> {
+    resolve_with_parent(arg, env, parent).map(|(session, _)| session)
+}
+
+/// The session id and the store it actually uses. The by-CLI mapping carries
+/// the shim's store, so a hook whose own environment points elsewhere still
+/// finds the state and mailbox the session really has.
+pub fn resolve_with_parent(
+    arg: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+    default_parent: &Path,
+) -> Option<(String, PathBuf)> {
+    resolve_with_parent_at(&cli_dir(), arg, env, default_parent)
+}
+
+/// [`resolve_with_parent`] against an explicit mapping directory.
+pub fn resolve_with_parent_at(
+    cli_dir: &Path,
+    arg: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+    default_parent: &Path,
+) -> Option<(String, PathBuf)> {
     if let Some(arg) = arg.map(str::trim).filter(|arg| !arg.is_empty()) {
-        return Some(arg.to_owned());
+        return Some((arg.to_owned(), default_parent.to_path_buf()));
     }
     if let Some(id) = env(crate::SESSION_ID_ENV)
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty())
     {
-        return Some(id);
+        return Some((id, default_parent.to_path_buf()));
     }
     ancestors(RESOLVE_DEPTH)
         .into_iter()
         .find_map(|(pid, start)| {
-            std::fs::read_to_string(by_cli_path(parent, pid, &start))
-                .ok()
-                .map(|id| id.trim().to_owned())
-                .filter(|id| !id.is_empty())
+            let record = read_cli_record(cli_dir, pid, &start)?;
+            let store = record
+                .store
+                .filter(|store| store.is_dir())
+                .unwrap_or_else(|| default_parent.to_path_buf());
+            Some((record.session, store))
         })
 }
 
@@ -266,14 +356,37 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
     let mine = kudo_worker::new_lease_id().map_err(std::io::Error::other)?;
     std::fs::write(&generation, &mine)?;
     let mailbox = SessionMailbox::new(parent, session);
-    let deadline = window.map(|window| Instant::now() + window);
+    let deadline = match window {
+        Some(window) => Some(Instant::now().checked_add(window).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the wait window is too long",
+            )
+        })?),
+        None => None,
+    };
     loop {
         let current = std::fs::read_to_string(&generation).unwrap_or_default();
         if current.trim() != mine {
             return Ok(Wait::Superseded);
         }
-        let messages = mailbox.take()?;
+        let mut messages = mailbox.take()?;
         if !messages.is_empty() {
+            // Mail can land between the check above and the take: a waiter
+            // that lost the race must hand it back, not swallow it.
+            if std::fs::read_to_string(&generation)
+                .unwrap_or_default()
+                .trim()
+                != mine
+            {
+                mailbox.put_back(&messages)?;
+                return Ok(Wait::Superseded);
+            }
+            // One prompt per wake: the rest stay pending for the next stop.
+            if messages.len() > 1 {
+                mailbox.put_back(&messages[1..])?;
+                messages.truncate(1);
+            }
             return Ok(Wait::Woke(messages));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {

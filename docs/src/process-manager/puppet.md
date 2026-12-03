@@ -16,10 +16,19 @@ as a system reminder. No polling turn is spent.
 The hook is inert unless puppet state exists for its session, so one hook in
 the workspace settings serves every session in it. The waiter finds its
 session from `--session`, then `KUDO_SESSION_ID`, then a mapping the shim
-writes at startup against the CLI's process id: hooks inherit the CLI's
-environment, not the MCP server's, and the `kudo-mcp` wrapper sets
-`KUDO_SESSION_ID` only for MCP processes. Each `Stop` starts a new waiter and
-supersedes the old one; a superseded waiter exits without taking mail.
+writes at startup against its direct parent — the CLI. Hooks inherit the CLI's
+environment, not the MCP server's, and only an MCP launcher that sets
+`KUDO_SESSION_ID` bridges the two. The mapping lives under
+`~/.local/state/kudo/cli`, outside the store, and carries the store the shim
+actually uses, so a hook whose own environment resolves a different store
+still finds the right mail and state. It is written for the direct parent
+only: a shared ancestor (a tmux server) would let one session resolve to
+another.
+
+Each `Stop` starts a new waiter and supersedes the old one. A superseded
+waiter that already took mail puts it back before exiting; only the newest
+waiter wakes the session, and each wake carries one message, so one prompt is
+run per turn.
 
 Settings the skills merge when the hook is missing:
 
@@ -50,25 +59,31 @@ and `wait-message` command are harness-independent.
 
 ## The protocol
 
-The two roles are enabled per session with `kudo-shim puppet enable --role
-target|drive`; state (role, code, controller, target, last prompt number) is
-a small file under the mailbox parent. Only bodies beginning `PUPPET ` are
-acted on.
+Puppet mode is for bare sessions; a worker's own Stop hook already drains its
+mailbox. The two roles are enabled per session with `kudo-shim puppet enable
+--role target|drive`; state (role, code, controller, target, last prompt
+number, pairing nonce) is a small file under the mailbox parent. Only bodies
+beginning `PUPPET ` are acted on.
 
 ```
-target → controller      controller → target
-  PUPPET OK                PUPPET HELLO <code> FROM <id>
-  PUPPET DENIED            PUPPET <code> #<n>: <prompt>
-  PUPPET REPLY #<n>: …     PUPPET QUIT
+target → controller        controller → target
+  PUPPET OK                  PUPPET HELLO <code> FROM <id>
+  PUPPET DENIED              PUPPET <code> #<n>: <prompt>
+  PUPPET REPLY #<n>: …       PUPPET <code> QUIT
   PUPPET BYE
 ```
 
 A target accepts one controller after a correct `HELLO`, runs one prompt per
-wake exactly as the user would have, records the number, and replies with
-message id `drive-<code>-<n>` so a retried prompt is not run twice. Three
-wrong codes and it leaves. The controller records the target id, forwards each
-prompt verbatim, and shows each reply unchanged; a prompt beginning `local:`
-runs locally instead.
+wake exactly as the user would have, records the number, and replies with id
+`reply-<id of the prompt message>` so a retried prompt is not run twice. Three
+wrong codes and it leaves. The controller records the target and code,
+forwards each prompt verbatim, and shows each reply unchanged; a prompt
+beginning `local:` runs locally instead.
+
+Message ids carry a random per-pairing nonce (`puppet-hello-<nonce>`,
+`drive-<nonce>-<n>`, …). The mailbox remembers every id it has delivered, so a
+fixed id would be silently dropped on a later pairing with the same code; the
+nonce makes re-entering with a chosen code work.
 
 The code keeps stray mail in the same mesh from being executed; it is not a
 security boundary. The hub's authenticated identity is.
@@ -81,7 +96,7 @@ security boundary. The hub's authenticated identity is.
 | `/kudo-puppet-enter` | target | enables target mode, shows the code, installs the hook |
 | `/kudo-puppet-exit` | target | tells the controller `BYE`, clears state |
 | `/kudo-puppet-drive` | controller | connects with the code, forwards prompts, shows replies |
-| `/kudo-puppet-release` | controller | sends `QUIT`, waits for `BYE`, clears state |
+| `/kudo-puppet-release` | controller | sends `<code> QUIT`, waits for `BYE`, clears state |
 
 Names follow `kudo-<noun>-<verb>`, like the MCP tools' `session_list` and
 `job_list`.

@@ -6,17 +6,21 @@ description: List the live agent sessions in the kudo mesh with their id, node, 
 # kudo-session-list — who is live
 
 Call the kudo MCP tool `session_list`. It returns the live sessions on this
-hub and its one-hop peers.
+hub and its one-hop peers, one per line as `<id> on <node> · <harness> ·
+<workspace>` (peer sessions as `<peer>::<id>`).
 
-Show one line per session, in this order:
+Show the tool's output as-is; do not reformat its fields.
+
+To mark this session, run:
 
 ```
-<id>  <node>  <harness>  <workspace>
+kudo-shim puppet status
 ```
 
-Mark this session with `← here` when its workspace is the session's current
-directory and its harness matches (ask if two entries match). Peer sessions
-appear as `<peer>::<id>`.
+If it resolves, the `id=` line names this session — mark that line `← here`.
+If it does not resolve, fall back to the entry whose workspace is the current
+directory and harness matches, and say the match is inferred; two sessions in
+one workspace are indistinguishable that way.
 
 Do not send anything, and do not guess a session from a hostname alone.
 `session_list` is a registration snapshot, not proof of reachability; say so

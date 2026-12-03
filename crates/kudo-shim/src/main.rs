@@ -217,37 +217,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The value after `--name` in `args`.
+/// The value after `--name` in `args`; a following flag is not a value.
 fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|arg| arg == name)
-        .and_then(|at| args.get(at + 1))
+    let at = args.iter().position(|arg| arg == name)?;
+    args.get(at + 1)
         .map(String::as_str)
+        .filter(|value| !value.starts_with("--"))
 }
 
-/// The mailbox parent for a bare session: where its state and mail live.
-fn puppet_parent() -> std::path::PathBuf {
-    kudo_shim::session::mailbox_parent(None)
-}
-
-/// The session a puppet command acts on, or a reason it cannot be told.
-fn puppet_session(args: &[String], parent: &std::path::Path) -> Result<String, String> {
-    kudo_shim::puppet::resolve_session(arg_value(args, "--session"), |key| std::env::var(key).ok(), parent)
-        .ok_or_else(|| {
-            "cannot tell which session this is: pass --session, or run it where the kudo MCP server runs"
-                .to_owned()
-        })
+/// The session a puppet command acts on and the store its shim really uses,
+/// or a reason it cannot be told.
+fn puppet_target(args: &[String]) -> Result<(String, std::path::PathBuf), String> {
+    let parent = kudo_shim::session::mailbox_parent(None);
+    kudo_shim::puppet::resolve_with_parent(
+        arg_value(args, "--session"),
+        |key| std::env::var(key).ok(),
+        &parent,
+    )
+    .ok_or_else(|| {
+        "cannot tell which session this is: pass --session, or run it where the kudo MCP server runs"
+            .to_owned()
+    })
 }
 
 /// A hook's wait: exit 0 quietly when inert, 2 with the mail when it lands.
 async fn run_wait_message(args: &[String]) -> i32 {
-    let parent = puppet_parent();
-    let Ok(session) = puppet_session(args, &parent) else {
+    let Ok((session, parent)) = puppet_target(args) else {
         return 0; // a hook with no session is inert, not an error
     };
-    let window = arg_value(args, "--window")
-        .and_then(|secs| secs.parse::<u64>().ok())
-        .map(Duration::from_secs);
+    let window = match arg_value(args, "--window") {
+        Some(secs) => match secs.parse::<u64>() {
+            Ok(secs) => Some(Duration::from_secs(secs)),
+            Err(_) => {
+                eprintln!("--window takes a number of seconds");
+                return 1;
+            }
+        },
+        None => None,
+    };
     match kudo_shim::puppet::wait(&parent, &session, window).await {
         Ok(kudo_shim::puppet::Wait::Woke(messages)) => {
             eprintln!("{}", kudo_shim::puppet::render(&messages));
@@ -263,13 +270,12 @@ async fn run_wait_message(args: &[String]) -> i32 {
 
 /// `kudo-shim puppet <enable|disable|status|state>`.
 fn run_puppet(args: &[String]) -> i32 {
-    let parent = puppet_parent();
     let Some(command) = args.first().map(String::as_str) else {
         eprintln!("usage: kudo-shim puppet <enable|disable|status|state> [--session <id>]");
         return 2;
     };
-    let session = match puppet_session(args, &parent) {
-        Ok(session) => session,
+    let (session, parent) = match puppet_target(args) {
+        Ok(target) => target,
         Err(error) => {
             eprintln!("{error}");
             return 2;
@@ -308,6 +314,9 @@ fn run_puppet(args: &[String]) -> i32 {
                     if let Some(code) = state.code {
                         println!("code={code}");
                     }
+                    if let Some(nonce) = state.nonce {
+                        println!("nonce={nonce}");
+                    }
                     0
                 }
                 Err(error) => {
@@ -334,6 +343,7 @@ fn run_puppet(args: &[String]) -> i32 {
                 println!("controller={}", state.controller.as_deref().unwrap_or(""));
                 println!("target={}", state.target.as_deref().unwrap_or(""));
                 println!("seq={}", state.seq);
+                println!("nonce={}", state.nonce.as_deref().unwrap_or(""));
                 0
             }
             None => {
@@ -346,14 +356,30 @@ fn run_puppet(args: &[String]) -> i32 {
                 eprintln!("puppet off. id={session}");
                 return 1;
             };
-            if let Some(controller) = arg_value(args, "--controller") {
-                state.controller = Some(controller.to_owned());
+            for (flag, slot) in [
+                ("--controller", &mut state.controller),
+                ("--target", &mut state.target),
+            ] {
+                if args.iter().any(|arg| arg == flag) {
+                    let Some(value) = arg_value(args, flag) else {
+                        eprintln!("{flag} needs a session id");
+                        return 2;
+                    };
+                    *slot = Some(value.to_owned());
+                }
             }
-            if let Some(target) = arg_value(args, "--target") {
-                state.target = Some(target.to_owned());
-            }
-            if let Some(seq) = arg_value(args, "--seq").and_then(|seq| seq.parse().ok()) {
-                state.seq = seq;
+            if args.iter().any(|arg| arg == "--seq") {
+                let Some(seq) = arg_value(args, "--seq") else {
+                    eprintln!("--seq needs a number");
+                    return 2;
+                };
+                match seq.parse::<u64>() {
+                    Ok(value) => state.seq = value,
+                    Err(_) => {
+                        eprintln!("--seq takes a number");
+                        return 2;
+                    }
+                }
             }
             match kudo_shim::puppet::save(&parent, &session, &state) {
                 Ok(()) => 0,

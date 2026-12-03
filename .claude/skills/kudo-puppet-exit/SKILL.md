@@ -6,14 +6,14 @@ description: Leave puppet mode on this session — tell the controller with PUPP
 # kudo-puppet-exit — take this session back
 
 1. Read the state: `kudo-shim puppet status`. It prints the role, code,
-   controller and seq, or `puppet off`.
+   controller, target, seq and nonce, or `puppet off`.
 
 2. If a controller is recorded, tell it:
 
    ```
    session_send {
      "target": "<controller>",
-     "id": "puppet-bye-<code>",
+     "id": "puppet-bye-<nonce>",
      "body": "PUPPET BYE"
    }
    ```

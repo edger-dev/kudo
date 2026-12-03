@@ -5,23 +5,23 @@ description: End a drive session — tell the remote puppet-mode target to quit 
 
 # kudo-puppet-release — let the target go
 
-1. `kudo-shim puppet status` prints this session's `target`, `controller` and
-   `seq` (a drive session has no code). If `target` is empty, ask YJ which
-   session to release.
+1. `kudo-shim puppet status` prints this session's `code`, `target`, `nonce`
+   and `seq`. If `target` is empty, ask YJ which session to release; if `code`
+   is empty, ask for it.
 
 2. Tell the target:
 
    ```
    session_send {
      "target": "<target>",
-     "id": "puppet-quit-<seq>",
-     "body": "PUPPET QUIT"
+     "id": "puppet-quit-<nonce>",
+     "body": "PUPPET <code> QUIT"
    }
    ```
 
    The target answers `PUPPET BYE`. If it does, end the turn once to let the
-   wake deliver the BYE and show it to YJ. If no BYE arrives after a turn,
-   say so and continue.
+   wake deliver the BYE and show it to YJ. If no BYE arrives after a turn, say
+   so and continue.
 
 3. Clear this session's state:
 

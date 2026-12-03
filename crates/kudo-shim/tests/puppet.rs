@@ -98,6 +98,11 @@ fn puppet_state_round_trips() {
     assert!(text.contains("role=target"), "{text}");
     assert!(text.contains("code=123456"), "{text}");
     assert!(text.contains("seq=0"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("nonce=") && line.len() > "nonce=".len()),
+        "a pairing nonce is minted: {text}"
+    );
 
     let updated = shim(
         &store,
@@ -199,28 +204,131 @@ async fn a_superseded_waiter_steps_aside() {
     );
 }
 
-/// Resolution is `--session`, then the env, then the by-CLI mapping.
+/// Resolution is `--session`, then the env, then the by-CLI mapping — and the
+/// mapping carries the store its shim actually uses.
 #[test]
 fn session_resolution_order() {
-    use kudo_shim::puppet::{remember_session, resolve_session};
+    use kudo_shim::puppet::{remember_session_at, resolve_with_parent_at};
+
     let store = store();
     let parent = parent(&store);
+    let cli = store.join("cli");
     let env = |value: &'static str| {
         move |key: &str| (key == kudo_shim::SESSION_ID_ENV).then(|| value.to_owned())
     };
+    let resolve = |arg: Option<&str>, env: &dyn Fn(&str) -> Option<String>| {
+        resolve_with_parent_at(&cli, arg, env, &parent)
+    };
 
     assert_eq!(
-        resolve_session(Some("arg"), env("env"), &parent),
-        Some("arg".into())
+        resolve(Some("arg"), &env("env")),
+        Some(("arg".into(), parent.clone()))
     );
     assert_eq!(
-        resolve_session(None, env("env"), &parent),
-        Some("env".into())
+        resolve(None, &env("env")),
+        Some(("env".into(), parent.clone()))
     );
 
-    remember_session(&parent, "by-cli");
+    remember_session_at(&cli, &parent, "by-cli");
     assert_eq!(
-        resolve_session(None, |_| None, &parent),
-        Some("by-cli".into())
+        resolve(None, &|_| None),
+        Some(("by-cli".into(), parent.clone()))
     );
+}
+
+/// Mail a superseded waiter took can be put back, not swallowed.
+#[test]
+fn taken_mail_can_be_put_back() {
+    let store = store();
+    let parent = parent(&store);
+    let mailbox = SessionMailbox::new(&parent, "s1");
+    mailbox
+        .deliver(&message("m1", "c1", "PUPPET 123456 #1: hi"))
+        .unwrap();
+    let taken = mailbox.take().unwrap();
+    assert_eq!(taken.len(), 1);
+    mailbox.put_back(&taken).unwrap();
+    let again = SessionMailbox::new(&parent, "s1").take().unwrap();
+    assert_eq!(again.len(), 1, "put_back must make it pending again");
+    assert_eq!(again[0].body, taken[0].body);
+}
+
+/// State values are one line each: a controller id cannot inject a new code.
+#[test]
+fn state_values_cannot_add_lines() {
+    let store = store();
+    enable(&store, "s1", "target", Some("123456"));
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "s1",
+            "--controller",
+            "evil\ncode=222222",
+        ],
+    );
+    assert!(out.status.success());
+    let status = shim(&store, &["puppet", "status", "--session", "s1"]);
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("code=123456"), "{text}");
+    assert!(
+        text.lines().all(|line| line != "code=222222"),
+        "no injected code line: {text}"
+    );
+}
+
+/// A state file with no role is not puppet mode.
+#[test]
+fn a_corrupt_state_file_is_off() {
+    let store = store();
+    let state = parent(&store).join("puppet/s1.state");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::fs::write(&state, "").unwrap();
+    let status = shim(&store, &["puppet", "status", "--session", "s1"]);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("puppet off")
+    );
+}
+
+/// Invalid arguments fail; they never turn into a wake or a silent no-op.
+#[test]
+fn invalid_arguments_are_errors() {
+    let store = store();
+    let out = shim(
+        &store,
+        &["wait-message", "--session", "s1", "--window", "abc"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+
+    enable(&store, "s1", "target", Some("123456"));
+    let out = shim(
+        &store,
+        &["puppet", "state", "--session", "s1", "--seq", "abc"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+/// One prompt per wake: a second pending message stays for the next stop.
+#[tokio::test]
+async fn one_prompt_per_wake_leaves_the_rest() {
+    let store = store();
+    enable(&store, "s1", "target", Some("123456"));
+    let mail = parent(&store);
+    let mailbox = SessionMailbox::new(&mail, "s1");
+    mailbox.deliver(&message("m1", "c1", "first")).unwrap();
+    mailbox.deliver(&message("m2", "c1", "second")).unwrap();
+    let outcome = kudo_shim::puppet::wait(&mail, "s1", Some(Duration::from_secs(2)))
+        .await
+        .unwrap();
+    let kudo_shim::puppet::Wait::Woke(woken) = outcome else {
+        panic!("expected a wake, got {outcome:?}");
+    };
+    assert_eq!(woken.len(), 1);
+    let rest = SessionMailbox::new(&mail, "s1").take().unwrap();
+    assert_eq!(rest.len(), 1, "the other prompt must stay pending");
+    assert_ne!(rest[0].body, woken[0].body);
 }
