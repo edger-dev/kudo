@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65","hash":"69f91e9de2ab367ff593ad1256d7eff1fdb86a13028f570b453ee51801d2726c","parents":["ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65"],"ts":"2026-12-03T10:20:20.882652841Z","author":"YJ Park","provenance":"kudo-design","metadata":{"name":"kudo::puppet::hook-is-installed-by-a-command","status::active":"true"}}
