@@ -384,6 +384,17 @@ pub const WAKE_COMMAND: &str = "kudo-shim wait-message";
 /// How long the Stop hook may wait (24 h).
 pub const WAKE_TIMEOUT: u64 = 86_400;
 
+/// Whether a session id can ride in a shell command unharmed: letters,
+/// digits, `-` and `_` only. A hook command is a shell command line, so
+/// anything else (spaces, quotes, `;`, `$`, newlines) is refused rather than
+/// quoted.
+pub fn hook_safe_session(session: &str) -> bool {
+    !session.is_empty()
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// What installing or removing the wake hook changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookChange {
@@ -395,7 +406,7 @@ pub enum HookChange {
 
 /// Install or update the `wait-message` Stop hook in `settings`, preserving
 /// everything else. `command` is the full command line the hook runs.
-// implements: ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65@ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65
+// implements: ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65@69f91e9de2ab367ff593ad1256d7eff1fdb86a13028f570b453ee51801d2726c
 pub fn install_wake_hook(settings: &Path, command: &str) -> std::io::Result<HookChange> {
     let mut value = read_settings(settings)?;
     let change = merge_wake_hook(&mut value, command)?;

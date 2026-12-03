@@ -428,3 +428,26 @@ fn puppet_hook_creates_a_missing_file() {
         "{text}"
     );
 }
+
+/// A session id that could change the hook's shell command is refused, not
+/// quoted.
+#[test]
+fn puppet_hook_refuses_an_unsafe_session() {
+    let store = store();
+    let settings = store.join("settings.local.json");
+    for bad in ["x; touch /tmp/pwn", "$(id)", "a b", "a\nb"] {
+        let out = shim(
+            &store,
+            &[
+                "puppet",
+                "hook",
+                "--settings",
+                settings.to_str().unwrap(),
+                "--session",
+                bad,
+            ],
+        );
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {out:?}");
+        assert!(!settings.exists(), "{bad:?} wrote a settings file");
+    }
+}

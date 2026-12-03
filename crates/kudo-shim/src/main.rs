@@ -304,7 +304,16 @@ fn install_wake_hook(args: &[String]) -> i32 {
     )
     .map(|(session, _)| session);
     let command = match &session {
-        Some(session) => format!("{} --session {session}", kudo_shim::puppet::WAKE_COMMAND),
+        Some(session) => {
+            if !kudo_shim::puppet::hook_safe_session(session) {
+                eprintln!(
+                    "session id {session:?} has characters a hook command cannot carry; \
+                     refusing to write it"
+                );
+                return 2;
+            }
+            format!("{} --session {session}", kudo_shim::puppet::WAKE_COMMAND)
+        }
         None => kudo_shim::puppet::WAKE_COMMAND.to_owned(),
     };
     match kudo_shim::puppet::install_wake_hook(&settings, &command) {
