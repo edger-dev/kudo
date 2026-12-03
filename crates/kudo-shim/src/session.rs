@@ -20,6 +20,28 @@ enum Storage {
     Files(SessionMailbox),
 }
 
+/// The directory that holds every session's mailbox for this shim: the store's
+/// leases directory for a worker, else the per-user session state.
+pub fn mailbox_parent(worker: Option<&WorkerSetup>) -> std::path::PathBuf {
+    match worker {
+        Some(setup) => setup.leases_dir(),
+        None => std::env::var(kudo_worker::env::STORE_ENV)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::var("XDG_STATE_HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| {
+                        std::env::var("HOME")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_else(|_| std::env::temp_dir())
+                            .join(".local/state")
+                    })
+                    .join("kudo/sessions")
+            })
+            .join("leases"),
+    }
+}
+
 /// The receiving end of `SessionService` for one shim.
 #[derive(Clone)]
 pub struct SessionInbox {
@@ -45,23 +67,7 @@ impl SessionInbox {
     }
 
     pub fn shared(worker: Option<&WorkerSetup>, info: &SessionInfo) -> Self {
-        let parent = match worker {
-            Some(setup) => setup.leases_dir(),
-            None => std::env::var(kudo_worker::env::STORE_ENV)
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|_| {
-                    std::env::var("XDG_STATE_HOME")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|_| {
-                            std::env::var("HOME")
-                                .map(std::path::PathBuf::from)
-                                .unwrap_or_else(|_| std::env::temp_dir())
-                                .join(".local/state")
-                        })
-                        .join("kudo/sessions")
-                })
-                .join("leases"),
-        };
+        let parent = mailbox_parent(worker);
         Self {
             storage: Storage::Files(SessionMailbox::new(&parent, &info.id)),
             info: Some(info.clone()),

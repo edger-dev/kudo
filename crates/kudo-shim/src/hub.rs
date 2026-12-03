@@ -78,6 +78,11 @@ impl SessionEndpoint {
         )
         .map_err(|error| ShimError::Hub(error.to_string()))?;
         let inbox = SessionInbox::shared(worker.as_ref(), &info);
+        // A bare session's hooks inherit the CLI's environment, not this
+        // process's: leave a mapping the waiter can find from the CLI.
+        if worker.is_none() {
+            crate::puppet::remember_session(&crate::session::mailbox_parent(None), &info.id);
+        }
         Ok(Self { info, inbox })
     }
 }

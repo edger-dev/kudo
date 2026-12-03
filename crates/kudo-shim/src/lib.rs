@@ -24,6 +24,7 @@ pub mod intake;
 pub mod jobs;
 pub mod mesh;
 pub mod panes;
+pub mod puppet;
 pub mod route;
 pub mod rules;
 pub mod server;
