@@ -29,10 +29,13 @@ pub(crate) fn ancestors(depth: usize) -> Vec<Ancestor> {
     chain
 }
 
-/// A process's `argv[0]`, as `/proc/<pid>/cmdline` reports it.
-pub(crate) fn command(pid: u32) -> Option<String> {
+/// A process's arguments, as `/proc/<pid>/cmdline` reports them.
+pub(crate) fn args(pid: u32) -> Option<Vec<String>> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let first = bytes.split(|byte| *byte == 0).next()?;
-    let text = String::from_utf8_lossy(first).trim().to_owned();
-    (!text.is_empty()).then_some(text)
+    let args: Vec<String> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    (!args.is_empty()).then_some(args)
 }

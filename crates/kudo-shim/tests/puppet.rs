@@ -451,3 +451,94 @@ fn puppet_hook_refuses_an_unsafe_session() {
         assert!(!settings.exists(), "{bad:?} wrote a settings file");
     }
 }
+
+/// Without an explicit session the hook is bare, so each Stop resolves its own
+/// session (and the store from the mapping) instead of pinning one.
+#[test]
+fn puppet_hook_defaults_to_a_bare_command() {
+    let store = store();
+    let settings = store.join("settings.local.json");
+    let out = shim(
+        &store,
+        &["puppet", "hook", "--settings", settings.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(
+        text.contains("\"command\": \"kudo-shim wait-message\""),
+        "{text}"
+    );
+    assert!(!text.contains("--session"), "{text}");
+}
+
+/// A user hook that only mentions the waiter is a different hook: it is kept,
+/// and `--remove` does not take it.
+#[test]
+fn puppet_hook_leaves_lookalikes_alone() {
+    let store = store();
+    let settings = store.join("settings.local.json");
+    std::fs::write(
+        &settings,
+        r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo kudo-shim wait-message"}]}]}}"#,
+    )
+    .unwrap();
+    let path = settings.to_str().unwrap();
+
+    let out = shim(&store, &["puppet", "hook", "--settings", path]);
+    assert!(out.status.success());
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(text.contains("echo kudo-shim wait-message"), "{text}");
+    assert!(
+        text.contains("\"command\": \"kudo-shim wait-message\""),
+        "the real hook was added: {text}"
+    );
+
+    let off = shim(&store, &["puppet", "hook", "--settings", path, "--remove"]);
+    assert!(off.status.success());
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(text.contains("echo kudo-shim wait-message"), "{text}");
+    assert!(
+        !text.contains("\"command\": \"kudo-shim wait-message\""),
+        "the real hook is gone: {text}"
+    );
+}
+
+/// Valid JSON that is not an object is refused, not replaced.
+#[test]
+fn puppet_hook_refuses_a_non_object_root() {
+    let store = store();
+    let settings = store.join("settings.local.json");
+    std::fs::write(&settings, "[]").unwrap();
+    let out = shim(
+        &store,
+        &["puppet", "hook", "--settings", settings.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "[]");
+}
+
+/// A touched (empty) settings file is empty settings, not invalid JSON.
+#[test]
+fn puppet_hook_treats_an_empty_file_as_empty_settings() {
+    let store = store();
+    let settings = store.join("settings.local.json");
+    std::fs::write(&settings, "").unwrap();
+    let out = shim(
+        &store,
+        &["puppet", "hook", "--settings", settings.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        std::fs::read_to_string(&settings)
+            .unwrap()
+            .contains("kudo-shim wait-message")
+    );
+}
+
+/// A flag with no value is refused rather than silently falling back.
+#[test]
+fn puppet_hook_refuses_a_flag_without_a_value() {
+    let store = store();
+    let out = shim(&store, &["puppet", "hook", "--settings"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}

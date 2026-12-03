@@ -45,9 +45,11 @@ kudo-shim puppet hook [--session <id>] [--settings <file>]
 
 It merges one `wait-message` Stop hook (`timeout` 86400, `asyncRewake` true)
 into `.claude/settings.local.json`, preserving every other setting, updates it
-when the session id changes, and is idempotent. `--remove` takes only that
-hook out. Claude Code reloads settings edits into a running session; the
-workspace must be trusted for project hooks to run. The wake needs a long-lived interactive
+when the session id changes, and is idempotent. Without `--session` the command
+is bare, so every Stop resolves its own session and store; `--session` is a
+fallback for a session that cannot be resolved. `--remove` takes only that
+hook out. Claude Code reloads settings edits; if a session does not pick one
+up, restart it. The workspace must be trusted for project hooks to run. The wake needs a long-lived interactive
 session — async hooks are killed in headless `-p` runs.
 
 ### agy
@@ -93,7 +95,9 @@ target → controller        controller → target
 
 A target accepts a correct-code `HELLO`; a later correct-code `HELLO` takes
 the controller slot from an earlier one (the old controller is told `BYE`
-best-effort), so a restarted controller can re-enter with the same code. It
+best-effort, never the sender itself), and a changed controller resets the
+prompt number, so a restarted controller re-enter with the same code and
+numbers from 1. It
 runs one prompt per wake exactly as the user would have, records the number, and replies with id
 `reply-<id of the prompt message>` so a retried prompt is not run twice. Three
 wrong codes and it leaves. The controller records the target and code,

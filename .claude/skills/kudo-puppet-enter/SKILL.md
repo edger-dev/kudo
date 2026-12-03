@@ -25,8 +25,9 @@ target and the controller both need the mail wake described below.
 
 2. Read this session's harness from `/kudo-session-list`. For `claude`,
    install the Stop hook (see **The wake**); for `agy`, nothing to install —
-   arm a waiter at the end of each turn; for `unknown`, ask YJ which harness
-   before arming, and do not guess.
+   arm a waiter at the end of each turn; for `kimi`, there is no wake yet —
+   say so and do not arm; for `unknown`, ask YJ which harness before arming,
+   and do not guess.
 
 3. Drain old mail once (`session_messages`) and drop it: old mail is not a
    prompt.
@@ -46,8 +47,7 @@ target and the controller both need the mail wake described below.
 with **one** rendered message on stderr. It is inert (exits 0 at once) when
 the session has no puppet state, and a newer waiter supersedes an older one,
 which exits 0 with no output. If step 1 needed `--session <id>`, add it to
-every `kudo-shim` command below. Use the absolute path from `command -v kudo-shim`
-if it prints one.
+every `kudo-shim` command below. The hook runs `kudo-shim` from PATH.
 
 **Claude Code** — a Stop hook with `asyncRewake`. Install or refresh it with:
 
@@ -57,11 +57,15 @@ kudo-shim puppet hook [--session <id>]
 
 It merges one `kudo-shim wait-message` Stop hook (`timeout` 86400,
 `asyncRewake` true) into `.claude/settings.local.json`, preserving every other
-setting, and updates the hook if this session's id changed. `--settings <file>`
-points at another settings file; `--remove` takes only that hook out. Claude
-Code reloads settings without a restart; the workspace must be trusted for its
-hooks to run. The hook re-arms itself on every stop; mail arrives as a system
-reminder.
+setting, and updates the hook if this session's id changed. Run it **without**
+`--session` so every session's Stop resolves its own id and store; add
+`--session <id>` only when this session cannot be resolved. When the shell's
+cwd is not this session's workspace, pass `--settings
+<workspace>/.claude/settings.local.json` (the workspace is in
+`/kudo-session-list`). `--remove` takes only that hook out. Claude Code reloads
+settings edits; if a session does not pick one up, restart it. The workspace
+must be trusted for its hooks to run. The hook re-arms itself on every stop;
+mail arrives as a system reminder.
 
 **agy** — a background command. agy has no async hook (its hooks block the
 loop), but it resumes an idle agent when a background task it started
@@ -111,16 +115,20 @@ re-arm.
   envelope, not by the body. Require `<id>` to equal the envelope sender and
   the code to match. A later correct-code HELLO replaces the controller — a
   controller session can restart, and re-entering with the same code must be
-  able to take over. If an old controller was recorded, send it `PUPPET BYE`
-  best-effort (id `puppet-bye-<nonce>-<old id>`). Then record the new
-  controller immediately —
+  able to take over. If an old controller is recorded and is a *different*
+  id, send it `PUPPET BYE` best-effort (id `puppet-bye-<nonce>-<old id>`);
+  never send BYE to the sender itself. Then record the controller, resetting
+  the prompt number when it changed (a new controller numbers from 1):
 
   ```
-  kudo-shim puppet state --controller <authenticated sender id>
+  kudo-shim puppet state --controller <authenticated sender id> --seq 0
   ```
 
-  — reply `PUPPET OK` with `session_send` id `puppet-ok-<nonce>`, and tell YJ
-  `<old id> was replaced by <id>` (or `<id> is driving` when there was none).
+  Use the command without `--seq` when the same controller re-enters, so its
+  numbering continues. Reply `PUPPET OK` with `session_send` id
+  `puppet-ok-<id of the HELLO message>` (unique per HELLO, so a re-HELLO is
+  delivered), and tell YJ `<old id> was replaced by <id>` (or `<id> is
+  driving` when there was none).
 - `PUPPET <code> #<n>: <prompt>` from the recorded controller with the right
   code: skip it if `n` is not greater than the last number this session ran.
   Otherwise run `<prompt>` as YJ's own prompt, with every tool and skill he

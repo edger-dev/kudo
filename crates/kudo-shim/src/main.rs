@@ -272,6 +272,13 @@ async fn run_wait_message(args: &[String]) -> i32 {
 
 /// `kudo-shim puppet hook`: merge or remove the mail-wake Stop hook.
 fn install_wake_hook(args: &[String]) -> i32 {
+    // A flag with no value is an error, not a silent fallback.
+    for flag in ["--settings", "--session"] {
+        if args.iter().any(|arg| arg == flag) && arg_value(args, flag).is_none() {
+            eprintln!("{flag} needs a value");
+            return 2;
+        }
+    }
     let settings = arg_value(args, "--settings")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -296,13 +303,10 @@ fn install_wake_hook(args: &[String]) -> i32 {
             }
         };
     }
-    let parent = kudo_shim::session::mailbox_parent(None);
-    let session = kudo_shim::puppet::resolve_with_parent(
-        arg_value(args, "--session"),
-        |key| std::env::var(key).ok(),
-        &parent,
-    )
-    .map(|(session, _)| session);
+    // Only an explicitly passed id is embedded. The bare command lets every
+    // Stop resolve its own CLI session (and take the store from the mapping),
+    // so one workspace hook serves every session without pinning one.
+    let session = arg_value(args, "--session").map(str::to_owned);
     let command = match &session {
         Some(session) => {
             if !kudo_shim::puppet::hook_safe_session(session) {

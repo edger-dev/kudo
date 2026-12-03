@@ -408,6 +408,7 @@ pub enum HookChange {
 /// everything else. `command` is the full command line the hook runs.
 // implements: ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65@69f91e9de2ab367ff593ad1256d7eff1fdb86a13028f570b453ee51801d2726c
 pub fn install_wake_hook(settings: &Path, command: &str) -> std::io::Result<HookChange> {
+    let _lock = lock_settings(settings)?;
     let mut value = read_settings(settings)?;
     let change = merge_wake_hook(&mut value, command)?;
     if change != HookChange::Unchanged {
@@ -418,6 +419,7 @@ pub fn install_wake_hook(settings: &Path, command: &str) -> std::io::Result<Hook
 
 /// Remove every wake hook from `settings`, preserving everything else.
 pub fn remove_wake_hook(settings: &Path) -> std::io::Result<HookChange> {
+    let _lock = lock_settings(settings)?;
     let mut value = read_settings(settings)?;
     let removed = drop_wake_hooks(&mut value)?;
     if removed > 0 {
@@ -428,30 +430,65 @@ pub fn remove_wake_hook(settings: &Path) -> std::io::Result<HookChange> {
 
 fn read_settings(path: &Path) -> std::io::Result<Value> {
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{}: {error}", path.display()),
-            )
-        }),
+        Ok(text) if text.trim().is_empty() => Ok(json!({})),
+        Ok(text) => {
+            let value: Value = serde_json::from_str(&text).map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {error}", path.display()),
+                )
+            })?;
+            if !value.is_object() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: the settings root is not a JSON object", path.display()),
+                ));
+            }
+            Ok(value)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
         Err(error) => Err(error),
     }
 }
 
+/// Serialize writers of one settings file: it is edited read-modify-write.
+fn lock_settings(path: &Path) -> std::io::Result<std::fs::File> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings");
+    let lock = dir.join(format!(".{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock)?;
+    file.lock()?;
+    Ok(file)
+}
+
 fn write_settings(path: &Path, value: &Value) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     text.push('\n');
     let tmp = path.with_extension(format!("{}.tmp", kudo_worker::new_lease_id()?));
-    std::fs::write(&tmp, text)?;
     let mode = std::fs::metadata(path)
         .map(|metadata| metadata.permissions().mode())
         .unwrap_or(0o600);
+    // From the first byte, the file is at least owner-only and as private as
+    // the file it replaces.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(mode | 0o600);
+    let mut file = options.open(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    drop(file);
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
     std::fs::rename(tmp, path)
 }
@@ -469,8 +506,19 @@ fn hook_command(hook: &Value) -> Option<&str> {
     hook.get("command").and_then(Value::as_str)
 }
 
+/// Whether a hook actually runs the waiter: `kudo-shim wait-message` as the
+/// program and first argument. A command that merely mentions the phrase (an
+/// echo, a comment, another program's argument) is a different hook.
 fn is_wake_hook(hook: &Value) -> bool {
-    hook_command(hook).is_some_and(|command| command.contains(WAKE_COMMAND))
+    let Some(command) = hook_command(hook) else {
+        return false;
+    };
+    let mut words = command.split_whitespace();
+    let Some(program) = words.next() else {
+        return false;
+    };
+    let name = program.rsplit('/').next().unwrap_or(program);
+    name == "kudo-shim" && words.next() == Some("wait-message")
 }
 
 fn wake_hook(command: &str) -> Value {
@@ -483,9 +531,6 @@ fn wake_hook(command: &str) -> Value {
 }
 
 fn merge_wake_hook(root: &mut Value, command: &str) -> std::io::Result<HookChange> {
-    if !root.is_object() {
-        *root = json!({});
-    }
     let root = as_object(root, "the settings file")?;
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let hooks = as_object(hooks, "hooks")?;
@@ -498,29 +543,45 @@ fn merge_wake_hook(root: &mut Value, command: &str) -> std::io::Result<HookChang
     };
 
     let wanted = wake_hook(command);
+    let mut seen = false;
+    let mut changed = false;
     for group in stop.iter_mut() {
         let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
             continue;
         };
-        for hook in inner.iter_mut() {
-            if is_wake_hook(hook) {
-                if *hook == wanted {
-                    return Ok(HookChange::Unchanged);
-                }
-                *hook = wanted;
-                return Ok(HookChange::Updated);
+        inner.retain_mut(|hook| {
+            if !is_wake_hook(hook) {
+                return true;
             }
-        }
+            if !seen {
+                seen = true;
+                if *hook != wanted {
+                    *hook = wanted.clone();
+                    changed = true;
+                }
+                true
+            } else {
+                // One wake hook per settings file: drop duplicates.
+                changed = true;
+                false
+            }
+        });
+    }
+    if seen {
+        return Ok(if changed {
+            HookChange::Updated
+        } else {
+            HookChange::Unchanged
+        });
     }
     stop.push(json!({ "hooks": [wake_hook(command)] }));
     Ok(HookChange::Added)
 }
 
 fn drop_wake_hooks(root: &mut Value) -> std::io::Result<usize> {
-    if !root.is_object() {
+    let Ok(root) = as_object(root, "the settings file") else {
         return Ok(0);
-    }
-    let root = as_object(root, "the settings file")?;
+    };
     let Some(hooks) = root.get_mut("hooks") else {
         return Ok(0);
     };
