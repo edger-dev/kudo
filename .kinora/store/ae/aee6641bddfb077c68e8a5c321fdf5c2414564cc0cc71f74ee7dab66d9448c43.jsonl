@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"3ab5fdb25c1880a4895f41e303011ad4aa7fee90ad486c11755114cebcbb5f38","hash":"677dd903cbfa293db4b83658776c869537125be5724bfdbac269fc68aff7e6a4","parents":["dfd6578d84444868f6f9575f5e34aded65106c5313b2fb6227d863af0604a390"],"ts":"2026-12-03T08:19:24.649815901Z","author":"YJ Park","provenance":"agy","metadata":{"name":"kudo::plan::puppet-mode-on-agy","status::resolved":"true"}}
