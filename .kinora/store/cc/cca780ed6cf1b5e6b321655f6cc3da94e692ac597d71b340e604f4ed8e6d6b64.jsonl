@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0","hash":"4111f9dab5ad856b9ee84e117680aa0ee9b6ec4d7e379dfd8d45dc4e6254168f","parents":["f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0"],"ts":"2026-12-03T07:42:52.313628877Z","author":"YJ Park","provenance":"kudo-design","metadata":{"name":"kudo::puppet::pass-code-holds-a-session","status::active":"true"}}
