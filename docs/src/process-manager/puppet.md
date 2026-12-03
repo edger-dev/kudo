@@ -30,7 +30,7 @@ waiter that already took mail puts it back before exiting; only the newest
 waiter wakes the session, and each wake carries one message, so one prompt is
 run per turn.
 
-Settings the skills merge when the hook is missing:
+
 
 ```json
 {
@@ -53,9 +53,29 @@ Settings the skills merge when the hook is missing:
 
 Claude Code reloads settings edits into a running session; the workspace must
 be trusted for project hooks to run. The wake needs a long-lived interactive
-session — async hooks are killed in headless `-p` runs. Harnesses without a
-comparable hook (Kimi Code, agy) need their own wake mechanism; the mailbox
-and `wait-message` command are harness-independent.
+session — async hooks are killed in headless `-p` runs.
+
+### agy
+
+agy's hooks are synchronous — a `Stop` hook holds the agent loop for as long
+as it runs — so there is no `asyncRewake`. agy does resume an idle agent when
+a background task it started finishes, with the task's output and exit code.
+The skills use that: in agy the waiter is a background command, not a hook.
+
+```
+run_command  kudo-shim wait-message   (WaitMsBeforeAsync 500 → background)
+```
+
+The agent arms it as the last step of every turn while puppet state exists,
+and only when no waiter task of its own is still running: a second waiter
+would supersede the first, whose exit-0 completion is a wake with no mail.
+Exit 2 carries one message; exit 0 with no output is a superseded or disabled
+waiter. Nothing else changes — the background command's ancestors reach the
+agy process that started the shim, so the by-CLI mapping resolves its
+session, and `puppet disable` still ends a running waiter.
+
+Other harnesses without either mechanism (Kimi Code) still need their own
+wake; the mailbox and `wait-message` are harness-independent.
 
 ## The protocol
 
@@ -93,7 +113,7 @@ security boundary. The hub's authenticated identity is.
 | Skill | Side | Does |
 |---|---|---|
 | `/kudo-session-list` | either | lists live sessions, ids, nodes, harnesses |
-| `/kudo-puppet-enter` | target | enables target mode, shows the code, installs the hook |
+| `/kudo-puppet-enter` | target | enables target mode, shows the code, arms the wake |
 | `/kudo-puppet-exit` | target | tells the controller `BYE`, clears state |
 | `/kudo-puppet-drive` | controller | connects with the code, forwards prompts, shows replies |
 | `/kudo-puppet-release` | controller | sends `<code> QUIT`, waits for `BYE`, clears state |

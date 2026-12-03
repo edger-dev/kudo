@@ -5,7 +5,7 @@
 //! mailbox and exits 2 with the mail, which wakes an idle Claude Code session.
 //!
 //! implements: 062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008@062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008
-//! implements: f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0@4111f9dab5ad856b9ee84e117680aa0ee9b6ec4d7e379dfd8d45dc4e6254168f
+//! implements: f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0@eff3164ee0b1fb0893f49d1e39d6db3c3d4ae7a2ad8c73955ba3188d4f7dc930
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};

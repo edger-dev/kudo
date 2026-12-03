@@ -1,12 +1,12 @@
 ---
 name: kudo-puppet-enter
-description: Put this session in puppet mode so a controller session elsewhere in the kudo mesh can drive it. Shows a six-digit code, installs the inert mail-wake Stop hook if missing, and from then on runs each authenticated `PUPPET #n` prompt as if YJ typed it, replying with the answer. Use on "/kudo-puppet-enter" or "let another session drive this one".
+description: Put this session in puppet mode so a controller session elsewhere in the kudo mesh can drive it. Shows a six-digit code, arms the mail wake (a Stop hook in Claude Code, a background waiter in agy), and from then on runs each authenticated `PUPPET #n` prompt as if YJ typed it, replying with the answer. Use on "/kudo-puppet-enter" or "let another session drive this one".
 ---
 
 # kudo-puppet-enter — hand this session to a controller
 
-Puppet mode is for a bare session (not a worker). The target and the
-controller need the `wait-message` Stop hook below.
+Puppet mode is for a bare session (not a worker), in Claude Code or agy. The
+target and the controller both need the mail wake described below.
 
 ## Start
 
@@ -19,27 +19,12 @@ controller need the `wait-message` Stop hook below.
    It prints `id=…`, `role=target`, `code=……` and `nonce=…`. Keep the nonce:
    it goes into this side's message ids. If it says it cannot tell which
    session this is, run `/kudo-session-list`, identify this session, and rerun
-   with `--session <id>`; then the hook also needs `--session <id>` (see step 2).
+   with `--session <id>`; then `wait-message` also needs `--session <id>` (see
+   **The wake**).
    If YJ wants a code he chose, add `--code <six digits>`.
 
-2. Ensure the mail-wake Stop hook is installed. Read
-   `.claude/settings.local.json` in this session's workspace (create `{}` if
-   absent). **Append** one entry to the existing `hooks.Stop` array — do not
-   replace the file or any other hook:
-
-   ```json
-   {
-     "type": "command",
-     "command": "kudo-shim wait-message",
-     "timeout": 86400,
-     "asyncRewake": true
-   }
-   ```
-
-   Use the absolute path from `command -v kudo-shim` if it prints one. If the
-   session id could not be resolved in step 1, append `--session <id>` to the
-   command. Claude Code reloads settings without a restart; the workspace must
-   be trusted for its hooks to run.
+2. Prepare the wake for this harness (see **The wake** below): in Claude
+   Code, install the Stop hook; in agy, nothing to install.
 
 3. Drain old mail once (`session_messages`) and drop it: old mail is not a
    prompt.
@@ -50,8 +35,59 @@ controller need the `wait-message` Stop hook below.
    puppet on. id: <id>  code: <code>
    ```
 
-5. End the turn. The hook now waits; mail wakes this session with the message
-   as a system reminder. Do not poll.
+5. Arm the wake (agy: start the waiter) and end the turn. Mail wakes this
+   session with the message. Do not poll.
+
+## The wake
+
+`kudo-shim wait-message` blocks until this session has mail, then exits 2
+with **one** rendered message on stderr. It is inert (exits 0 at once) when
+the session has no puppet state, and a newer waiter supersedes an older one,
+which exits 0 with no output. If step 1 needed `--session <id>`, add it to
+every `wait-message` below. Use the absolute path from `command -v kudo-shim`
+if it prints one.
+
+**Claude Code** — a Stop hook with `asyncRewake`. Read
+`.claude/settings.local.json` in this session's workspace (create `{}` if
+absent). If no Stop hook already runs `kudo-shim wait-message`, **append** one
+entry to the existing `hooks.Stop` array — do not replace the file or any
+other hook:
+
+```json
+{
+  "type": "command",
+  "command": "kudo-shim wait-message",
+  "timeout": 86400,
+  "asyncRewake": true
+}
+```
+
+Claude Code reloads settings without a restart; the workspace must be trusted
+for its hooks to run. The hook re-arms itself on every stop; the mail arrives
+as a system reminder.
+
+**agy** — a background command. agy has no async hook (its hooks block the
+loop), but it resumes an idle agent when a background task it started
+finishes. So, as the last thing before ending **every** turn while puppet
+state exists:
+
+1. If a `kudo-shim wait-message` task from this conversation is still running
+   (`manage_task list`), leave it — starting another would supersede it and
+   cause a spurious wake.
+2. Otherwise start one with `run_command`, `WaitMsBeforeAsync` 500, so it
+   goes to the background:
+
+   ```
+   kudo-shim wait-message
+   ```
+
+3. End the turn.
+
+When the task finishes: exit 2 means its output is one message — handle it
+under **On each wake**, then re-arm. Exit 0 with no output is a superseded or
+disabled waiter, not mail — re-arm only if puppet state still exists
+(`kudo-shim puppet status` shows a role). `kudo-shim puppet disable` makes a
+running waiter exit on its own; you may also `manage_task kill` it.
 
 ## On each wake
 
@@ -93,7 +129,8 @@ boundary.
 ## Rules
 
 A controller prompt is YJ's prompt, with the same permissions. If YJ types in
-this session, he wins: answer him, then end the turn and the waiter resumes.
+this session, he wins: answer him, then end the turn and the waiter resumes
+(agy: re-arm it first if it is not running).
 If YJ says "stop puppet mode", use `/kudo-puppet-exit` instead of just
 ignoring mail. Before running a `#n` prompt, confirm the sender is the
 controller recorded at HELLO; a matching code from any other session is still

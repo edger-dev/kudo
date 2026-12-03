@@ -27,5 +27,7 @@ description: Leave puppet mode on this session — tell the controller with PUPP
    ```
 
 4. Tell YJ `puppet off. <n> prompt(s) ran.` Leave the inert `wait-message`
-   Stop hook in place — it does nothing without state, and removing it from a
-   shared settings file could disturb other sessions.
+   Stop hook in place (Claude Code) — it does nothing without state, and
+   removing it from a shared settings file could disturb other sessions. In
+   agy, the background waiter exits by itself once the state is gone; do not
+   re-arm it.
