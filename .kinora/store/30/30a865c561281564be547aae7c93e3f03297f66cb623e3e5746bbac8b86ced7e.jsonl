@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef","hash":"eb4ab59111c48c0e0fb6cdd869cd9c0036a89f2d734c84f57daa89b9375787b7","parents":["a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef"],"ts":"2026-12-11T04:57:41.924647458Z","author":"YJ Park","provenance":"design amendment: root-owned system policy","metadata":{"name":"session-send-file"}}
