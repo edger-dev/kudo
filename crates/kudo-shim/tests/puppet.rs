@@ -739,6 +739,15 @@ async fn puppet_notify_sends_started_and_deduped_waiting_over_hub() {
         "notification",
         &format!(r#"{{"message":"{}"}}"#, "x".repeat(300)),
     );
+    // Alternating back to an already-sent message at the same seq is deduped.
+    notify(
+        "notification",
+        r#"{"message":"Permission needed to run Bash"}"#,
+    );
+    notify(
+        "notification",
+        &format!(r#"{{"message":"{}"}}"#, "x".repeat(300)),
+    );
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     let messages = driver.take_session_messages().unwrap();
@@ -752,5 +761,107 @@ async fn puppet_notify_sends_started_and_deduped_waiting_over_hub() {
     assert_eq!(
         messages[2].body.chars().count(),
         "PUPPET STATUS #3: waiting — ".chars().count() + 200
+    );
+}
+
+#[test]
+fn notify_started_matches_only_a_leading_puppet_prompt() {
+    use kudo_shim::puppet::{NotifyStatus, Role, State, classify_notify};
+    let state = State {
+        role: Some(Role::Target),
+        code: Some("123456".into()),
+        controller: Some("driver".into()),
+        seq: 1,
+        ..State::default()
+    };
+    assert_eq!(
+        classify_notify(
+            &state,
+            "user-prompt-submit",
+            &serde_json::json!({"prompt": "  PUPPET 123456 #4: go"})
+        ),
+        Some(NotifyStatus::Started { seq: 4 })
+    );
+    for bad in [
+        "quoted:\nPUPPET 123456 #9: pasted from a log",
+        "PUPPET 123456 #0: zero",
+        "PUPPET 123456 #x: not a number",
+    ] {
+        assert_eq!(
+            classify_notify(
+                &state,
+                "user-prompt-submit",
+                &serde_json::json!({"prompt": bad})
+            ),
+            None,
+            "accepted {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_puppet_saves_use_unique_temp_files() {
+    let parent = parent(&store());
+    let state = kudo_shim::puppet::State {
+        role: Some(kudo_shim::puppet::Role::Target),
+        code: Some("123456".into()),
+        ..kudo_shim::puppet::State::default()
+    };
+    let handles: Vec<_> = (0..16)
+        .map(|i| {
+            let parent = parent.clone();
+            let mut state = state.clone();
+            std::thread::spawn(move || {
+                state.seq = i;
+                kudo_shim::puppet::save(&parent, "shared", &state)
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap().unwrap();
+    }
+    assert!(kudo_shim::puppet::load(&parent, "shared").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn puppet_notify_budget_bounds_dial_and_send_together() {
+    // A TCP listener that accepts but never answers the Vox handshake.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let _accept = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let store = store();
+    let env_file = store.join("hub.env");
+    std::fs::write(&env_file, format!("KUDO_HUB_ADDR={addr}\n")).unwrap();
+    enable(&store, "slow", "target", Some("123456"));
+    shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "slow",
+            "--controller",
+            "driver",
+        ],
+    );
+    kudo_shim::puppet::save_hub_hint(&parent(&store), "slow", &addr, Some(&env_file), None)
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let out = shim_stdin(
+        &store,
+        &["puppet", "notify", "notification", "--session", "slow"],
+        r#"{"message":"stuck"}"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
     );
 }

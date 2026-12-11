@@ -157,7 +157,11 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
         state.seq,
         one_line(state.nonce.as_deref().unwrap_or(""))
     );
-    let tmp = dir.join(format!(".{}.tmp", token(session)));
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        token(session),
+        kudo_worker::new_lease_id()?
+    ));
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
 }
@@ -190,6 +194,9 @@ pub fn enable(
 pub fn disable(parent: &Path, session: &str) {
     let _ = std::fs::remove_file(state_path(parent, session));
     let _ = std::fs::remove_file(generation_path(parent, session));
+    let _ = std::fs::remove_file(hub_hint_path(parent, session));
+    let _ = std::fs::remove_file(notify_dedupe_path(parent, session));
+    let _ = std::fs::remove_file(notify_lock_path(parent, session));
 }
 
 /// A six-digit code: four bytes from the kernel, or the clock as a fallback.
@@ -407,29 +414,20 @@ pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<Noti
     state.controller.as_ref()?;
     match event {
         "user-prompt-submit" => {
-            let prompt = input.get("prompt")?.as_str()?;
+            let prompt = input.get("prompt")?.as_str()?.trim_start();
             let code = state.code.as_deref()?;
-            for line in prompt.lines() {
-                let Some(rest) = line.trim_start().strip_prefix("PUPPET ") else {
-                    continue;
-                };
-                let Some(rest) = rest.strip_prefix(code) else {
-                    continue;
-                };
-                let Some(rest) = rest.trim_start().strip_prefix('#') else {
-                    continue;
-                };
-                let digits: usize = rest
-                    .find(|c: char| !c.is_ascii_digit())
-                    .unwrap_or(rest.len());
-                if digits == 0 || !rest[digits..].starts_with(':') {
-                    continue;
-                }
-                if let Ok(seq) = rest[..digits].parse::<u64>() {
-                    return Some(NotifyStatus::Started { seq });
-                }
+            let rest = prompt.strip_prefix("PUPPET ")?.strip_prefix(code)?;
+            let rest = rest.trim_start().strip_prefix('#')?;
+            let digits: usize = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if digits == 0 || !rest[digits..].starts_with(':') {
+                return None;
             }
-            None
+            match rest[..digits].parse::<u64>() {
+                Ok(seq) if seq > 0 => Some(NotifyStatus::Started { seq }),
+                _ => None,
+            }
         }
         "notification" => {
             let raw = input.get("message")?.as_str()?;
@@ -451,18 +449,68 @@ fn notify_dedupe_path(parent: &Path, session: &str) -> PathBuf {
     state_dir(parent).join(format!("{}.notify", token(session)))
 }
 
-/// Claim a `(seq, message)` waiting notification: returns `true` once per
-/// distinct pair so repeated permission notifications do not wake the driver.
-pub fn claim_waiting(parent: &Path, session: &str, seq: u64, message: &str) -> bool {
-    let fingerprint = format!("{seq}\t{}", kudo_files::sha256_hex(message.as_bytes()));
-    let path = notify_dedupe_path(parent, session);
-    if std::fs::read_to_string(&path).is_ok_and(|old| old.trim() == fingerprint) {
-        return false;
-    }
+fn notify_lock_path(parent: &Path, session: &str) -> PathBuf {
+    state_dir(parent).join(format!("{}.notify.lock", token(session)))
+}
+
+/// Try to take the per-session notification lock without blocking the CLI.
+/// The caller holds the returned file until after the send completes.
+pub fn try_lock_notify(parent: &Path, session: &str) -> Option<std::fs::File> {
+    let path = notify_lock_path(parent, session);
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir).ok()?;
     }
-    std::fs::write(path, &fingerprint).is_ok()
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Whether `(seq, message)` was already sent for the current prompt number.
+/// Callers hold [`try_lock_notify`].
+pub fn waiting_already_sent(parent: &Path, session: &str, seq: u64, message: &str) -> bool {
+    let hash = kudo_files::sha256_hex(message.as_bytes());
+    std::fs::read_to_string(notify_dedupe_path(parent, session))
+        .ok()
+        .is_some_and(|text| {
+            let mut lines = text.lines();
+            lines.next() == Some(&format!("seq={seq}")[..]) && lines.any(|line| line == hash)
+        })
+}
+
+/// Record a successfully sent `(seq, message)` after the send returns `Ok`.
+/// Keeps every hash sent for `seq` (resetting when the prompt number changes)
+/// and publishes atomically. Callers hold [`try_lock_notify`].
+pub fn record_waiting_sent(parent: &Path, session: &str, seq: u64, message: &str) {
+    let hash = kudo_files::sha256_hex(message.as_bytes());
+    let path = notify_dedupe_path(parent, session);
+    let mut hashes: Vec<String> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let mut lines = text.lines();
+        if lines.next() == Some(&format!("seq={seq}")[..]) {
+            hashes.extend(lines.map(str::to_owned));
+        }
+    }
+    if !hashes.iter().any(|old| old == &hash) {
+        hashes.push(hash);
+    }
+    let mut text = format!("seq={seq}\n");
+    for hash in hashes {
+        text.push_str(&hash);
+        text.push('\n');
+    }
+    let tmp = path.with_extension(format!(
+        "notify.{}.tmp",
+        kudo_worker::new_lease_id().unwrap_or_default()
+    ));
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
 }
 
 /// The session id: the argument, then `KUDO_SESSION_ID`, then the by-CLI

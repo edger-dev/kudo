@@ -346,7 +346,10 @@ fn install_wake_hook(args: &[String]) -> i32 {
 /// Inert (exit 0, no output) without target+controller state or a reachable hub.
 async fn run_puppet_notify(args: &[String]) -> i32 {
     use hub_protocol::SigningKey;
-    use kudo_shim::puppet::{NotifyStatus, claim_waiting, classify_notify, load_hub_hint};
+    use kudo_shim::puppet::{
+        NotifyStatus, classify_notify, load_hub_hint, record_waiting_sent, try_lock_notify,
+        waiting_already_sent,
+    };
 
     let Some(event) = args.first().map(String::as_str) else {
         return 0;
@@ -374,16 +377,30 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
     let Some(status) = classify_notify(&state, event, &input) else {
         return 0;
     };
+    // Held across the bounded send for a waiting notification; if another
+    // notification hook is already sending, this one steps aside.
+    let mut notify_lock = None;
     if let NotifyStatus::Started { seq } = &status {
-        if *seq > state.seq {
-            let mut updated = state.clone();
+        // Re-read so a concurrent HELLO (new controller / seq reset) or disable
+        // between our load and save is never overwritten.
+        if let Some(fresh) = kudo_shim::puppet::load(&parent, &session)
+            && fresh.controller == state.controller
+            && fresh.code == state.code
+            && fresh.role == Some(kudo_shim::puppet::Role::Target)
+            && *seq > fresh.seq
+        {
+            let mut updated = fresh;
             updated.seq = *seq;
             let _ = kudo_shim::puppet::save(&parent, &session, &updated);
         }
-    } else if let NotifyStatus::Waiting { seq, message } = &status
-        && !claim_waiting(&parent, &session, *seq, message)
-    {
-        return 0;
+    } else if let NotifyStatus::Waiting { seq, message } = &status {
+        let Some(lock) = try_lock_notify(&parent, &session) else {
+            return 0;
+        };
+        if waiting_already_sent(&parent, &session, *seq, message) {
+            return 0;
+        }
+        notify_lock = Some((lock, *seq, message.clone()));
     }
     let (hint_addr, hint_env, hint_info) = load_hub_hint(&parent, &session);
     let addr = std::env::var("KUDO_HUB_ADDR")
@@ -415,6 +432,7 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
             .ok()
             .map(std::sync::Arc::new)
     });
+    let access = file_var("CF_ACCESS_CLIENT_ID").zip(file_var("CF_ACCESS_CLIENT_SECRET"));
     let info = hint_info.unwrap_or_else(|| {
         kudo_worker::session_info(
             Some(&session),
@@ -433,26 +451,29 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
             context: None,
         })
     });
-    let budget = Duration::from_secs(3);
-    let Ok(Ok(hub)) = tokio::time::timeout(
-        budget,
-        kudo_shim::HubClient::dial_session_with_credentials(&addr, token, info, signing_key),
-    )
-    .await
-    else {
-        return 0;
-    };
-    let hub = hub.with_timeout(budget);
     let Ok(message_id) = kudo_worker::new_lease_id() else {
         return 0;
     };
-    let _ = hub
-        .send_session(
-            controller,
-            format!("puppet-status-{message_id}"),
-            status.body(),
+    let body = status.body();
+    // One budget for the whole exchange — dial, send, and any internal redial.
+    let budget = Duration::from_secs(3);
+    let exchange = async {
+        let hub = kudo_shim::HubClient::dial_session_with_credentials(
+            &addr,
+            token,
+            info,
+            signing_key,
+            access,
         )
-        .await;
+        .await?;
+        hub.send_session(controller, format!("puppet-status-{message_id}"), body)
+            .await
+    };
+    if let Ok(Ok(())) = tokio::time::timeout(budget, exchange).await
+        && let Some((_lock, seq, message)) = notify_lock
+    {
+        record_waiting_sent(&parent, &session, seq, &message);
+    }
     0
 }
 

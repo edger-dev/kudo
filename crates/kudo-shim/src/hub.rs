@@ -101,6 +101,7 @@ pub struct HubClient {
     session: Option<SessionEndpoint>,
     token: Option<String>,
     signing_key: Option<Arc<SigningKey>>,
+    access: Option<(String, String)>,
     timeout: Duration,
 }
 
@@ -127,9 +128,10 @@ async fn dial_lane(
     token: Option<String>,
     session: Option<&SessionEndpoint>,
     signing_key: Option<Arc<SigningKey>>,
+    access: Option<&(String, String)>,
 ) -> Result<ClientLane, ShimError> {
     let connection = if addr.starts_with("ws://") || addr.starts_with("wss://") {
-        dial_websocket(addr, session).await?
+        dial_websocket(addr, session, access).await?
     } else {
         let socket = tokio::net::TcpStream::connect(addr)
             .await
@@ -269,12 +271,18 @@ async fn dial_lane(
 async fn dial_websocket(
     addr: &str,
     session: Option<&SessionEndpoint>,
+    access: Option<&(String, String)>,
 ) -> Result<vox::ConnectionHandle, ShimError> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let access = cloudflare_access_from_env().map_err(|detail| ShimError::HubHandshake {
-        addr: addr.to_string(),
-        detail,
-    })?;
+    let from_env = if access.is_none() {
+        cloudflare_access_from_env().map_err(|detail| ShimError::HubHandshake {
+            addr: addr.to_string(),
+            detail,
+        })?
+    } else {
+        None
+    };
+    let access = access.or(from_env.as_ref());
     let request = websocket_request(
         addr,
         access
@@ -371,6 +379,7 @@ impl HubClient {
             std::env::var("HUB_AUTH_TOKEN").ok(),
             Some(SessionEndpoint::current()?),
             signing_key_from_env()?,
+            None,
         )
         .await
     }
@@ -382,18 +391,9 @@ impl HubClient {
             std::env::var("HUB_AUTH_TOKEN").ok(),
             None,
             signing_key_from_env()?,
+            None,
         )
         .await
-    }
-
-    /// Dial as a short-lived consumer with explicit credentials (for hooks
-    /// that loaded them from a file rather than the process environment).
-    pub async fn dial_consumer_with(
-        addr: &str,
-        token: Option<String>,
-        signing_key: Option<Arc<SigningKey>>,
-    ) -> Result<Self, ShimError> {
-        Self::dial_with_endpoint(addr, token, None, signing_key).await
     }
 
     /// Dial a short-lived session with explicit identity and credentials, so a
@@ -403,8 +403,16 @@ impl HubClient {
         token: Option<String>,
         info: SessionInfo,
         signing_key: Option<Arc<SigningKey>>,
+        access: Option<(String, String)>,
     ) -> Result<Self, ShimError> {
-        Self::dial_with_endpoint(addr, token, Some(SessionEndpoint::new(info)), signing_key).await
+        Self::dial_with_endpoint(
+            addr,
+            token,
+            Some(SessionEndpoint::new(info)),
+            signing_key,
+            access,
+        )
+        .await
     }
 
     /// Dial with explicit session metadata and credential.
@@ -418,6 +426,7 @@ impl HubClient {
             Some(token.to_owned()),
             Some(SessionEndpoint::new(info)),
             None,
+            None,
         )
         .await
     }
@@ -429,6 +438,7 @@ impl HubClient {
             Some(token.to_owned()),
             Some(SessionEndpoint::current()?),
             None,
+            None,
         )
         .await
     }
@@ -438,15 +448,24 @@ impl HubClient {
         token: Option<String>,
         session: Option<SessionEndpoint>,
         signing_key: Option<Arc<SigningKey>>,
+        access: Option<(String, String)>,
     ) -> Result<Self, ShimError> {
         Ok(Self {
             addr: addr.to_string(),
             client: RwLock::new(Arc::new(
-                dial_lane(addr, token.clone(), session.as_ref(), signing_key.clone()).await?,
+                dial_lane(
+                    addr,
+                    token.clone(),
+                    session.as_ref(),
+                    signing_key.clone(),
+                    access.as_ref(),
+                )
+                .await?,
             )),
             session,
             token,
             signing_key,
+            access,
             timeout: DEFAULT_CALL_TIMEOUT,
         })
     }
@@ -487,6 +506,7 @@ impl HubClient {
                 self.token.clone(),
                 self.session.as_ref(),
                 self.signing_key.clone(),
+                self.access.as_ref(),
             )
             .await?,
         );
@@ -695,7 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_client_offers_hybrid_and_classical_key_exchange() {
-        let _ = dial_websocket("ws://127.0.0.1:1", None).await;
+        let _ = dial_websocket("ws://127.0.0.1:1", None, None).await;
         let provider = rustls::crypto::CryptoProvider::get_default()
             .expect("dial_websocket installs a crypto provider");
         let groups: Vec<_> = provider
