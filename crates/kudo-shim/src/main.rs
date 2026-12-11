@@ -382,15 +382,16 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
     let mut notify_lock = None;
     if let NotifyStatus::Started { seq } = &status {
         // Re-read so a concurrent HELLO (new controller / seq reset) or disable
-        // between our load and save is never overwritten.
+        // between our load and save is never overwritten. `seq` stays the
+        // model's done marker; only `started_seq` moves on prompt arrival.
         if let Some(fresh) = kudo_shim::puppet::load(&parent, &session)
             && fresh.controller == state.controller
             && fresh.code == state.code
             && fresh.role == Some(kudo_shim::puppet::Role::Target)
-            && *seq > fresh.seq
+            && *seq > fresh.started_seq
         {
             let mut updated = fresh;
-            updated.seq = *seq;
+            updated.started_seq = *seq;
             let _ = kudo_shim::puppet::save(&parent, &session, &updated);
         }
     } else if let NotifyStatus::Waiting { seq, message } = &status {
@@ -574,6 +575,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                 println!("controller={}", state.controller.as_deref().unwrap_or(""));
                 println!("target={}", state.target.as_deref().unwrap_or(""));
                 println!("seq={}", state.seq);
+                println!("started_seq={}", state.started_seq);
                 println!("nonce={}", state.nonce.as_deref().unwrap_or(""));
                 0
             }
@@ -596,6 +598,9 @@ async fn run_puppet(args: &[String]) -> i32 {
                         eprintln!("{flag} needs a session id");
                         return 2;
                     };
+                    if flag == "--controller" && slot.as_deref() != Some(value) {
+                        state.started_seq = 0;
+                    }
                     *slot = Some(value.to_owned());
                 }
             }

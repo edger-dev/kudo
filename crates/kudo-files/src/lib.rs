@@ -1,7 +1,7 @@
 //! Shared file-transfer contract between the sending shim and the receiving
 //! node's `files-0` connector.
 //!
-//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@83b36417ee8c3319b0547bbf9197e2e1c2c4c0c1680f035d2babcf4506c934ab
+//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@9a91815d02964d045bf97dcd7d180cc70d23451f05289237969768a886fd7f8b
 //! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@55d0f1b0e74705fcd0637a2790f98e2a91dad2fb00277d500abb9ca0439ed5c2
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -416,6 +416,14 @@ impl Default for Quota {
 /// paths. Specific subdirectories such as `/home/yj/shared` or
 /// `/etc/home-manager` remain valid.
 pub fn validate_policy_root(root: &Path) -> Result<(), FileError> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| std::fs::canonicalize(home).ok());
+    validate_policy_root_with_home(root, home.as_deref())
+}
+
+/// [`validate_policy_root`] with an explicit home directory for tests.
+pub fn validate_policy_root_with_home(root: &Path, home: Option<&Path>) -> Result<(), FileError> {
     let components: Vec<_> = root.components().collect();
     if components.len() <= 1 {
         return Err(FileError::PolicyDenied(
@@ -457,13 +465,24 @@ pub fn validate_policy_root(root: &Path) -> Result<(), FileError> {
             root.display()
         )));
     }
-    if let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .and_then(|home| std::fs::canonicalize(home).ok())
-        && root == home
+    let mut protected = vec![PathBuf::from("/etc/kudo"), PathBuf::from("/nix/store")];
+    if let Some(home) = home {
+        if root == home {
+            return Err(FileError::PolicyDenied(format!(
+                "allowed root {} covers the user's home directory",
+                root.display()
+            )));
+        }
+        protected.push(home.join(".ssh"));
+        protected.push(home.join(".gnupg"));
+        protected.push(home.join(".config/kudo"));
+    }
+    if protected
+        .iter()
+        .any(|path| root.starts_with(path) || path.starts_with(root))
     {
         return Err(FileError::PolicyDenied(format!(
-            "allowed root {} covers the user's home directory",
+            "allowed root {} is inside or contains a protected credential or policy path",
             root.display()
         )));
     }

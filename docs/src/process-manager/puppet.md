@@ -59,8 +59,10 @@ session — async hooks are killed in headless `-p` runs.
 Once a target has accepted a controller, `puppet notify` sends one short
 message to the controller on two events:
 
-- `UserPromptSubmit` with a `PUPPET <code> #<n>:` prompt: `PUPPET STATUS #<n>:
-  started`, and records `n` as the current prompt number.
+- `UserPromptSubmit` with a `PUPPET <code> #<n>:` prompt (bare or wrapped in
+  Claude Code's `<task-notification>…Stop hook blocking error…` wake): `PUPPET
+  STATUS #<n>: started`, and records `n` in `started_seq` without advancing
+  `seq`, which stays the model's last-completed-prompt marker.
 - `Notification` (a permission prompt or idle wait): `PUPPET STATUS #<n>:
   waiting — <one line, at most 200 chars>`, deduplicated per `(n, message)` so a
   repeated notification does not wake the driver again. There is no PostToolUse

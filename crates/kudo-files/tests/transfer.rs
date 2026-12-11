@@ -276,6 +276,7 @@ fn policy_refuses_meaningless_or_over_broad_roots() {
         "/home/yj/.gnupg",
         "/home/yj/.config/kudo",
         "/home/yj/.config/kudo/keys",
+        "/home/yj/.config",
     ] {
         assert!(
             kudo_files::validate_policy_root(Path::new(bad)).is_err(),
@@ -292,6 +293,21 @@ fn policy_refuses_meaningless_or_over_broad_roots() {
             "refused specific root {good}"
         );
     }
+}
+
+#[test]
+fn policy_refuses_ancestors_of_a_nonstandard_home() {
+    let home = Path::new("/var/lib/svc");
+    for bad in ["/var/lib", "/var/lib/svc/.ssh/keys", "/var/lib/svc/.config"] {
+        assert!(
+            kudo_files::validate_policy_root_with_home(Path::new(bad), Some(home)).is_err(),
+            "accepted {bad}"
+        );
+    }
+    assert!(
+        kudo_files::validate_policy_root_with_home(Path::new("/var/lib/svc/work"), Some(home))
+            .is_ok()
+    );
 }
 
 #[test]

@@ -753,6 +753,13 @@ async fn puppet_notify_sends_started_and_deduped_waiting_over_hub() {
     let messages = driver.take_session_messages().unwrap();
     assert_eq!(messages.len(), 3, "{messages:?}");
     assert_eq!(messages[0].body, "PUPPET STATUS #3: started");
+    let status = shim(&store, &["puppet", "status", "--session", "tgt"]);
+    let status = String::from_utf8(status.stdout).unwrap();
+    assert!(
+        status.contains("seq=0\n"),
+        "started must not advance seq: {status}"
+    );
+    assert!(status.contains("started_seq=3\n"), "{status}");
     assert_eq!(
         messages[1].body,
         "PUPPET STATUS #3: waiting — Permission needed to run Bash"
@@ -774,14 +781,20 @@ fn notify_started_matches_only_a_leading_puppet_prompt() {
         seq: 1,
         ..State::default()
     };
-    assert_eq!(
-        classify_notify(
-            &state,
-            "user-prompt-submit",
-            &serde_json::json!({"prompt": "  PUPPET 123456 #4: go"})
-        ),
-        Some(NotifyStatus::Started { seq: 4 })
-    );
+    for good in [
+        "  PUPPET 123456 #4: go",
+        "<task-notification>Stop hook blocking error from command \"Stop\": Message drive-1 from hub::driver on node hub::office-personal:\n\nPUPPET 123456 #4: go</task-notification>",
+    ] {
+        assert_eq!(
+            classify_notify(
+                &state,
+                "user-prompt-submit",
+                &serde_json::json!({"prompt": good})
+            ),
+            Some(NotifyStatus::Started { seq: 4 }),
+            "missed {good:?}"
+        );
+    }
     for bad in [
         "quoted:\nPUPPET 123456 #9: pasted from a log",
         "PUPPET 123456 #0: zero",
@@ -797,6 +810,23 @@ fn notify_started_matches_only_a_leading_puppet_prompt() {
             "accepted {bad:?}"
         );
     }
+    // A started prompt in flight reports its number without touching seq.
+    let in_flight = State {
+        seq: 2,
+        started_seq: 4,
+        ..state.clone()
+    };
+    assert_eq!(
+        classify_notify(
+            &in_flight,
+            "notification",
+            &serde_json::json!({"message": "wait"})
+        ),
+        Some(NotifyStatus::Waiting {
+            seq: 4,
+            message: "wait".into()
+        })
+    );
 }
 
 #[test]

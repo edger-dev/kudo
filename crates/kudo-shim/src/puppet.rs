@@ -7,7 +7,7 @@
 //!
 //! implements: 062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008@062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008
 //! implements: f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0@eff3164ee0b1fb0893f49d1e39d6db3c3d4ae7a2ad8c73955ba3188d4f7dc930
-//! implements: 0fd8dc8692b2bd6f9280e52d894fa40933b87eeed4b4c6c5de88f7b80764bd18@958e49356b44f1f50a4a337446cfb35746b9e3156ed7dbfa86ebb8e6b7503f1f
+//! implements: 0fd8dc8692b2bd6f9280e52d894fa40933b87eeed4b4c6c5de88f7b80764bd18@756eb1c5c5cd5997c2c951d015e9b4258db45dd0f7a414e4ebc447ff4203e070
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,9 @@ pub struct State {
     pub target: Option<String>,
     /// The last prompt number a target ran.
     pub seq: u64,
+    /// The last prompt number a `UserPromptSubmit` hook saw start; kept apart
+    /// from `seq` so the model's done-marker is never advanced by a hook.
+    pub started_seq: u64,
     /// A fresh random token per pairing. Message ids carry it, so re-entering
     /// with the same code does not collide with ids the mailbox has seen.
     pub nonce: Option<String>,
@@ -126,6 +129,7 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
                 state.target = Some(value.to_owned());
             }
             Some(("seq", value)) => state.seq = value.parse().unwrap_or(0),
+            Some(("started_seq", value)) => state.started_seq = value.parse().unwrap_or(0),
             Some(("nonce", value)) if !value.is_empty() => state.nonce = Some(value.to_owned()),
             _ => {}
         }
@@ -149,12 +153,13 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
     let dir = path.parent().unwrap_or(parent);
     std::fs::create_dir_all(dir)?;
     let text = format!(
-        "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\nnonce={}\n",
+        "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\nstarted_seq={}\nnonce={}\n",
         state.role.map_or("", Role::as_str),
         one_line(state.code.as_deref().unwrap_or("")),
         one_line(state.controller.as_deref().unwrap_or("")),
         one_line(state.target.as_deref().unwrap_or("")),
         state.seq,
+        state.started_seq,
         one_line(state.nonce.as_deref().unwrap_or(""))
     );
     let tmp = dir.join(format!(
@@ -183,6 +188,7 @@ pub fn enable(
         controller: None,
         target: None,
         seq: 0,
+        started_seq: 0,
         nonce: kudo_worker::new_lease_id().ok(),
     };
     save(parent, session, &state)?;
@@ -414,9 +420,24 @@ pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<Noti
     state.controller.as_ref()?;
     match event {
         "user-prompt-submit" => {
-            let prompt = input.get("prompt")?.as_str()?.trim_start();
+            let prompt = input.get("prompt")?.as_str()?;
             let code = state.code.as_deref()?;
-            let rest = prompt.strip_prefix("PUPPET ")?.strip_prefix(code)?;
+            let trimmed = prompt.trim_start();
+            // Claude Code wraps an asyncRewake wake in <task-notification>…
+            // Stop hook blocking error…; only scan lines when that wrapper is
+            // present so a pasted log in an ordinary prompt never matches.
+            let candidate = if trimmed.starts_with("PUPPET ") {
+                trimmed
+            } else if (prompt.contains("<task-notification>") || prompt.contains("Stop hook"))
+                && let Some(line) = prompt
+                    .lines()
+                    .find(|line| line.trim_start().starts_with("PUPPET "))
+            {
+                line.trim_start()
+            } else {
+                return None;
+            };
+            let rest = candidate.strip_prefix("PUPPET ")?.strip_prefix(code)?;
             let rest = rest.trim_start().strip_prefix('#')?;
             let digits: usize = rest
                 .find(|c: char| !c.is_ascii_digit())
@@ -437,7 +458,7 @@ pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<Noti
             }
             let message: String = collapsed.chars().take(200).collect();
             Some(NotifyStatus::Waiting {
-                seq: state.seq,
+                seq: state.seq.max(state.started_seq),
                 message,
             })
         }
