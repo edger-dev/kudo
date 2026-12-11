@@ -389,6 +389,9 @@ pub struct IncomingStore {
     pub root: PathBuf,
     pub max_bytes: u64,
     pub quota: Quota,
+    /// Serializes quota check + publication so concurrent receives cannot
+    /// overshoot the caps by racing between the usage scan and the hard link.
+    write_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 /// Per-sender and total bounds on the incoming root.
@@ -467,6 +470,9 @@ pub fn sweep_stale_temps(dir: &Path, now: std::time::SystemTime) -> Result<(), F
         if !is_temp {
             continue;
         }
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
         let metadata = entry.metadata()?;
         if let Ok(modified) = metadata.modified()
             && now
@@ -489,6 +495,7 @@ impl IncomingStore {
             root,
             max_bytes,
             quota: Quota::default(),
+            write_lock: std::sync::Arc::default(),
         }
     }
 
@@ -497,10 +504,15 @@ impl IncomingStore {
             root,
             max_bytes,
             quota,
+            write_lock: std::sync::Arc::default(),
         }
     }
 
     pub fn receive(&self, header: &FileHeader, bytes: &[u8]) -> Result<FileReceipt, FileError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if header.size > self.max_bytes {
             return Err(FileError::SizeCap {
                 actual: header.size,
@@ -530,6 +542,7 @@ impl IncomingStore {
                 self.root.display()
             )));
         }
+        self.check_total_quota(header.size)?;
         let dir = self.root.join(&sender);
         match std::fs::create_dir(&dir) {
             Ok(()) => {}
@@ -543,6 +556,7 @@ impl IncomingStore {
                 dir.display()
             )));
         }
+        sweep_stale_temps(&dir, std::time::SystemTime::now())?;
         let dest = dir.join(&name);
 
         if let Ok(meta) = dest.symlink_metadata() {
@@ -555,8 +569,7 @@ impl IncomingStore {
             return self.existing_receipt(&dest, header, &actual_sha);
         }
 
-        sweep_stale_temps(&dir, std::time::SystemTime::now())?;
-        self.check_quota(&dir, header.size)?;
+        self.check_sender_quota(&dir, header.size)?;
 
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let transfer_tag: String = sanitize_sender_dir(&header.transfer_id)?
@@ -593,7 +606,7 @@ impl IncomingStore {
         }
     }
 
-    fn check_quota(&self, sender_dir: &Path, incoming_size: u64) -> Result<(), FileError> {
+    fn check_sender_quota(&self, sender_dir: &Path, incoming_size: u64) -> Result<(), FileError> {
         let (sender_files, sender_bytes) = directory_usage(sender_dir)?;
         if sender_files + 1 > self.quota.max_sender_files {
             return Err(FileError::QuotaExceeded(format!(
@@ -607,6 +620,10 @@ impl IncomingStore {
                 self.quota.max_sender_bytes
             )));
         }
+        Ok(())
+    }
+
+    fn check_total_quota(&self, incoming_size: u64) -> Result<(), FileError> {
         let mut total_bytes = 0_u64;
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;

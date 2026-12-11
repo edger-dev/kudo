@@ -379,6 +379,49 @@ fn receive_sweeps_only_stale_temp_files() {
     store.receive(&long_id, bytes).unwrap();
 }
 
+#[test]
+fn sweep_ignores_tmp_directories() {
+    let (_dir, store) = store();
+    let sender_dir = store.root.join("sender-1");
+    std::fs::create_dir_all(sender_dir.join(".tmp-dir")).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+    kudo_files::sweep_stale_temps(&sender_dir, later).unwrap();
+    assert!(sender_dir.join(".tmp-dir").exists());
+    store
+        .receive(&header(b"ok"), b"ok")
+        .expect("a .tmp-* directory must not wedge receive");
+}
+
+#[test]
+fn concurrent_receives_respect_sender_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(IncomingStore::with_quota(
+        dir.path().join("incoming"),
+        DEFAULT_MAX_BYTES,
+        kudo_files::Quota {
+            max_sender_bytes: 1024,
+            max_sender_files: 4,
+            max_total_bytes: 1024,
+        },
+    ));
+    let bytes = b"data";
+    let handles: Vec<_> = (0..12)
+        .map(|i| {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                store.receive(&named_header("s1", &format!("f{i}.bin"), bytes), bytes)
+            })
+        })
+        .collect();
+    let succeeded = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap().is_ok())
+        .filter(|ok| *ok)
+        .count();
+    assert_eq!(succeeded, 4);
+    assert_eq!(std::fs::read_dir(store.root.join("s1")).unwrap().count(), 4);
+}
+
 fn named_header(sender: &str, name: &str, bytes: &[u8]) -> FileHeader {
     FileHeader {
         file_name: name.into(),
