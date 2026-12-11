@@ -4182,6 +4182,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kudo-files"
+version = "0.1.0"
+dependencies = [
+ "facet 0.50.0-rc.5",
+ "facet-json 0.50.0-rc.5",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "kudo-intake"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,442 @@
+//! Shared file-transfer contract between the sending shim and the receiving
+//! node's `files-0` connector.
+//!
+//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@eb4ab59111c48c0e0fb6cdd869cd9c0036a89f2d734c84f57daa89b9375787b7
+//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0
+
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use sha2::{Digest, Sha256};
+
+pub const FILES_CONNECTOR: &str = "files-0";
+pub const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_POLICY_PATH: &str = "/etc/kudo/send-file.json";
+pub const POLICY_PATH_ENV: &str = "KUDO_SEND_FILE_POLICY";
+pub const SEND_MAX_BYTES_ENV: &str = "KUDO_SEND_FILE_MAX_BYTES";
+pub const INCOMING_DIR_ENV: &str = "KUDO_FILES_INCOMING";
+pub const INCOMING_MAX_BYTES_ENV: &str = "KUDO_FILES_MAX_BYTES";
+
+/// Bound the JSON header independently of the file payload.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_FILE_NAME_BYTES: usize = 200;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The JSON header ahead of the raw file bytes in a `files-0` `receive` call.
+#[derive(facet::Facet, Debug, Clone, PartialEq, Eq)]
+pub struct FileHeader {
+    pub transfer_id: String,
+    pub file_name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub sender_session: String,
+    pub sender_node: String,
+    pub attestation: bool,
+}
+
+/// What the receiving node returns once the file is durably stored.
+#[derive(facet::Facet, Debug, Clone, PartialEq, Eq)]
+pub struct FileReceipt {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Why a file transfer or policy check was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileError {
+    InvalidName(String),
+    SizeCap { actual: u64, max: u64 },
+    SizeMismatch { declared: u64, actual: u64 },
+    ChecksumMismatch { declared: String, actual: String },
+    MalformedFrame(String),
+    PolicyDenied(String),
+    UnsafePolicy(String),
+    Collision(String),
+    NotRegularFile(String),
+    Io(String),
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName(why) => write!(f, "invalid file name: {why}"),
+            Self::SizeCap { actual, max } => {
+                write!(f, "file is {actual} bytes, over the {max}-byte limit")
+            }
+            Self::SizeMismatch { declared, actual } => {
+                write!(f, "declared size {declared} does not match {actual} bytes")
+            }
+            Self::ChecksumMismatch { declared, actual } => {
+                write!(f, "sha256 mismatch: declared {declared}, computed {actual}")
+            }
+            Self::MalformedFrame(why) => write!(f, "malformed file frame: {why}"),
+            Self::PolicyDenied(why) => write!(f, "policy denied: {why}"),
+            Self::UnsafePolicy(why) => write!(f, "unsafe policy file: {why}"),
+            Self::Collision(why) => write!(f, "destination already exists: {why}"),
+            Self::NotRegularFile(why) => write!(f, "not a regular file: {why}"),
+            Self::Io(why) => write!(f, "file i/o error: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for FileError {}
+
+impl From<std::io::Error> for FileError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+/// Lowercase hex sha256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Frame a header and raw bytes for the `files-0` `receive` method:
+/// `u32` big-endian JSON header length, JSON header, then raw bytes.
+pub fn encode_frame(header: &FileHeader, bytes: &[u8]) -> Result<Vec<u8>, FileError> {
+    let encoded = facet_json::to_string(header)
+        .map_err(|error| FileError::MalformedFrame(error.to_string()))?;
+    if encoded.len() > MAX_HEADER_BYTES {
+        return Err(FileError::MalformedFrame("header is too large".into()));
+    }
+    let header_len = u32::try_from(encoded.len())
+        .map_err(|_| FileError::MalformedFrame("header is too large".into()))?;
+    let mut framed = Vec::with_capacity(4 + encoded.len() + bytes.len());
+    framed.extend_from_slice(&header_len.to_be_bytes());
+    framed.extend_from_slice(encoded.as_bytes());
+    framed.extend_from_slice(bytes);
+    Ok(framed)
+}
+
+/// Decode a `files-0` `receive` payload, refusing anything over `max_bytes`
+/// before allocating or copying.
+pub fn decode_frame(payload: &[u8], max_bytes: u64) -> Result<(FileHeader, &[u8]), FileError> {
+    let len_bytes: [u8; 4] = payload
+        .get(..4)
+        .ok_or_else(|| FileError::MalformedFrame("missing header length".into()))?
+        .try_into()
+        .map_err(|_| FileError::MalformedFrame("missing header length".into()))?;
+    let header_len = u32::from_be_bytes(len_bytes) as usize;
+    if header_len > MAX_HEADER_BYTES {
+        return Err(FileError::MalformedFrame("header is too large".into()));
+    }
+    let header_end = 4 + header_len;
+    let header_bytes = payload
+        .get(4..header_end)
+        .ok_or_else(|| FileError::MalformedFrame("truncated header".into()))?;
+    let header_text = std::str::from_utf8(header_bytes)
+        .map_err(|error| FileError::MalformedFrame(error.to_string()))?;
+    let header: FileHeader = facet_json::from_str(header_text)
+        .map_err(|error| FileError::MalformedFrame(error.to_string()))?;
+    if header.size > max_bytes {
+        return Err(FileError::SizeCap {
+            actual: header.size,
+            max: max_bytes,
+        });
+    }
+    let body = &payload[header_end..];
+    if body.len() as u64 != header.size {
+        return Err(FileError::SizeMismatch {
+            declared: header.size,
+            actual: body.len() as u64,
+        });
+    }
+    Ok((header, body))
+}
+
+/// The on-disk sender policy (`/etc/kudo/send-file.json`).
+#[derive(facet::Facet, Debug, Clone, PartialEq, Eq)]
+pub struct PolicyFile {
+    pub allowed_roots: Vec<String>,
+    pub allowed_destinations: Vec<String>,
+    pub require_attestation: Option<bool>,
+}
+
+/// A validated sender policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendPolicy {
+    pub allowed_roots: Vec<PathBuf>,
+    pub allowed_destinations: Vec<String>,
+    pub require_attestation: bool,
+    pub max_bytes: u64,
+}
+
+impl SendPolicy {
+    pub fn from_json(text: &str) -> Result<Self, FileError> {
+        let raw: PolicyFile = facet_json::from_str(text)
+            .map_err(|error| FileError::PolicyDenied(format!("invalid policy JSON: {error}")))?;
+        if raw.allowed_destinations.iter().any(|rule| {
+            rule.trim().is_empty()
+                || rule.contains(char::is_whitespace)
+                || (rule.contains('*') && !rule.ends_with('*'))
+                || rule.matches('*').count() > 1
+        }) {
+            return Err(FileError::PolicyDenied(
+                "allowed_destinations rules must be non-empty names with at most one trailing `*`"
+                    .into(),
+            ));
+        }
+        let mut allowed_roots = Vec::with_capacity(raw.allowed_roots.len());
+        for root in &raw.allowed_roots {
+            let canonical = std::fs::canonicalize(root).map_err(|error| {
+                FileError::PolicyDenied(format!("allowed root {root:?}: {error}"))
+            })?;
+            if !canonical.is_dir() {
+                return Err(FileError::PolicyDenied(format!(
+                    "allowed root {root:?} is not a directory"
+                )));
+            }
+            allowed_roots.push(canonical);
+        }
+        Ok(Self {
+            allowed_roots,
+            allowed_destinations: raw.allowed_destinations,
+            require_attestation: raw.require_attestation.unwrap_or(true),
+            max_bytes: DEFAULT_MAX_BYTES,
+        })
+    }
+
+    /// Canonicalize `path`, require a regular file inside an allowed root, and
+    /// enforce the byte cap.
+    pub fn check_source(&self, path: &Path) -> Result<(PathBuf, u64), FileError> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|error| FileError::NotRegularFile(format!("{}: {error}", path.display())))?;
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|error| FileError::NotRegularFile(format!("{}: {error}", path.display())))?;
+        if !metadata.is_file() {
+            return Err(FileError::NotRegularFile(path.display().to_string()));
+        }
+        if !self.allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+            return Err(FileError::PolicyDenied(format!(
+                "{} is outside the allowed source roots",
+                canonical.display()
+            )));
+        }
+        if metadata.len() > self.max_bytes {
+            return Err(FileError::SizeCap {
+                actual: metadata.len(),
+                max: self.max_bytes,
+            });
+        }
+        Ok((canonical, metadata.len()))
+    }
+
+    pub fn check_destination(&self, session_id: &str, node: &str) -> Result<(), FileError> {
+        let allowed = self.allowed_destinations.iter().any(|rule| {
+            destination_matches(rule, session_id) || destination_matches(rule, node)
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(FileError::PolicyDenied(format!(
+                "destination session {session_id:?} on node {node:?} is not allowed"
+            )))
+        }
+    }
+
+    pub fn check_attestation(&self, attestation: bool) -> Result<(), FileError> {
+        if self.require_attestation && !attestation {
+            return Err(FileError::PolicyDenied(
+                "attestation: true is required to confirm the file was reviewed".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn destination_matches(rule: &str, value: &str) -> bool {
+    match rule.strip_suffix('*') {
+        Some(prefix) => value.starts_with(prefix),
+        None => rule == value,
+    }
+}
+
+/// Load and validate the sender policy file, refusing a group/other-writable
+/// file or one not owned by root.
+pub fn load_policy_file(path: &Path) -> Result<SendPolicy, FileError> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| FileError::UnsafePolicy(format!("{}: {error}", path.display())))?;
+    check_policy_ownership(
+        metadata.uid(),
+        metadata.permissions().mode(),
+        metadata.uid(),
+    )?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| FileError::UnsafePolicy(format!("{}: {error}", path.display())))?;
+    SendPolicy::from_json(&text)
+}
+
+/// Pure ownership/permission gate: a policy that restrains a non-root session
+/// must be owned by root and not writable by group or others. A root-run
+/// session is already unrestricted, so the same rule applies uniformly without
+/// needing an effective-uid syscall.
+pub fn check_policy_ownership(
+    file_uid: u32,
+    mode: u32,
+    _effective_uid: u32,
+) -> Result<(), FileError> {
+    if file_uid != 0 {
+        return Err(FileError::UnsafePolicy(format!(
+            "policy file is owned by uid {file_uid}, not root"
+        )));
+    }
+    if mode & 0o022 != 0 {
+        return Err(FileError::UnsafePolicy(
+            "policy file is writable by group or others".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a destination file name: no separators, leading dots, `..`,
+/// control characters, or overlong names.
+pub fn sanitize_file_name(name: &str) -> Result<String, FileError> {
+    if name.is_empty() {
+        return Err(FileError::InvalidName("name is empty".into()));
+    }
+    if name.starts_with('.') {
+        return Err(FileError::InvalidName(
+            "leading dots and dot-directories are refused".into(),
+        ));
+    }
+    if name.contains(['/', '\\']) {
+        return Err(FileError::InvalidName(
+            "path separators are refused".into(),
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(FileError::InvalidName(
+            "control characters are refused".into(),
+        ));
+    }
+    if name.len() > MAX_FILE_NAME_BYTES {
+        return Err(FileError::InvalidName(format!(
+            "name is {} bytes, over {MAX_FILE_NAME_BYTES}",
+            name.len()
+        )));
+    }
+    Ok(name.to_owned())
+}
+
+/// Map a sender session id to a safe single directory component.
+pub fn sanitize_sender_dir(session_id: &str) -> Result<String, FileError> {
+    if session_id.trim().is_empty() {
+        return Err(FileError::InvalidName("sender session is empty".into()));
+    }
+    let mut out = String::with_capacity(session_id.len());
+    for ch in session_id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        return Err(FileError::InvalidName("sender session is empty".into()));
+    }
+    Ok(out)
+}
+
+/// The receiving node's bounded, atomic, never-overwriting incoming store.
+#[derive(Debug, Clone)]
+pub struct IncomingStore {
+    pub root: PathBuf,
+    pub max_bytes: u64,
+}
+
+impl IncomingStore {
+    pub fn new(root: PathBuf, max_bytes: u64) -> Self {
+        Self { root, max_bytes }
+    }
+
+    pub fn receive(&self, header: &FileHeader, bytes: &[u8]) -> Result<FileReceipt, FileError> {
+        if header.size > self.max_bytes {
+            return Err(FileError::SizeCap {
+                actual: header.size,
+                max: self.max_bytes,
+            });
+        }
+        if bytes.len() as u64 != header.size {
+            return Err(FileError::SizeMismatch {
+                declared: header.size,
+                actual: bytes.len() as u64,
+            });
+        }
+        let actual_sha = sha256_hex(bytes);
+        if actual_sha != header.sha256 {
+            return Err(FileError::ChecksumMismatch {
+                declared: header.sha256.clone(),
+                actual: actual_sha,
+            });
+        }
+        let name = sanitize_file_name(&header.file_name)?;
+        let sender = sanitize_sender_dir(&header.sender_session)?;
+        let dir = self.root.join(&sender);
+        std::fs::create_dir_all(&dir)?;
+        let dest = dir.join(&name);
+
+        if dest.symlink_metadata().is_ok() {
+            return self.existing_receipt(&dest, header, &actual_sha);
+        }
+
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".tmp-{}-{}-{seq}",
+            sanitize_sender_dir(&header.transfer_id)?,
+            std::process::id()
+        ));
+        let written = (|| -> Result<(), FileError> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            std::io::Write::write_all(&mut file, bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+
+        let published = std::fs::hard_link(&tmp, &dest);
+        let _ = std::fs::remove_file(&tmp);
+        match published {
+            Ok(()) => Ok(FileReceipt {
+                path: dest.display().to_string(),
+                size: header.size,
+                sha256: actual_sha,
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.existing_receipt(&dest, header, &actual_sha)
+            }
+            Err(error) => Err(FileError::Io(error.to_string())),
+        }
+    }
+
+    fn existing_receipt(
+        &self,
+        dest: &Path,
+        header: &FileHeader,
+        actual_sha: &str,
+    ) -> Result<FileReceipt, FileError> {
+        if let Ok(existing) = std::fs::read(dest)
+            && existing.len() as u64 == header.size
+            && sha256_hex(&existing) == actual_sha
+        {
+            return Ok(FileReceipt {
+                path: dest.display().to_string(),
+                size: header.size,
+                sha256: actual_sha.to_owned(),
+            });
+        }
+        Err(FileError::Collision(format!(
+            "{} already holds different content; pass a different file_name",
+            dest.display()
+        )))
+    }
+}

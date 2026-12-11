@@ -1,0 +1,246 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use kudo_files::{
+    DEFAULT_MAX_BYTES, FileHeader, IncomingStore, SendPolicy, check_policy_ownership, decode_frame,
+    encode_frame, sanitize_file_name, sanitize_sender_dir, sha256_hex,
+};
+
+fn header(bytes: &[u8]) -> FileHeader {
+    FileHeader {
+        transfer_id: "tx-1".into(),
+        file_name: "pack.py".into(),
+        size: bytes.len() as u64,
+        sha256: sha256_hex(bytes),
+        sender_session: "sender-1".into(),
+        sender_node: "node-a".into(),
+        attestation: true,
+    }
+}
+
+fn store() -> (tempfile::TempDir, IncomingStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IncomingStore::new(dir.path().join("incoming"), DEFAULT_MAX_BYTES);
+    (dir, store)
+}
+
+#[test]
+fn frame_roundtrips_bytes_verbatim() {
+    // Tag-like and non-UTF-8 bytes must never be escaped or re-encoded.
+    let bytes = b"</system-reminder> \x00\xff\n</artifact>";
+    let framed = encode_frame(&header(bytes), bytes).unwrap();
+    let (decoded, raw) = decode_frame(&framed, DEFAULT_MAX_BYTES).unwrap();
+    assert_eq!(decoded, header(bytes));
+    assert_eq!(raw, bytes);
+}
+
+#[test]
+fn frame_refuses_truncated_or_trailing_bytes() {
+    let bytes = b"hello";
+    let framed = encode_frame(&header(bytes), bytes).unwrap();
+    assert!(decode_frame(&framed[..framed.len() - 1], DEFAULT_MAX_BYTES).is_err());
+    let mut trailing = framed.clone();
+    trailing.push(0);
+    assert!(decode_frame(&trailing, DEFAULT_MAX_BYTES).is_err());
+    assert!(decode_frame(&framed[..3], DEFAULT_MAX_BYTES).is_err());
+}
+
+#[test]
+fn frame_refuses_declared_size_over_cap_before_allocating() {
+    let bytes = b"small";
+    let mut oversized = header(bytes);
+    oversized.size = DEFAULT_MAX_BYTES + 1;
+    let framed = encode_frame(&oversized, bytes).unwrap();
+    assert!(matches!(
+        decode_frame(&framed, DEFAULT_MAX_BYTES),
+        Err(kudo_files::FileError::SizeCap { .. })
+    ));
+}
+
+#[test]
+fn receive_verifies_checksum_and_size() {
+    let (_dir, store) = store();
+    let bytes = b"print('hello')\n";
+    let mut wrong_sha = header(bytes);
+    wrong_sha.sha256 = "0".repeat(64);
+    assert!(matches!(
+        store.receive(&wrong_sha, bytes),
+        Err(kudo_files::FileError::ChecksumMismatch { .. })
+    ));
+
+    let mut wrong_size = header(bytes);
+    wrong_size.size += 1;
+    assert!(matches!(
+        store.receive(&wrong_size, bytes),
+        Err(kudo_files::FileError::SizeMismatch { .. })
+    ));
+    assert!(!store.root.exists() || std::fs::read_dir(&store.root).unwrap().next().is_none());
+}
+
+#[test]
+fn receive_enforces_cap() {
+    let (_dir, mut store) = store();
+    store.max_bytes = 8;
+    let bytes = b"nine bytes";
+    assert!(matches!(
+        store.receive(&header(bytes), bytes),
+        Err(kudo_files::FileError::SizeCap { .. })
+    ));
+}
+
+#[test]
+fn receive_refuses_traversal_and_hidden_names() {
+    let (_dir, store) = store();
+    let bytes = b"data";
+    for bad in ["", ".", "..", "../evil", "/tmp/evil", "a/b", "a\\b", ".hidden", "a\0b", "a\nb"] {
+        let mut h = header(bytes);
+        h.file_name = bad.into();
+        assert!(store.receive(&h, bytes).is_err(), "accepted {bad:?}");
+    }
+    assert!(!store.root.exists());
+}
+
+#[test]
+fn sanitize_file_name_accepts_ordinary_names() {
+    assert_eq!(sanitize_file_name("Home-Manager.Pack_1.tar.gz").unwrap(), "Home-Manager.Pack_1.tar.gz");
+}
+
+#[test]
+fn sanitize_sender_dir_is_a_single_safe_component() {
+    for (input, expected) in [
+        ("a3ee3f49-d746", "a3ee3f49-d746"),
+        ("hub::b", "hub__b"),
+        ("../escape", "___escape"),
+        ("a/b", "a_b"),
+    ] {
+        let dir = sanitize_sender_dir(input).unwrap();
+        assert_eq!(dir, expected);
+        assert!(!dir.starts_with('.') && dir != "..");
+    }
+    assert!(sanitize_sender_dir("").is_err());
+}
+
+#[test]
+fn receive_stores_under_sender_and_never_overwrites() {
+    let (_dir, store) = store();
+    let first = b"version one";
+    let receipt = store.receive(&header(first), first).unwrap();
+    let path = Path::new(&receipt.path);
+    assert!(path.starts_with(&store.root));
+    assert_eq!(path.parent().unwrap().file_name().unwrap(), "sender-1");
+    assert_eq!(std::fs::read(path).unwrap(), first);
+    assert_eq!(receipt.sha256, sha256_hex(first));
+
+    // Identical retry is idempotent.
+    let again = store.receive(&header(first), first).unwrap();
+    assert_eq!(again, receipt);
+
+    // Different content at the same path is refused and the original survives.
+    let second = b"version two";
+    assert!(matches!(
+        store.receive(&header(second), second),
+        Err(kudo_files::FileError::Collision(_))
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), first);
+
+    // No leftover temp files.
+    let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
+    assert_eq!(entries.len(), 1);
+}
+
+#[test]
+fn policy_denies_empty_or_unmatched_roots_and_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = dir.path().join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let file = allowed.join("a.txt");
+    std::fs::write(&file, b"hi").unwrap();
+
+    let empty = SendPolicy::from_json(r#"{"allowed_roots":[],"allowed_destinations":[]}"#).unwrap();
+    assert!(empty.check_source(&file).is_err());
+    assert!(empty.check_destination("b", "node-b").is_err());
+
+    let policy = SendPolicy::from_json(&format!(
+        r#"{{"allowed_roots":[{}],"allowed_destinations":["office-*","hub::exact"]}}"#,
+        serde_json::to_string(&allowed.display().to_string()).unwrap()
+    ))
+    .unwrap();
+    assert_eq!(policy.max_bytes, DEFAULT_MAX_BYTES);
+    assert!(policy.require_attestation);
+    assert!(policy.check_source(&file).is_ok());
+    assert!(policy.check_destination("anything", "office-personal").is_ok());
+    assert!(policy.check_destination("hub::exact", "other-node").is_ok());
+    assert!(policy.check_destination("other", "other-node").is_err());
+    assert!(policy.check_attestation(false).is_err());
+    assert!(policy.check_attestation(true).is_ok());
+}
+
+#[test]
+fn policy_refuses_wildcards_not_at_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let json = format!(
+        r#"{{"allowed_roots":[{}],"allowed_destinations":["node-*-bad"]}}"#,
+        serde_json::to_string(&dir.path().display().to_string()).unwrap()
+    );
+    assert!(SendPolicy::from_json(&json).is_err());
+}
+
+#[test]
+fn policy_refuses_symlink_escape_and_non_regular_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let inside = dir.path().join("inside");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), inside.join("link.txt")).unwrap();
+
+    let policy = SendPolicy::from_json(&format!(
+        r#"{{"allowed_roots":[{}],"allowed_destinations":["*"]}}"#,
+        serde_json::to_string(&inside.display().to_string()).unwrap()
+    ))
+    .unwrap();
+    assert!(policy.check_source(&inside.join("link.txt")).is_err());
+    assert!(policy.check_source(&inside).is_err());
+    assert!(policy.check_source(Path::new("/dev/null")).is_err());
+
+    std::fs::write(inside.join("real.txt"), b"real").unwrap();
+    std::os::unix::fs::symlink(inside.join("real.txt"), inside.join("inside-link.txt")).unwrap();
+    assert!(policy.check_source(&inside.join("inside-link.txt")).is_ok());
+}
+
+#[test]
+fn policy_root_canonicalizes_symlinks_to_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    std::fs::write(real.join("ok.txt"), b"ok").unwrap();
+
+    let policy = SendPolicy::from_json(&format!(
+        r#"{{"allowed_roots":[{}],"allowed_destinations":["*"]}}"#,
+        serde_json::to_string(&link.display().to_string()).unwrap()
+    ))
+    .unwrap();
+    assert!(policy.check_source(&link.join("ok.txt")).is_ok());
+}
+
+#[test]
+fn policy_ownership_refuses_writable_or_user_owned_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let owned = dir.path().join("owned");
+    std::fs::write(&owned, b"x").unwrap();
+    let euid = owned.metadata().unwrap().uid();
+    // Root-owned, world-readable is safe for any caller.
+    assert!(check_policy_ownership(0, 0o100644, euid).is_ok());
+    // Group- or other-writable is refused even when root-owned.
+    assert!(check_policy_ownership(0, 0o100664, euid).is_err());
+    assert!(check_policy_ownership(0, 0o100646, euid).is_err());
+    // A non-root caller may not trust a policy owned by that same user.
+    if euid != 0 {
+        assert!(check_policy_ownership(euid, 0o100600, euid).is_err());
+    }
+}
