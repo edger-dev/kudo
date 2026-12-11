@@ -1,8 +1,8 @@
 //! Shared file-transfer contract between the sending shim and the receiving
 //! node's `files-0` connector.
 //!
-//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@32cb81e596dcc82a0665348378e42b69856b263d1f9d0b9b85d43592bd659ed8
-//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@9c1f91ef34c7f23b9a08518ceacb551735690514ecce369822d857784c682b2b
+//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@f4209429945e386c74963966e1f855154f51d59ea5da09608db7179bb2c352c5
+//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@8d66941eec57b50bdeda52cd42d000a0b2f7e5c752983efac305f926028c179c
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,9 @@ pub const POLICY_PATH_ENV: &str = "KUDO_SEND_FILE_POLICY";
 pub const SEND_MAX_BYTES_ENV: &str = "KUDO_SEND_FILE_MAX_BYTES";
 pub const INCOMING_DIR_ENV: &str = "KUDO_FILES_INCOMING";
 pub const INCOMING_MAX_BYTES_ENV: &str = "KUDO_FILES_MAX_BYTES";
+pub const INCOMING_MAX_SENDER_BYTES_ENV: &str = "KUDO_FILES_MAX_SENDER_BYTES";
+pub const INCOMING_MAX_SENDER_FILES_ENV: &str = "KUDO_FILES_MAX_SENDER_FILES";
+pub const INCOMING_MAX_TOTAL_BYTES_ENV: &str = "KUDO_FILES_MAX_TOTAL_BYTES";
 
 /// Bound the JSON header independently of the file payload.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -56,6 +59,7 @@ pub enum FileError {
     UnsafePolicy(String),
     Collision(String),
     NotRegularFile(String),
+    QuotaExceeded(String),
     Io(String),
 }
 
@@ -77,6 +81,7 @@ impl std::fmt::Display for FileError {
             Self::UnsafePolicy(why) => write!(f, "unsafe policy file: {why}"),
             Self::Collision(why) => write!(f, "destination already exists: {why}"),
             Self::NotRegularFile(why) => write!(f, "not a regular file: {why}"),
+            Self::QuotaExceeded(why) => write!(f, "incoming quota exceeded: {why}"),
             Self::Io(why) => write!(f, "file i/o error: {why}"),
         }
     }
@@ -190,6 +195,7 @@ impl SendPolicy {
                     "allowed root {root:?} is not a directory"
                 )));
             }
+            validate_policy_root(&canonical)?;
             allowed_roots.push(canonical);
         }
         Ok(Self {
@@ -382,11 +388,116 @@ pub fn sanitize_sender_dir(session_id: &str) -> Result<String, FileError> {
 pub struct IncomingStore {
     pub root: PathBuf,
     pub max_bytes: u64,
+    pub quota: Quota,
+}
+
+/// Per-sender and total bounds on the incoming root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quota {
+    pub max_sender_bytes: u64,
+    pub max_sender_files: usize,
+    pub max_total_bytes: u64,
+}
+
+impl Default for Quota {
+    fn default() -> Self {
+        Self {
+            max_sender_bytes: 64 * 1024 * 1024,
+            max_sender_files: 256,
+            max_total_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+/// Refuse `/`, bare home directories, and roots covering system or credential
+/// paths. Specific subdirectories such as `/home/yj/shared` or
+/// `/etc/home-manager` remain valid.
+pub fn validate_policy_root(root: &Path) -> Result<(), FileError> {
+    let components: Vec<_> = root.components().collect();
+    if components.len() <= 1 {
+        return Err(FileError::PolicyDenied(
+            "allowed root `/` would allow every readable file".into(),
+        ));
+    }
+    let first = components
+        .get(1)
+        .map(|component| component.as_os_str())
+        .unwrap_or_default();
+    if matches!(first.to_str(), Some("etc" | "nix")) && components.len() == 2 {
+        return Err(FileError::PolicyDenied(format!(
+            "allowed root {} covers a system directory",
+            root.display()
+        )));
+    }
+    let bare_home = (first == "root" && components.len() == 2)
+        || (matches!(first.to_str(), Some("home" | "Users")) && components.len() <= 3);
+    if bare_home {
+        return Err(FileError::PolicyDenied(format!(
+            "allowed root {} is a bare home directory; name a subdirectory",
+            root.display()
+        )));
+    }
+    if root == Path::new(DEFAULT_POLICY_PATH) || root == Path::new("/etc/kudo") {
+        return Err(FileError::PolicyDenied(format!(
+            "allowed root {} covers the sender policy",
+            root.display()
+        )));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| std::fs::canonicalize(home).ok())
+        && (root == home || home.join(".ssh").starts_with(root))
+    {
+        return Err(FileError::PolicyDenied(format!(
+            "allowed root {} covers the user's home or .ssh directory",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Remove `.tmp-*` files in `dir` older than five minutes relative to `now`.
+pub fn sweep_stale_temps(dir: &Path, now: std::time::SystemTime) -> Result<(), FileError> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let is_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".tmp-"));
+        if !is_temp {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if let Ok(modified) = metadata.modified()
+            && now
+                .duration_since(modified)
+                .is_ok_and(|age| age >= std::time::Duration::from_secs(300))
+        {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(FileError::Io(error.to_string())),
+            }
+        }
+    }
+    Ok(())
 }
 
 impl IncomingStore {
     pub fn new(root: PathBuf, max_bytes: u64) -> Self {
-        Self { root, max_bytes }
+        Self {
+            root,
+            max_bytes,
+            quota: Quota::default(),
+        }
+    }
+
+    pub fn with_quota(root: PathBuf, max_bytes: u64, quota: Quota) -> Self {
+        Self {
+            root,
+            max_bytes,
+            quota,
+        }
     }
 
     pub fn receive(&self, header: &FileHeader, bytes: &[u8]) -> Result<FileReceipt, FileError> {
@@ -444,12 +555,15 @@ impl IncomingStore {
             return self.existing_receipt(&dest, header, &actual_sha);
         }
 
+        sweep_stale_temps(&dir, std::time::SystemTime::now())?;
+        self.check_quota(&dir, header.size)?;
+
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(
-            ".tmp-{}-{}-{seq}",
-            sanitize_sender_dir(&header.transfer_id)?,
-            std::process::id()
-        ));
+        let transfer_tag: String = sanitize_sender_dir(&header.transfer_id)?
+            .chars()
+            .take(32)
+            .collect();
+        let tmp = dir.join(format!(".tmp-{transfer_tag}-{}-{seq}", std::process::id()));
         let written = (|| -> Result<(), FileError> {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -479,6 +593,38 @@ impl IncomingStore {
         }
     }
 
+    fn check_quota(&self, sender_dir: &Path, incoming_size: u64) -> Result<(), FileError> {
+        let (sender_files, sender_bytes) = directory_usage(sender_dir)?;
+        if sender_files + 1 > self.quota.max_sender_files {
+            return Err(FileError::QuotaExceeded(format!(
+                "sender already holds {sender_files} files (limit {})",
+                self.quota.max_sender_files
+            )));
+        }
+        if sender_bytes.saturating_add(incoming_size) > self.quota.max_sender_bytes {
+            return Err(FileError::QuotaExceeded(format!(
+                "sender holds {sender_bytes} bytes + {incoming_size} incoming, over the {}-byte limit",
+                self.quota.max_sender_bytes
+            )));
+        }
+        let mut total_bytes = 0_u64;
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let (_, bytes) = directory_usage(&entry.path())?;
+            total_bytes = total_bytes.saturating_add(bytes);
+        }
+        if total_bytes.saturating_add(incoming_size) > self.quota.max_total_bytes {
+            return Err(FileError::QuotaExceeded(format!(
+                "incoming root holds {total_bytes} bytes + {incoming_size} incoming, over the {}-byte limit",
+                self.quota.max_total_bytes
+            )));
+        }
+        Ok(())
+    }
+
     fn existing_receipt(
         &self,
         dest: &Path,
@@ -500,4 +646,26 @@ impl IncomingStore {
             dest.display()
         )))
     }
+}
+
+/// Count published regular files and their bytes, ignoring temp files and
+/// symlinks.
+fn directory_usage(dir: &Path) -> Result<(usize, u64), FileError> {
+    let mut files = 0_usize;
+    let mut bytes = 0_u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = entry.file_type()?;
+        if !meta.is_file()
+            || entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".tmp-"))
+        {
+            continue;
+        }
+        files += 1;
+        bytes = bytes.saturating_add(entry.metadata()?.len());
+    }
+    Ok((files, bytes))
 }

@@ -98,13 +98,46 @@ hostname; a shim on the machine reads it too, to know its own node), `NODE_LINK`
 `KUDO_JOB_CONNECTOR` (default `jobs-0`), `KUDO_RULES_CONNECTOR` (default
 `rules-0`; the read-only effective-rules capability), `KUDO_PTY_HOLDER`,
 `MOCO_PORT_RANGE` (default `10000-19999`), `KUDO_FILES_INCOMING` (default
-`$MOCO_DIR/incoming`), and `KUDO_FILES_MAX_BYTES` (default `4194304`). The
+`$MOCO_DIR/incoming`), `KUDO_FILES_MAX_BYTES` (default `4194304`),
+`KUDO_FILES_MAX_SENDER_BYTES` (default `67108864`), `KUDO_FILES_MAX_SENDER_FILES`
+(default `256`), and `KUDO_FILES_MAX_TOTAL_BYTES` (default `268435456`). The
 `files-0` connector stores incoming `session_send_file` payloads under the
 incoming root, one subdirectory per sender, without overwriting or executing
 anything. `HUB_AUTH_TOKEN` optionally requires
 that exact token on every connection; see [Remote inbox
 notes](../contexts/intake.md) for its transport boundary and the
 `KUDO_INTAKE_*` receiver settings.
+
+### Provisioning `session_send_file` policy on NixOS
+
+`kudo-shim` refuses a symlink at `/etc/kudo/send-file.json` and requires a
+root-owned regular file that is not group- or other-writable. NixOS
+`environment.etc` entries default to `mode = "symlink"`, which the loader
+refuses; set an explicit `mode` so NixOS copies the file into `/etc` instead:
+
+```nix
+environment.etc."kudo/send-file.json" = {
+  mode = "0644"; # any non-symlink mode copies the file rather than linking it
+  user = "root";
+  group = "root";
+  text = builtins.toJSON {
+    allowed_roots = [ "/home/yj/shared" ];
+    allowed_destinations = [ "office-personal" ];
+    require_attestation = true;
+  };
+};
+```
+
+Two trust boundaries apply (see [Agent tools](./tools.md#writing)):
+
+- **Sender provenance:** hub connectors receive no authenticated caller
+  identity, so `incoming/<sender>/` is asserted by the sending shim. The
+  receiving session must treat the notification's hub-authenticated `from` as
+  authoritative and check that it matches the path.
+- **Shim-only enforcement:** the policy restrains a session that uses the MCP
+  tool, not one that can bypass the shim and call the hub or `files-0` directly
+  (for example with a hub token or key readable by that session). Keep hub
+  credentials out of confined sessions or rely on OS/container isolation.
 
 ### The node's environment is every worker's
 

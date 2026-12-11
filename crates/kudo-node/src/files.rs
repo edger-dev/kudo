@@ -1,13 +1,14 @@
 //! The node's incoming-file connector (`files-0`).
 //!
-//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@9c1f91ef34c7f23b9a08518ceacb551735690514ecce369822d857784c682b2b
+//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@8d66941eec57b50bdeda52cd42d000a0b2f7e5c752983efac305f926028c179c
 
 use std::path::Path;
 
 use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, NodeError};
 use kudo_files::{
-    DEFAULT_MAX_BYTES, FILES_CONNECTOR, INCOMING_DIR_ENV, INCOMING_MAX_BYTES_ENV, IncomingStore,
-    decode_frame,
+    DEFAULT_MAX_BYTES, FILES_CONNECTOR, INCOMING_DIR_ENV, INCOMING_MAX_BYTES_ENV,
+    INCOMING_MAX_SENDER_BYTES_ENV, INCOMING_MAX_SENDER_FILES_ENV, INCOMING_MAX_TOTAL_BYTES_ENV,
+    IncomingStore, Quota, decode_frame,
 };
 use node::connector::Connector;
 
@@ -21,23 +22,41 @@ impl FilesConnector {
     }
 
     /// Configure the incoming store from the node's environment: defaults to
-    /// `<state_dir>/incoming` and a 4 MiB cap.
+    /// `<state_dir>/incoming`, a 4 MiB file cap, and conservative quotas.
     pub fn from_env(state_dir: &Path) -> Result<Self, String> {
         let root = std::env::var_os(INCOMING_DIR_ENV)
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| state_dir.join("incoming"));
-        let max_bytes = match std::env::var(INCOMING_MAX_BYTES_ENV) {
-            Ok(value) => value
-                .parse::<u64>()
-                .ok()
-                .filter(|limit| *limit > 0)
-                .ok_or_else(|| {
-                    format!("{INCOMING_MAX_BYTES_ENV} {value:?} is not a positive integer")
-                })?,
-            Err(_) => DEFAULT_MAX_BYTES,
+        let defaults = Quota::default();
+        let max_bytes = positive_u64_env(INCOMING_MAX_BYTES_ENV, DEFAULT_MAX_BYTES)?;
+        let quota = Quota {
+            max_sender_bytes: positive_u64_env(
+                INCOMING_MAX_SENDER_BYTES_ENV,
+                defaults.max_sender_bytes,
+            )?,
+            max_sender_files: usize::try_from(positive_u64_env(
+                INCOMING_MAX_SENDER_FILES_ENV,
+                defaults.max_sender_files as u64,
+            )?)
+            .map_err(|_| format!("{INCOMING_MAX_SENDER_FILES_ENV} is too large"))?,
+            max_total_bytes: positive_u64_env(
+                INCOMING_MAX_TOTAL_BYTES_ENV,
+                defaults.max_total_bytes,
+            )?,
         };
-        Ok(Self::new(IncomingStore::new(root, max_bytes)))
+        Ok(Self::new(IncomingStore::with_quota(root, max_bytes, quota)))
+    }
+}
+
+fn positive_u64_env(name: &str, default: u64) -> Result<u64, String> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| format!("{name} {value:?} is not a positive integer")),
+        Err(_) => Ok(default),
     }
 }
 

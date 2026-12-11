@@ -257,6 +257,137 @@ fn policy_ownership_refuses_writable_or_user_owned_files() {
 }
 
 #[test]
+fn policy_refuses_meaningless_or_over_broad_roots() {
+    for bad in [
+        "/",
+        "/etc",
+        "/nix",
+        "/root",
+        "/home/yj",
+        "/Users/yj",
+        "/etc/kudo",
+        "/etc/kudo/send-file.json",
+    ] {
+        assert!(
+            kudo_files::validate_policy_root(Path::new(bad)).is_err(),
+            "accepted over-broad root {bad}"
+        );
+    }
+    for good in [
+        "/home/yj/shared",
+        "/etc/home-manager",
+        "/tmp/kudo-send-file-test",
+    ] {
+        assert!(
+            kudo_files::validate_policy_root(Path::new(good)).is_ok(),
+            "refused specific root {good}"
+        );
+    }
+}
+
+#[test]
+fn receive_enforces_sender_and_total_quotas() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = b"0123456789"; // 10 bytes
+
+    // Sender byte cap.
+    let mut store = IncomingStore::with_quota(
+        dir.path().join("a"),
+        DEFAULT_MAX_BYTES,
+        kudo_files::Quota {
+            max_sender_bytes: 15,
+            max_sender_files: 10,
+            max_total_bytes: 100,
+        },
+    );
+    store
+        .receive(&named_header("s1", "one.bin", bytes), bytes)
+        .unwrap();
+    assert!(matches!(
+        store.receive(&named_header("s1", "two.bin", bytes), bytes),
+        Err(kudo_files::FileError::QuotaExceeded(_))
+    ));
+    // A different sender has its own budget, and an idempotent retry of one.bin
+    // does not consume new quota.
+    store
+        .receive(&named_header("s2", "one.bin", bytes), bytes)
+        .unwrap();
+    store
+        .receive(&named_header("s1", "one.bin", bytes), bytes)
+        .unwrap();
+
+    // Sender file-count cap.
+    store = IncomingStore::with_quota(
+        dir.path().join("b"),
+        DEFAULT_MAX_BYTES,
+        kudo_files::Quota {
+            max_sender_bytes: 100,
+            max_sender_files: 1,
+            max_total_bytes: 100,
+        },
+    );
+    store
+        .receive(&named_header("s1", "one.bin", bytes), bytes)
+        .unwrap();
+    assert!(matches!(
+        store.receive(&named_header("s1", "two.bin", bytes), bytes),
+        Err(kudo_files::FileError::QuotaExceeded(_))
+    ));
+
+    // Total byte cap across senders.
+    store = IncomingStore::with_quota(
+        dir.path().join("c"),
+        DEFAULT_MAX_BYTES,
+        kudo_files::Quota {
+            max_sender_bytes: 100,
+            max_sender_files: 10,
+            max_total_bytes: 15,
+        },
+    );
+    store
+        .receive(&named_header("s1", "one.bin", bytes), bytes)
+        .unwrap();
+    assert!(matches!(
+        store.receive(&named_header("s2", "one.bin", bytes), bytes),
+        Err(kudo_files::FileError::QuotaExceeded(_))
+    ));
+}
+
+#[test]
+fn receive_sweeps_only_stale_temp_files() {
+    let (_dir, store) = store();
+    let sender_dir = store.root.join("sender-1");
+    std::fs::create_dir_all(&sender_dir).unwrap();
+    let stale = sender_dir.join(".tmp-stale");
+    let fresh = sender_dir.join(".tmp-fresh");
+    std::fs::write(&stale, b"partial").unwrap();
+    std::fs::write(&fresh, b"partial").unwrap();
+
+    kudo_files::sweep_stale_temps(&sender_dir, std::time::SystemTime::now()).unwrap();
+    assert!(stale.exists());
+    assert!(fresh.exists());
+
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(600);
+    kudo_files::sweep_stale_temps(&sender_dir, later).unwrap();
+    assert!(!stale.exists());
+    assert!(!fresh.exists());
+
+    // A very long transfer id cannot push the temp file past NAME_MAX.
+    let bytes = b"data";
+    let mut long_id = header(bytes);
+    long_id.transfer_id = "t".repeat(250);
+    store.receive(&long_id, bytes).unwrap();
+}
+
+fn named_header(sender: &str, name: &str, bytes: &[u8]) -> FileHeader {
+    FileHeader {
+        file_name: name.into(),
+        sender_session: sender.into(),
+        ..header(bytes)
+    }
+}
+
+#[test]
 fn receive_refuses_symlinked_sender_dir_and_non_regular_dest() {
     let (dir, store) = store();
     let outside = dir.path().join("outside");
