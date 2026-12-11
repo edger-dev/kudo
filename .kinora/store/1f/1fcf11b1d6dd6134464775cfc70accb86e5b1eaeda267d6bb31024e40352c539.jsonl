@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"1fbf32e9bcf2a2fd9230357cd764e73526e24c614ee95a395e5121292ce16d77","hash":"b54fc6aa4bf265ad1e02ff52f600b975637631d60ce0a88cc0320fd3d4e87b3f","parents":["765edb444f4f5dbca4161b122aec9b66b282dfae099e112b94c98ca42be6b27f"],"ts":"2026-12-11T09:37:50.389392861Z","author":"YJ Park","provenance":"ctx-guard checkpoint","metadata":{"case::state":"parked","name":"kudo::case::verify-send-file-and-puppet-status","status::active":"true"}}
