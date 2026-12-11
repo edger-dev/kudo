@@ -458,7 +458,8 @@ pub fn validate_policy_root_with_home(root: &Path, home: Option<&Path>) -> Resul
         .any(|name| *name == ".ssh" || *name == ".gnupg")
         || names
             .windows(2)
-            .any(|pair| pair[0] == ".config" && pair[1] == "kudo");
+            .any(|pair| pair[0] == ".config" && pair[1] == "kudo")
+        || root.file_name().is_some_and(|name| name == ".config");
     if sensitive || root.starts_with("/etc/kudo") || root.starts_with("/nix/store") {
         return Err(FileError::PolicyDenied(format!(
             "allowed root {} covers credentials or the sender policy",
