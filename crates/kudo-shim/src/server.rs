@@ -40,6 +40,15 @@ fn now() -> Now {
         .unwrap_or(0)
 }
 
+/// Read a positive byte-cap override from the environment.
+fn max_bytes_override(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()?
+        .parse::<u64>()
+        .ok()
+        .filter(|value| *value > 0)
+}
+
 /// Which node (and optionally which link) a call is addressed to.
 #[derive(Deserialize, schemars::JsonSchema, Debug)]
 pub struct NodeArgs {
@@ -306,6 +315,22 @@ pub struct SessionSendArgs {
     pub id: Option<String>,
 }
 
+/// Send one regular file to a live agent session without passing its bytes
+/// through the model.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct SessionSendFileArgs {
+    /// The session id from `session_list`, including any peer qualifier.
+    pub target: String,
+    /// Absolute or relative path to a regular file on this session's node.
+    pub path: String,
+    /// Optional file name at the destination; defaults to the source file name.
+    pub file_name: Option<String>,
+    /// Reuse this transfer id when retrying; omit for a fresh id.
+    pub id: Option<String>,
+    /// Confirm you reviewed this file and it contains no credentials or sensitive data.
+    pub attestation: Option<bool>,
+}
+
 /// Probe a session without touching its mailbox.
 #[derive(Deserialize, schemars::JsonSchema, Debug)]
 pub struct SessionProbeArgs {
@@ -500,6 +525,13 @@ impl ShimServer {
     /// The `session_send` tool, called directly (for tests and other faces).
     pub async fn call_session_send(&self, args: SessionSendArgs) -> CallToolResult {
         self.session_send(Parameters(args))
+            .await
+            .unwrap_or_else(|e| CallToolResult::error(vec![ContentBlock::text(e.message)]))
+    }
+
+    /// The `session_send_file` tool, called directly (for tests and other faces).
+    pub async fn call_session_send_file(&self, args: SessionSendFileArgs) -> CallToolResult {
+        self.session_send_file(Parameters(args))
             .await
             .unwrap_or_else(|e| CallToolResult::error(vec![ContentBlock::text(e.message)]))
     }
@@ -883,6 +915,44 @@ impl ShimServer {
                 .await
                 .map(|()| format!("delivered {id}")),
         )
+    }
+
+    #[tool(
+        name = "session_send_file",
+        description = "Send one regular file from this node to a live session from session_list, without passing file bytes through the model. Requires a root-owned, non-writable policy (/etc/kudo/send-file.json) allowing the source root and destination. The receiver stores it under its incoming directory, verifies sha256, and gets a short notification. Returns delivered with path, size, and sha256; reuse the same id when retrying."
+    )]
+    async fn session_send_file(
+        &self,
+        Parameters(args): Parameters<SessionSendFileArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let policy_path = std::env::var_os(kudo_files::POLICY_PATH_ENV)
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(kudo_files::DEFAULT_POLICY_PATH));
+        let mut policy = match kudo_files::load_policy_file(&policy_path) {
+            Ok(policy) => policy,
+            Err(error) => return Ok(CallToolResult::error(vec![ContentBlock::text(error.to_string())])),
+        };
+        if let Some(max_bytes) = max_bytes_override(kudo_files::SEND_MAX_BYTES_ENV) {
+            policy.max_bytes = max_bytes;
+        }
+        let request = crate::files::SendFileRequest {
+            target: args.target,
+            path: args.path.into(),
+            file_name: args.file_name,
+            id: args.id,
+            attestation: args.attestation.unwrap_or(false),
+        };
+        reply(crate::files::send_file(&hub, &policy, request).await.map(|receipt| {
+            format!(
+                "delivered {} ({} bytes, sha256 {})",
+                receipt.path, receipt.size, receipt.sha256
+            )
+        }))
     }
 
     #[tool(

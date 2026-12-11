@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 jiff = { workspace = true }
 kudo-context = { path = "../kudo-context" }
+kudo-files = { path = "../kudo-files" }
 kudo-intake = { path = "../kudo-intake" }
 kudo-worker = { path = "../kudo-worker" }
 hub-protocol = { workspace = true }

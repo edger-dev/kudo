@@ -15,10 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, LinkLabel, NodeId};
+use node::connector::Connector as _;
 use node::reconnect::{Backoff, DialOutcome};
 use node::{Connectors, HubEndpoint, NodeConfig};
 
 use kudo_node::JobConnector;
+use kudo_node::files::FilesConnector;
 use kudo_node::intake::{INTAKE_CONNECTOR, IntakeConnector};
 use kudo_node::worker::{PaneSetup, WORKER_CONNECTOR, WorkerConnector};
 
@@ -44,6 +46,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = kudo_node::governance::policy_from(|k| std::env::var(k).ok())?;
     let pane_cwd = kudo_node::worker::pane_cwd(policy.allowed_root());
 
+    // **A stable state directory, or none of the durability is real.** The
+    // engine's default is a per-process directory — right for a library, and
+    // wrong for a daemon: a supervisor that gets a fresh directory on every
+    // start re-adopts nothing, boots nothing, and forgets every port it ever
+    // allocated. Which directory a deployment uses is a deployment fact, so it
+    // is decided here.
+    let state = std::env::var("MOCO_DIR")
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| {
+            std::env::var("XDG_STATE_HOME")
+                .map(|d| PathBuf::from(d).join("kudo-node"))
+                .ok()
+        })
+        .or_else(|| {
+            std::env::var("HOME")
+                .map(|d| PathBuf::from(d).join(".local/state/kudo-node"))
+                .ok()
+        })
+        .unwrap_or_else(|| PathBuf::from("/var/lib/kudo-node"));
+    std::fs::create_dir_all(&state)?;
+
+    let files = FilesConnector::from_env(&state)?;
     let intake = IntakeConnector::from_env()?;
     let mut descriptors = vec![
         ConnectorDescriptor {
@@ -58,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             id: rules_id.clone(),
             kind: ConnectorKind::Other("job-rules".into()),
         },
+        files.descriptor(),
     ];
     if intake.is_some() {
         descriptors.push(ConnectorDescriptor {
@@ -104,28 +130,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|dir| dir.join("moco-pty-holder"))
         })
         .filter(|path| path.exists());
-
-    // **A stable state directory, or none of the durability is real.** The
-    // engine's default is a per-process directory — right for a library, and
-    // wrong for a daemon: a supervisor that gets a fresh directory on every
-    // start re-adopts nothing, boots nothing, and forgets every port it ever
-    // allocated. Which directory a deployment uses is a deployment fact, so it
-    // is decided here.
-    let state = std::env::var("MOCO_DIR")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .map(|d| PathBuf::from(d).join("kudo-node"))
-                .ok()
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .map(|d| PathBuf::from(d).join(".local/state/kudo-node"))
-                .ok()
-        })
-        .unwrap_or_else(|| PathBuf::from("/var/lib/kudo-node"));
-    std::fs::create_dir_all(&state)?;
 
     // Governed, with every attempt written to the audit file — set before the
     // directory is opened, so the requests a restart denies are written too.
@@ -203,6 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(connector) = intake {
         connectors.register(Box::new(connector));
     }
+    connectors.register(Box::new(files));
     let connectors = Arc::new(connectors);
 
     println!(

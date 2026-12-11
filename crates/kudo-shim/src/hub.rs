@@ -604,6 +604,11 @@ impl HubClient {
             .map_err(ShimError::Hub)
     }
 
+    /// This connection's registered session identity, when it has one.
+    pub fn session_info(&self) -> Option<&SessionInfo> {
+        self.session.as_ref().map(|endpoint| &endpoint.info)
+    }
+
     /// Route one call to a connector on the selected node/link.
     ///
     /// The payload is **opaque here** — its meaning is a private agreement

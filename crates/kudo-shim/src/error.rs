@@ -47,6 +47,15 @@ pub enum ShimError {
         method: String,
         detail: String,
     },
+    /// A local file or sender-policy check refused the transfer before or
+    /// after routing.
+    File(kudo_files::FileError),
+}
+
+impl From<kudo_files::FileError> for ShimError {
+    fn from(error: kudo_files::FileError) -> Self {
+        Self::File(error)
+    }
 }
 
 impl ShimError {
@@ -74,6 +83,7 @@ impl fmt::Display for ShimError {
                 "connected to {addr} but could not open a consumer lane: {detail}"
             ),
             ShimError::Hub(detail) => write!(f, "the hub refused the request: {detail}"),
+            ShimError::File(error) => write!(f, "{error}"),
             ShimError::TimedOut { what, after } => write!(
                 f,
                 "{what} did not answer within {:.0}s. This is a timeout, not a \

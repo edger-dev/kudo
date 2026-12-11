@@ -40,8 +40,39 @@ are then not offered, or, if a hub address is set but the hub is down, answer
 | `job_kill` | Stop a job. Its record and output stay readable. |
 | `job_clear` | Remove finished entries. Never signals anything. |
 | `session_send` | Send a direct text message to a live session; delivered means its local mailbox accepted it. |
+| `session_send_file` | Send one regular file to a live session's node without passing bytes through the model; see below. |
 
 Every job tool takes `node`, plus optional `link` and `connector`.
+
+**Sending a file.** `session_send_file` takes `target` (a session id from
+`session_list`, including `<peer>::<id>`), `path` (on the sender's node),
+optional `file_name`, optional retry `id`, and `attestation: true`. The sender
+refuses symlinks escaping its allowed roots, non-regular files, files over the
+cap (default 4 MiB), and disallowed destinations before sending. The target
+node's `files-0` connector writes atomically under
+`<node state>/incoming/<sender>/<file_name>`, never overwrites different
+content, and verifies sha256 before the target session receives a short
+notification naming only the path, size, sha256, transfer id, and sender.
+
+The sender reads `/etc/kudo/send-file.json` (override with
+`KUDO_SEND_FILE_POLICY`). The file must be owned by `root` and not writable by
+group or others, so a session cannot rewrite the policy that restrains it. A
+missing or invalid policy denies every send:
+
+```json
+{
+  "allowed_roots": ["/home/yj/shared", "/etc/home-manager"],
+  "allowed_destinations": ["office-personal", "hub::review-*"],
+  "require_attestation": true
+}
+```
+
+`allowed_destinations` matches the target session id or its node name, with a
+trailing `*` as the only wildcard. `KUDO_SEND_FILE_MAX_BYTES` overrides the
+sender cap; on the node, `KUDO_FILES_INCOMING` overrides the incoming root and
+`KUDO_FILES_MAX_BYTES` overrides the receiver cap (default 4 MiB). If the
+target node runs no `files-0` connector, the call fails naming the node rather
+than falling back to a message.
 
 **Sessions are live, not jobs.** `session_list` shows registered agent sessions,
 including one-hop peers as `<peer>::<session-id>`. `session_send` uses that id and

@@ -18,6 +18,7 @@ pub mod cli;
 pub mod diagnostics;
 pub mod error;
 pub mod events;
+pub mod files;
 pub mod harness;
 pub mod hook;
 pub mod hub;

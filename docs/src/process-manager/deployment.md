@@ -97,7 +97,11 @@ remote one.
 hostname; a shim on the machine reads it too, to know its own node), `NODE_LINK` (default `stable`), `HUB_ADDR` (or argv[1]),
 `KUDO_JOB_CONNECTOR` (default `jobs-0`), `KUDO_RULES_CONNECTOR` (default
 `rules-0`; the read-only effective-rules capability), `KUDO_PTY_HOLDER`,
-`MOCO_PORT_RANGE` (default `10000-19999`). `HUB_AUTH_TOKEN` optionally requires
+`MOCO_PORT_RANGE` (default `10000-19999`), `KUDO_FILES_INCOMING` (default
+`$MOCO_DIR/incoming`), and `KUDO_FILES_MAX_BYTES` (default `4194304`). The
+`files-0` connector stores incoming `session_send_file` payloads under the
+incoming root, one subdirectory per sender, without overwriting or executing
+anything. `HUB_AUTH_TOKEN` optionally requires
 that exact token on every connection; see [Remote inbox
 notes](../contexts/intake.md) for its transport boundary and the
 `KUDO_INTAKE_*` receiver settings.
