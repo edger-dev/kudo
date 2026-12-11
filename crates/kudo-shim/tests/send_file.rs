@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use hub::{HubListener, ServedHub, WsHubListener};
-use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, LinkLabel, NodeId, SessionInfo};
+use hub_protocol::{
+    Connector as ConnectorDescriptor, ConnectorKind, LinkLabel, NodeId, SessionInfo,
+};
 use kudo_files::{DEFAULT_MAX_BYTES, FILES_CONNECTOR, IncomingStore, SendPolicy, sha256_hex};
 use kudo_node::files::FilesConnector;
 use kudo_shim::HubClient;
@@ -110,13 +112,9 @@ async fn mesh(websocket: bool) -> Mesh {
             .unwrap(),
     );
     let receiver = Arc::new(
-        HubClient::dial_session_with_token(
-            &dial_addr,
-            "secret",
-            info("receiver", "receiver-node"),
-        )
-        .await
-        .unwrap(),
+        HubClient::dial_session_with_token(&dial_addr, "secret", info("receiver", "receiver-node"))
+            .await
+            .unwrap(),
     );
     let receiver_no_files = Arc::new(
         HubClient::dial_session_with_token(
@@ -277,7 +275,11 @@ async fn mcp_tool_enforces_attestation_policy_and_registration() {
         .await
         .unwrap();
     let server = ShimServer::new(Arc::new(hub));
-    assert!(server.listed_tool_names().contains(&"session_send_file".to_string()));
+    assert!(
+        server
+            .listed_tool_names()
+            .contains(&"session_send_file".to_string())
+    );
 
     let missing = server
         .call_session_send_file(SessionSendFileArgs {

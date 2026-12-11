@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use kudo_files::{
@@ -94,7 +93,18 @@ fn receive_enforces_cap() {
 fn receive_refuses_traversal_and_hidden_names() {
     let (_dir, store) = store();
     let bytes = b"data";
-    for bad in ["", ".", "..", "../evil", "/tmp/evil", "a/b", "a\\b", ".hidden", "a\0b", "a\nb"] {
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../evil",
+        "/tmp/evil",
+        "a/b",
+        "a\\b",
+        ".hidden",
+        "a\0b",
+        "a\nb",
+    ] {
         let mut h = header(bytes);
         h.file_name = bad.into();
         assert!(store.receive(&h, bytes).is_err(), "accepted {bad:?}");
@@ -104,7 +114,10 @@ fn receive_refuses_traversal_and_hidden_names() {
 
 #[test]
 fn sanitize_file_name_accepts_ordinary_names() {
-    assert_eq!(sanitize_file_name("Home-Manager.Pack_1.tar.gz").unwrap(), "Home-Manager.Pack_1.tar.gz");
+    assert_eq!(
+        sanitize_file_name("Home-Manager.Pack_1.tar.gz").unwrap(),
+        "Home-Manager.Pack_1.tar.gz"
+    );
 }
 
 #[test]
@@ -170,7 +183,11 @@ fn policy_denies_empty_or_unmatched_roots_and_destinations() {
     assert_eq!(policy.max_bytes, DEFAULT_MAX_BYTES);
     assert!(policy.require_attestation);
     assert!(policy.check_source(&file).is_ok());
-    assert!(policy.check_destination("anything", "office-personal").is_ok());
+    assert!(
+        policy
+            .check_destination("anything", "office-personal")
+            .is_ok()
+    );
     assert!(policy.check_destination("hub::exact", "other-node").is_ok());
     assert!(policy.check_destination("other", "other-node").is_err());
     assert!(policy.check_attestation(false).is_err());
@@ -230,17 +247,32 @@ fn policy_root_canonicalizes_symlinks_to_itself() {
 
 #[test]
 fn policy_ownership_refuses_writable_or_user_owned_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let owned = dir.path().join("owned");
-    std::fs::write(&owned, b"x").unwrap();
-    let euid = owned.metadata().unwrap().uid();
-    // Root-owned, world-readable is safe for any caller.
-    assert!(check_policy_ownership(0, 0o100644, euid).is_ok());
+    // Root-owned, world-readable is safe.
+    assert!(check_policy_ownership(0, 0o100644).is_ok());
     // Group- or other-writable is refused even when root-owned.
-    assert!(check_policy_ownership(0, 0o100664, euid).is_err());
-    assert!(check_policy_ownership(0, 0o100646, euid).is_err());
-    // A non-root caller may not trust a policy owned by that same user.
-    if euid != 0 {
-        assert!(check_policy_ownership(euid, 0o100600, euid).is_err());
-    }
+    assert!(check_policy_ownership(0, 0o100664).is_err());
+    assert!(check_policy_ownership(0, 0o100646).is_err());
+    // A policy owned by a non-root user is refused.
+    assert!(check_policy_ownership(1000, 0o100600).is_err());
+}
+
+#[test]
+fn receive_refuses_symlinked_sender_dir_and_non_regular_dest() {
+    let (dir, store) = store();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir_all(&store.root).unwrap();
+    std::os::unix::fs::symlink(&outside, store.root.join("sender-1")).unwrap();
+    let bytes = b"data";
+    assert!(store.receive(&header(bytes), bytes).is_err());
+    assert!(!outside.join("pack.py").exists());
+
+    std::fs::remove_file(store.root.join("sender-1")).unwrap();
+    std::fs::create_dir(store.root.join("sender-1")).unwrap();
+    std::os::unix::fs::symlink(&outside, store.root.join("sender-1/pack.py")).unwrap();
+    assert!(matches!(
+        store.receive(&header(bytes), bytes),
+        Err(kudo_files::FileError::Collision(_))
+    ));
+    assert!(!outside.join("pack.py").exists());
 }

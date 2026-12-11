@@ -1,8 +1,8 @@
 //! Shared file-transfer contract between the sending shim and the receiving
 //! node's `files-0` connector.
 //!
-//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@eb4ab59111c48c0e0fb6cdd869cd9c0036a89f2d734c84f57daa89b9375787b7
-//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0
+//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@32cb81e596dcc82a0665348378e42b69856b263d1f9d0b9b85d43592bd659ed8
+//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@9c1f91ef34c7f23b9a08518ceacb551735690514ecce369822d857784c682b2b
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -203,18 +203,33 @@ impl SendPolicy {
     /// Canonicalize `path`, require a regular file inside an allowed root, and
     /// enforce the byte cap.
     pub fn check_source(&self, path: &Path) -> Result<(PathBuf, u64), FileError> {
+        let checked = self.open_source(path)?;
+        Ok((checked.path, checked.size))
+    }
+
+    /// Open the source once and validate `fstat` on the open handle, so a
+    /// path swap after validation cannot redirect the read or turn it into a
+    /// blocking FIFO read.
+    pub fn open_source(&self, path: &Path) -> Result<CheckedSource, FileError> {
         let canonical = std::fs::canonicalize(path)
             .map_err(|error| FileError::NotRegularFile(format!("{}: {error}", path.display())))?;
-        let metadata = std::fs::metadata(&canonical)
-            .map_err(|error| FileError::NotRegularFile(format!("{}: {error}", path.display())))?;
-        if !metadata.is_file() {
-            return Err(FileError::NotRegularFile(path.display().to_string()));
-        }
-        if !self.allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        if !self
+            .allowed_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+        {
             return Err(FileError::PolicyDenied(format!(
                 "{} is outside the allowed source roots",
                 canonical.display()
             )));
+        }
+        let file = std::fs::File::open(&canonical)
+            .map_err(|error| FileError::NotRegularFile(format!("{}: {error}", path.display())))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| FileError::NotRegularFile(format!("{}: {error}", path.display())))?;
+        if !metadata.is_file() {
+            return Err(FileError::NotRegularFile(path.display().to_string()));
         }
         if metadata.len() > self.max_bytes {
             return Err(FileError::SizeCap {
@@ -222,13 +237,18 @@ impl SendPolicy {
                 max: self.max_bytes,
             });
         }
-        Ok((canonical, metadata.len()))
+        Ok(CheckedSource {
+            path: canonical,
+            file,
+            size: metadata.len(),
+        })
     }
 
     pub fn check_destination(&self, session_id: &str, node: &str) -> Result<(), FileError> {
-        let allowed = self.allowed_destinations.iter().any(|rule| {
-            destination_matches(rule, session_id) || destination_matches(rule, node)
-        });
+        let allowed = self
+            .allowed_destinations
+            .iter()
+            .any(|rule| destination_matches(rule, session_id) || destination_matches(rule, node));
         if allowed {
             Ok(())
         } else {
@@ -255,30 +275,48 @@ fn destination_matches(rule: &str, value: &str) -> bool {
     }
 }
 
-/// Load and validate the sender policy file, refusing a group/other-writable
-/// file or one not owned by root.
+/// A source file already validated on its open handle.
+#[derive(Debug)]
+pub struct CheckedSource {
+    pub path: PathBuf,
+    pub file: std::fs::File,
+    pub size: u64,
+}
+
+/// Bound policy reads so a misconfigured path cannot exhaust memory.
+const MAX_POLICY_BYTES: u64 = 1024 * 1024;
+
+/// Load and validate the sender policy file from one open handle, refusing a
+/// symlink, a group/other-writable file, or one not owned by root.
 pub fn load_policy_file(path: &Path) -> Result<SendPolicy, FileError> {
-    let metadata = std::fs::metadata(path)
+    let before = std::fs::symlink_metadata(path)
         .map_err(|error| FileError::UnsafePolicy(format!("{}: {error}", path.display())))?;
-    check_policy_ownership(
-        metadata.uid(),
-        metadata.permissions().mode(),
-        metadata.uid(),
-    )?;
-    let text = std::fs::read_to_string(path)
+    if !before.file_type().is_file() {
+        return Err(FileError::UnsafePolicy(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| FileError::UnsafePolicy(format!("{}: {error}", path.display())))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| FileError::UnsafePolicy(format!("{}: {error}", path.display())))?;
+    check_policy_ownership(metadata.uid(), metadata.permissions().mode())?;
+    if metadata.len() > MAX_POLICY_BYTES {
+        return Err(FileError::UnsafePolicy("policy file is over 1 MiB".into()));
+    }
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text)
         .map_err(|error| FileError::UnsafePolicy(format!("{}: {error}", path.display())))?;
     SendPolicy::from_json(&text)
 }
 
-/// Pure ownership/permission gate: a policy that restrains a non-root session
+/// Pure ownership/permission gate: a policy that restrains an agent session
 /// must be owned by root and not writable by group or others. A root-run
 /// session is already unrestricted, so the same rule applies uniformly without
 /// needing an effective-uid syscall.
-pub fn check_policy_ownership(
-    file_uid: u32,
-    mode: u32,
-    _effective_uid: u32,
-) -> Result<(), FileError> {
+pub fn check_policy_ownership(file_uid: u32, mode: u32) -> Result<(), FileError> {
     if file_uid != 0 {
         return Err(FileError::UnsafePolicy(format!(
             "policy file is owned by uid {file_uid}, not root"
@@ -304,9 +342,7 @@ pub fn sanitize_file_name(name: &str) -> Result<String, FileError> {
         ));
     }
     if name.contains(['/', '\\']) {
-        return Err(FileError::InvalidName(
-            "path separators are refused".into(),
-        ));
+        return Err(FileError::InvalidName("path separators are refused".into()));
     }
     if name.chars().any(char::is_control) {
         return Err(FileError::InvalidName(
@@ -375,11 +411,36 @@ impl IncomingStore {
         }
         let name = sanitize_file_name(&header.file_name)?;
         let sender = sanitize_sender_dir(&header.sender_session)?;
+        std::fs::create_dir_all(&self.root)?;
+        let root_meta = self.root.symlink_metadata()?;
+        if !root_meta.file_type().is_dir() {
+            return Err(FileError::Io(format!(
+                "incoming root {} is not a real directory",
+                self.root.display()
+            )));
+        }
         let dir = self.root.join(&sender);
-        std::fs::create_dir_all(&dir)?;
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(FileError::Io(error.to_string())),
+        }
+        let dir_meta = dir.symlink_metadata()?;
+        if !dir_meta.file_type().is_dir() {
+            return Err(FileError::Io(format!(
+                "sender directory {} is not a real directory (symlink refused)",
+                dir.display()
+            )));
+        }
         let dest = dir.join(&name);
 
-        if dest.symlink_metadata().is_ok() {
+        if let Ok(meta) = dest.symlink_metadata() {
+            if !meta.file_type().is_file() {
+                return Err(FileError::Collision(format!(
+                    "{} exists and is not a regular file",
+                    dest.display()
+                )));
+            }
             return self.existing_receipt(&dest, header, &actual_sha);
         }
 

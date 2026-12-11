@@ -1,6 +1,6 @@
 //! The node's incoming-file connector (`files-0`).
 //!
-//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0
+//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@9c1f91ef34c7f23b9a08518ceacb551735690514ecce369822d857784c682b2b
 
 use std::path::Path;
 
@@ -68,5 +68,46 @@ impl Connector for FilesConnector {
                 "unknown files method {other:?}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kudo_files::{FileHeader, encode_frame, sha256_hex};
+
+    #[test]
+    fn receive_method_stores_verified_bytes_and_refuses_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "kudo-node-files-{}-{}",
+            std::process::id(),
+            kudo_worker::new_lease_id().unwrap()
+        ));
+        let connector = FilesConnector::new(IncomingStore::new(dir.clone(), 64));
+        let bytes = b"hello from the connector";
+        let header = FileHeader {
+            transfer_id: "tx-1".into(),
+            file_name: "hello.txt".into(),
+            size: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+            sender_session: "s1".into(),
+            sender_node: "n1".into(),
+            attestation: true,
+        };
+        let payload = encode_frame(&header, bytes).unwrap();
+        let reply = connector.call("receive", &payload).unwrap();
+        let receipt: kudo_files::FileReceipt =
+            facet_json::from_str(std::str::from_utf8(&reply).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&receipt.path).unwrap(), bytes);
+
+        let mut bad = header.clone();
+        bad.sha256 = "f".repeat(64);
+        assert!(
+            connector
+                .call("receive", &encode_frame(&bad, bytes).unwrap())
+                .is_err()
+        );
+        assert!(connector.call("unknown", &[]).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

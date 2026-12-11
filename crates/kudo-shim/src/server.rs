@@ -935,7 +935,11 @@ impl ShimServer {
             .unwrap_or_else(|| std::path::PathBuf::from(kudo_files::DEFAULT_POLICY_PATH));
         let mut policy = match kudo_files::load_policy_file(&policy_path) {
             Ok(policy) => policy,
-            Err(error) => return Ok(CallToolResult::error(vec![ContentBlock::text(error.to_string())])),
+            Err(error) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    error.to_string(),
+                )]));
+            }
         };
         if let Some(max_bytes) = max_bytes_override(kudo_files::SEND_MAX_BYTES_ENV) {
             policy.max_bytes = max_bytes;
@@ -947,12 +951,16 @@ impl ShimServer {
             id: args.id,
             attestation: args.attestation.unwrap_or(false),
         };
-        reply(crate::files::send_file(&hub, &policy, request).await.map(|receipt| {
-            format!(
-                "delivered {} ({} bytes, sha256 {})",
-                receipt.path, receipt.size, receipt.sha256
-            )
-        }))
+        reply(
+            crate::files::send_file(&hub, &policy, request)
+                .await
+                .map(|receipt| {
+                    format!(
+                        "delivered {} ({} bytes, sha256 {})",
+                        receipt.path, receipt.size, receipt.sha256
+                    )
+                }),
+        )
     }
 
     #[tool(
