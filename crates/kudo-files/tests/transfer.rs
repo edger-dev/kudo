@@ -262,11 +262,20 @@ fn policy_refuses_meaningless_or_over_broad_roots() {
         "/",
         "/etc",
         "/nix",
+        "/nix/store",
+        "/nix/store/abc-package",
         "/root",
         "/home/yj",
         "/Users/yj",
         "/etc/kudo",
         "/etc/kudo/send-file.json",
+        "/etc/kudo/nested",
+        "/home/yj/.ssh",
+        "/home/yj/.ssh/keys",
+        "/root/.ssh/keys",
+        "/home/yj/.gnupg",
+        "/home/yj/.config/kudo",
+        "/home/yj/.config/kudo/keys",
     ] {
         assert!(
             kudo_files::validate_policy_root(Path::new(bad)).is_err(),
@@ -377,6 +386,52 @@ fn receive_sweeps_only_stale_temp_files() {
     let mut long_id = header(bytes);
     long_id.transfer_id = "t".repeat(250);
     store.receive(&long_id, bytes).unwrap();
+}
+
+#[test]
+fn idempotent_retry_succeeds_when_total_cap_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IncomingStore::with_quota(
+        dir.path().join("incoming"),
+        DEFAULT_MAX_BYTES,
+        kudo_files::Quota {
+            max_sender_bytes: 100,
+            max_sender_files: 10,
+            max_total_bytes: 10,
+        },
+    );
+    let bytes = b"0123456789";
+    let first = named_header("s1", "one.bin", bytes);
+    store.receive(&first, bytes).unwrap();
+    assert!(
+        store
+            .receive(&first, bytes)
+            .unwrap()
+            .path
+            .ends_with("one.bin")
+    );
+    assert!(matches!(
+        store.receive(&named_header("s2", "two.bin", bytes), bytes),
+        Err(kudo_files::FileError::QuotaExceeded(_))
+    ));
+}
+
+#[test]
+fn total_quota_walk_sweeps_stale_temps_in_other_senders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("incoming");
+    let other = root.join("other-sender");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join(".tmp-crashed"), b"partial").unwrap();
+    let old = filetime::FileTime::from_system_time(
+        std::time::SystemTime::now() - std::time::Duration::from_secs(600),
+    );
+    filetime::set_file_mtime(other.join(".tmp-crashed"), old).unwrap();
+    let store = IncomingStore::new(root, DEFAULT_MAX_BYTES);
+    store
+        .receive(&named_header("s1", "one.bin", b"data"), b"data")
+        .unwrap();
+    assert!(!other.join(".tmp-crashed").exists());
 }
 
 #[test]

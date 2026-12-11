@@ -13,5 +13,6 @@ facet-json = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+filetime = "0.2"
 serde_json = { workspace = true }
 tempfile = "3"

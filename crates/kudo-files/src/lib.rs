@@ -1,8 +1,8 @@
 //! Shared file-transfer contract between the sending shim and the receiving
 //! node's `files-0` connector.
 //!
-//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@f4209429945e386c74963966e1f855154f51d59ea5da09608db7179bb2c352c5
-//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@8d66941eec57b50bdeda52cd42d000a0b2f7e5c752983efac305f926028c179c
+//! implements: a928b72d7104fd45b5a63f27febfa3b0b5b5e3630473b833bca59eecb6e9c9ef@83b36417ee8c3319b0547bbf9197e2e1c2c4c0c1680f035d2babcf4506c934ab
+//! implements: 1f268cdc0602775b72ca557f158cd7338bf40cf78f707e946b63c1918dc13da0@55d0f1b0e74705fcd0637a2790f98e2a91dad2fb00277d500abb9ca0439ed5c2
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -440,19 +440,30 @@ pub fn validate_policy_root(root: &Path) -> Result<(), FileError> {
             root.display()
         )));
     }
-    if root == Path::new(DEFAULT_POLICY_PATH) || root == Path::new("/etc/kudo") {
+    let names: Vec<_> = components
+        .iter()
+        .skip(1)
+        .map(|component| component.as_os_str())
+        .collect();
+    let sensitive = names
+        .iter()
+        .any(|name| *name == ".ssh" || *name == ".gnupg")
+        || names
+            .windows(2)
+            .any(|pair| pair[0] == ".config" && pair[1] == "kudo");
+    if sensitive || root.starts_with("/etc/kudo") || root.starts_with("/nix/store") {
         return Err(FileError::PolicyDenied(format!(
-            "allowed root {} covers the sender policy",
+            "allowed root {} covers credentials or the sender policy",
             root.display()
         )));
     }
     if let Some(home) = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|home| std::fs::canonicalize(home).ok())
-        && (root == home || home.join(".ssh").starts_with(root))
+        && root == home
     {
         return Err(FileError::PolicyDenied(format!(
-            "allowed root {} covers the user's home or .ssh directory",
+            "allowed root {} covers the user's home directory",
             root.display()
         )));
     }
@@ -542,33 +553,49 @@ impl IncomingStore {
                 self.root.display()
             )));
         }
-        self.check_total_quota(header.size)?;
         let dir = self.root.join(&sender);
-        match std::fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        let mut dir_exists = false;
+        match dir.symlink_metadata() {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Err(FileError::Io(format!(
+                        "sender directory {} is not a real directory (symlink refused)",
+                        dir.display()
+                    )));
+                }
+                dir_exists = true;
+                sweep_stale_temps(&dir, std::time::SystemTime::now())?;
+                let dest = dir.join(&name);
+                if let Ok(meta) = dest.symlink_metadata() {
+                    if !meta.file_type().is_file() {
+                        return Err(FileError::Collision(format!(
+                            "{} exists and is not a regular file",
+                            dest.display()
+                        )));
+                    }
+                    return self.existing_receipt(&dest, header, &actual_sha);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(FileError::Io(error.to_string())),
         }
-        let dir_meta = dir.symlink_metadata()?;
-        if !dir_meta.file_type().is_dir() {
-            return Err(FileError::Io(format!(
-                "sender directory {} is not a real directory (symlink refused)",
-                dir.display()
-            )));
-        }
-        sweep_stale_temps(&dir, std::time::SystemTime::now())?;
-        let dest = dir.join(&name);
 
-        if let Ok(meta) = dest.symlink_metadata() {
-            if !meta.file_type().is_file() {
-                return Err(FileError::Collision(format!(
-                    "{} exists and is not a regular file",
-                    dest.display()
+        self.check_total_quota(header.size)?;
+        if !dir_exists {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(FileError::Io(error.to_string())),
+            }
+            let dir_meta = dir.symlink_metadata()?;
+            if !dir_meta.file_type().is_dir() {
+                return Err(FileError::Io(format!(
+                    "sender directory {} is not a real directory (symlink refused)",
+                    dir.display()
                 )));
             }
-            return self.existing_receipt(&dest, header, &actual_sha);
         }
-
+        let dest = dir.join(&name);
         self.check_sender_quota(&dir, header.size)?;
 
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -630,6 +657,7 @@ impl IncomingStore {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
+            sweep_stale_temps(&entry.path(), std::time::SystemTime::now())?;
             let (_, bytes) = directory_usage(&entry.path())?;
             total_bytes = total_bytes.saturating_add(bytes);
         }

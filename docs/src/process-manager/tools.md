@@ -69,16 +69,18 @@ missing or invalid policy denies every send:
 
 `allowed_destinations` matches the target session id or its node name, with a
 trailing `*` as the only wildcard. Roots must stay specific: `/`, bare home
-directories (`/root`, `/home/<user>`, `/Users/<user>`, or `$HOME`), `/etc`,
-`/nix`, and any root covering the policy file or `$HOME/.ssh` are refused.
+directories (`/root`, `/home/<user>`, `/Users/<user>`, or the shim's own
+`$HOME`), `/etc`, `/nix`, `/nix/store`, and any root equal to or under
+`/etc/kudo`, `.ssh`, `.gnupg`, or `.config/kudo` are refused (only the shim's
+own `HOME` is consulted for the home-directory check).
 `KUDO_SEND_FILE_MAX_BYTES` overrides the sender cap; on the node,
 `KUDO_FILES_INCOMING` overrides the incoming root, `KUDO_FILES_MAX_BYTES`
 overrides the per-file cap (default 4 MiB), and `KUDO_FILES_MAX_SENDER_BYTES`
 (64 MiB), `KUDO_FILES_MAX_SENDER_FILES` (256), and `KUDO_FILES_MAX_TOTAL_BYTES`
 (256 MiB) bound the incoming root against disk exhaustion. Stale `.tmp-*` files
-older than five minutes are swept on receive. If the target node runs no
-`files-0` connector, the call fails naming the node rather than falling back to
-a message.
+older than five minutes are swept across sender directories on receive. If the
+target node runs no `files-0` connector, the call fails naming the node rather
+than falling back to a message.
 
 **File trust boundaries.** Hub connectors receive only `(method, payload)`, not
 an authenticated caller identity, so the `<sender>` directory name is asserted

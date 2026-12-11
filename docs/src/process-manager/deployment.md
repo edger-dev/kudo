@@ -136,8 +136,20 @@ Two trust boundaries apply (see [Agent tools](./tools.md#writing)):
   authoritative and check that it matches the path.
 - **Shim-only enforcement:** the policy restrains a session that uses the MCP
   tool, not one that can bypass the shim and call the hub or `files-0` directly
-  (for example with a hub token or key readable by that session). Keep hub
-  credentials out of confined sessions or rely on OS/container isolation.
+  (for example with a hub token or key readable by that session). Only the
+  shim's own `HOME` is consulted when refusing bare-home and credential roots.
+
+**Keeping the hub key away from a confined session.** In a container where the
+agent session runs as the same uid as `kudo-shim` and can read
+`~/.config/kudo/hub.key`, it can dial the hub directly with that key. Making
+the key root-owned alone is not enough: a same-uid session can read the shim's
+environment (`/proc/<pid>/environ`) or inspect its process memory. Real
+containment needs a separate uid for the agent session (so neither the key file
+nor the shim's process is readable), a host-side broker that holds the key
+outside the container, or a container/VM boundary. Without one, treat the
+sender policy as guardrails for a cooperative session, not a hard security
+boundary. Run only one `kudo-node` process per incoming root: the quota lock is
+in-process and does not serialize two daemons sharing a directory.
 
 ### The node's environment is every worker's
 
