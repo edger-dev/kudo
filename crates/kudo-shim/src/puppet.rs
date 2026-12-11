@@ -7,6 +7,7 @@
 //!
 //! implements: 062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008@062802fa0a2ea29e7ca17e7c89b031efa7973774e52803c1f42d746a001ec008
 //! implements: f2aab41ad185ec4028247ea20707874608ad4a0f59d050eeded1957b3a608df0@eff3164ee0b1fb0893f49d1e39d6db3c3d4ae7a2ad8c73955ba3188d4f7dc930
+//! implements: 0fd8dc8692b2bd6f9280e52d894fa40933b87eeed4b4c6c5de88f7b80764bd18@958e49356b44f1f50a4a337446cfb35746b9e3156ed7dbfa86ebb8e6b7503f1f
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -256,7 +257,43 @@ fn read_cli_record(cli_dir: &Path, pid: u32, start: &str) -> Option<CliRecord> {
 /// parent: writing shared ancestors (a tmux server, a login shell) would let
 /// one session resolve to another.
 pub fn remember_session(parent: &Path, session: &str) {
-    remember_session_at(&cli_dir(), parent, session);
+    remember_full(&cli_dir(), parent, session, None);
+}
+
+/// Record a bare session and its hub hints, including its `SessionInfo` so a
+/// status hook can send with the target's authenticated identity.
+pub fn remember_session_info(parent: &Path, info: &hub_protocol::SessionInfo) {
+    remember_full(&cli_dir(), parent, &info.id, Some(info));
+}
+
+fn remember_full(
+    cli_dir: &Path,
+    parent: &Path,
+    session: &str,
+    info: Option<&hub_protocol::SessionInfo>,
+) {
+    for (pid, start) in crate::process::ancestors(REMEMBER_DEPTH) {
+        let path = by_cli_path(cli_dir, pid, &start);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut text = format!("id={}\nstore={}\n", one_line(session), parent.display());
+        if let Ok(addr) = std::env::var("KUDO_HUB_ADDR")
+            && !addr.is_empty()
+        {
+            text.push_str(&format!("hub_addr={}\n", one_line(&addr)));
+        }
+        if let Some(env_file) = default_hub_env() {
+            text.push_str(&format!(
+                "hub_env={}\n",
+                one_line(&env_file.display().to_string())
+            ));
+        }
+        let _ = std::fs::write(path, text);
+    }
+    if let Ok(addr) = std::env::var("KUDO_HUB_ADDR") {
+        let _ = save_hub_hint(parent, session, &addr, default_hub_env().as_deref(), info);
+    }
 }
 
 /// [`remember_session`] against an explicit mapping directory.
@@ -271,6 +308,161 @@ pub fn remember_session_at(cli_dir: &Path, parent: &Path, session: &str) {
             format!("id={}\nstore={}\n", one_line(session), parent.display()),
         );
     }
+}
+
+/// The default env file a node deployment writes for the shim.
+pub fn default_hub_env() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".config/kudo/hub.env"))
+        .filter(|path| path.is_file())
+}
+
+/// Where a session's hub connection hints live, so a `--session <id>` hook can
+/// dial without a by-CLI mapping lookup.
+fn hub_hint_path(parent: &Path, session: &str) -> PathBuf {
+    state_dir(parent).join(format!("{}.hub", token(session)))
+}
+
+/// Record the hub address, env file, and session identity a hook uses.
+pub fn save_hub_hint(
+    parent: &Path,
+    session: &str,
+    addr: &str,
+    env_file: Option<&Path>,
+    info: Option<&hub_protocol::SessionInfo>,
+) -> std::io::Result<()> {
+    if addr.is_empty() {
+        return Ok(());
+    }
+    let path = hub_hint_path(parent, session);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut text = format!("addr={}\n", one_line(addr));
+    if let Some(env_file) = env_file {
+        text.push_str(&format!(
+            "env={}\n",
+            one_line(&env_file.display().to_string())
+        ));
+    }
+    if let Some(info) = info
+        && let Ok(encoded) = facet_json::to_string(info)
+    {
+        text.push_str(&format!("session_info={}\n", one_line(&encoded)));
+    }
+    std::fs::write(path, text)
+}
+
+/// The hub address, env file, and session identity recorded for `session`.
+pub fn load_hub_hint(
+    parent: &Path,
+    session: &str,
+) -> (
+    Option<String>,
+    Option<PathBuf>,
+    Option<hub_protocol::SessionInfo>,
+) {
+    let Ok(text) = std::fs::read_to_string(hub_hint_path(parent, session)) else {
+        return (None, None, None);
+    };
+    let mut addr = None;
+    let mut env_file = None;
+    let mut info = None;
+    for line in text.lines() {
+        match line.split_once('=') {
+            Some(("addr", value)) if !value.is_empty() => addr = Some(value.to_owned()),
+            Some(("env", value)) if !value.is_empty() => env_file = Some(PathBuf::from(value)),
+            Some(("session_info", value)) => {
+                info = facet_json::from_str(value).ok();
+            }
+            _ => {}
+        }
+    }
+    (addr, env_file, info)
+}
+
+/// What a target's `puppet notify` hook wants to tell its controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotifyStatus {
+    Started { seq: u64 },
+    Waiting { seq: u64, message: String },
+}
+
+impl NotifyStatus {
+    pub fn body(&self) -> String {
+        match self {
+            Self::Started { seq } => format!("PUPPET STATUS #{seq}: started"),
+            Self::Waiting { seq, message } => format!("PUPPET STATUS #{seq}: waiting — {message}"),
+        }
+    }
+}
+
+/// Classify one hook payload against this session's puppet state. Pure and
+/// hub-free: returns `None` for anything that must not send a status message.
+pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<NotifyStatus> {
+    if state.role != Some(Role::Target) {
+        return None;
+    }
+    state.controller.as_ref()?;
+    match event {
+        "user-prompt-submit" => {
+            let prompt = input.get("prompt")?.as_str()?;
+            let code = state.code.as_deref()?;
+            for line in prompt.lines() {
+                let Some(rest) = line.trim_start().strip_prefix("PUPPET ") else {
+                    continue;
+                };
+                let Some(rest) = rest.strip_prefix(code) else {
+                    continue;
+                };
+                let Some(rest) = rest.trim_start().strip_prefix('#') else {
+                    continue;
+                };
+                let digits: usize = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                if digits == 0 || !rest[digits..].starts_with(':') {
+                    continue;
+                }
+                if let Ok(seq) = rest[..digits].parse::<u64>() {
+                    return Some(NotifyStatus::Started { seq });
+                }
+            }
+            None
+        }
+        "notification" => {
+            let raw = input.get("message")?.as_str()?;
+            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            if collapsed.is_empty() {
+                return None;
+            }
+            let message: String = collapsed.chars().take(200).collect();
+            Some(NotifyStatus::Waiting {
+                seq: state.seq,
+                message,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn notify_dedupe_path(parent: &Path, session: &str) -> PathBuf {
+    state_dir(parent).join(format!("{}.notify", token(session)))
+}
+
+/// Claim a `(seq, message)` waiting notification: returns `true` once per
+/// distinct pair so repeated permission notifications do not wake the driver.
+pub fn claim_waiting(parent: &Path, session: &str, seq: u64, message: &str) -> bool {
+    let fingerprint = format!("{seq}\t{}", kudo_files::sha256_hex(message.as_bytes()));
+    let path = notify_dedupe_path(parent, session);
+    if std::fs::read_to_string(&path).is_ok_and(|old| old.trim() == fingerprint) {
+        return false;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(path, &fingerprint).is_ok()
 }
 
 /// The session id: the argument, then `KUDO_SESSION_ID`, then the by-CLI
@@ -383,6 +575,83 @@ pub fn render(messages: &[SessionMessage]) -> String {
 pub const WAKE_COMMAND: &str = "kudo-shim wait-message";
 /// How long the Stop hook may wait (24 h).
 pub const WAKE_TIMEOUT: u64 = 86_400;
+/// The prefix for target status hooks.
+pub const NOTIFY_COMMAND: &str = "kudo-shim puppet notify";
+/// How long a status hook may run (bounded by a 3 s hub budget inside).
+pub const NOTIFY_TIMEOUT: u64 = 10;
+
+/// The three Claude Code hook events puppet mode manages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PuppetHook {
+    Wake,
+    Started,
+    Waiting,
+}
+
+impl PuppetHook {
+    const ALL: [Self; 3] = [Self::Wake, Self::Started, Self::Waiting];
+
+    fn event(self) -> &'static str {
+        match self {
+            Self::Wake => "Stop",
+            Self::Started => "UserPromptSubmit",
+            Self::Waiting => "Notification",
+        }
+    }
+
+    fn matches(self, hook: &Value) -> bool {
+        let Some(command) = hook_command(hook) else {
+            return false;
+        };
+        let mut words = command.split_whitespace();
+        let Some(program) = words.next() else {
+            return false;
+        };
+        if program.rsplit('/').next().unwrap_or(program) != "kudo-shim" {
+            return false;
+        }
+        match self {
+            Self::Wake => words.next() == Some("wait-message"),
+            Self::Started | Self::Waiting => {
+                let wanted = if self == Self::Started {
+                    "user-prompt-submit"
+                } else {
+                    "notification"
+                };
+                words.next() == Some("puppet")
+                    && words.next() == Some("notify")
+                    && words.next() == Some(wanted)
+            }
+        }
+    }
+
+    fn definition(self, session: Option<&str>) -> Value {
+        let suffix = match session {
+            Some(session) => format!(" --session {session}"),
+            None => String::new(),
+        };
+        match self {
+            Self::Wake => json!({
+                "type": "command",
+                "command": format!("{WAKE_COMMAND}{suffix}"),
+                "timeout": WAKE_TIMEOUT,
+                "asyncRewake": true,
+            }),
+            Self::Started | Self::Waiting => {
+                let event = if self == Self::Started {
+                    "user-prompt-submit"
+                } else {
+                    "notification"
+                };
+                json!({
+                    "type": "command",
+                    "command": format!("{NOTIFY_COMMAND} {event}{suffix}"),
+                    "timeout": NOTIFY_TIMEOUT,
+                })
+            }
+        }
+    }
+}
 
 /// Whether a session id can ride in a shell command unharmed: letters,
 /// digits, `-` and `_` only. A hook command is a shell command line, so
@@ -404,24 +673,24 @@ pub enum HookChange {
     Removed(usize),
 }
 
-/// Install or update the `wait-message` Stop hook in `settings`, preserving
-/// everything else. `command` is the full command line the hook runs.
+/// Install or update the Stop, UserPromptSubmit, and Notification puppet hooks
+/// in `settings`, preserving every unrelated hook.
 // implements: ae010e2cfab75fb7628f64debd517a7b9de15aef07ffc9cc95baeee0b691bf65@69f91e9de2ab367ff593ad1256d7eff1fdb86a13028f570b453ee51801d2726c
-pub fn install_wake_hook(settings: &Path, command: &str) -> std::io::Result<HookChange> {
+pub fn install_puppet_hooks(settings: &Path, session: Option<&str>) -> std::io::Result<HookChange> {
     let _lock = lock_settings(settings)?;
     let mut value = read_settings(settings)?;
-    let change = merge_wake_hook(&mut value, command)?;
+    let change = merge_puppet_hooks(&mut value, session)?;
     if change != HookChange::Unchanged {
         write_settings(settings, &value)?;
     }
     Ok(change)
 }
 
-/// Remove every wake hook from `settings`, preserving everything else.
-pub fn remove_wake_hook(settings: &Path) -> std::io::Result<HookChange> {
+/// Remove all three puppet hooks from `settings`, preserving everything else.
+pub fn remove_puppet_hooks(settings: &Path) -> std::io::Result<HookChange> {
     let _lock = lock_settings(settings)?;
     let mut value = read_settings(settings)?;
-    let removed = drop_wake_hooks(&mut value)?;
+    let removed = drop_puppet_hooks(&mut value)?;
     if removed > 0 {
         write_settings(settings, &value)?;
     }
@@ -506,79 +775,60 @@ fn hook_command(hook: &Value) -> Option<&str> {
     hook.get("command").and_then(Value::as_str)
 }
 
-/// Whether a hook actually runs the waiter: `kudo-shim wait-message` as the
-/// program and first argument. A command that merely mentions the phrase (an
-/// echo, a comment, another program's argument) is a different hook.
-fn is_wake_hook(hook: &Value) -> bool {
-    let Some(command) = hook_command(hook) else {
-        return false;
-    };
-    let mut words = command.split_whitespace();
-    let Some(program) = words.next() else {
-        return false;
-    };
-    let name = program.rsplit('/').next().unwrap_or(program);
-    name == "kudo-shim" && words.next() == Some("wait-message")
-}
-
-fn wake_hook(command: &str) -> Value {
-    json!({
-        "type": "command",
-        "command": command,
-        "timeout": WAKE_TIMEOUT,
-        "asyncRewake": true,
-    })
-}
-
-fn merge_wake_hook(root: &mut Value, command: &str) -> std::io::Result<HookChange> {
+fn merge_puppet_hooks(root: &mut Value, session: Option<&str>) -> std::io::Result<HookChange> {
     let root = as_object(root, "the settings file")?;
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let hooks = as_object(hooks, "hooks")?;
-    let stop = hooks.entry("Stop").or_insert_with(|| json!([]));
-    let Some(stop) = stop.as_array_mut() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "hooks.Stop is not a JSON array",
-        ));
-    };
+    let mut added = false;
+    let mut updated = false;
 
-    let wanted = wake_hook(command);
-    let mut seen = false;
-    let mut changed = false;
-    for group in stop.iter_mut() {
-        let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
-            continue;
+    for kind in PuppetHook::ALL {
+        let event_name = kind.event();
+        let list = hooks.entry(event_name).or_insert_with(|| json!([]));
+        let Some(list) = list.as_array_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("hooks.{event_name} is not a JSON array"),
+            ));
         };
-        inner.retain_mut(|hook| {
-            if !is_wake_hook(hook) {
-                return true;
-            }
-            if !seen {
-                seen = true;
-                if *hook != wanted {
-                    *hook = wanted.clone();
-                    changed = true;
+        let wanted = kind.definition(session);
+        let mut seen = false;
+        for group in list.iter_mut() {
+            let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            inner.retain_mut(|hook| {
+                if !kind.matches(hook) {
+                    return true;
                 }
-                true
-            } else {
-                // One wake hook per settings file: drop duplicates.
-                changed = true;
-                false
-            }
-        });
+                if !seen {
+                    seen = true;
+                    if *hook != wanted {
+                        *hook = wanted.clone();
+                        updated = true;
+                    }
+                    true
+                } else {
+                    updated = true;
+                    false
+                }
+            });
+        }
+        if !seen {
+            list.push(json!({ "hooks": [wanted] }));
+            added = true;
+        }
     }
-    if seen {
-        return Ok(if changed {
-            HookChange::Updated
-        } else {
-            HookChange::Unchanged
-        });
+    if added {
+        Ok(HookChange::Added)
+    } else if updated {
+        Ok(HookChange::Updated)
+    } else {
+        Ok(HookChange::Unchanged)
     }
-    stop.push(json!({ "hooks": [wake_hook(command)] }));
-    Ok(HookChange::Added)
 }
 
-fn drop_wake_hooks(root: &mut Value) -> std::io::Result<usize> {
+fn drop_puppet_hooks(root: &mut Value) -> std::io::Result<usize> {
     let Ok(root) = as_object(root, "the settings file") else {
         return Ok(0);
     };
@@ -586,32 +836,35 @@ fn drop_wake_hooks(root: &mut Value) -> std::io::Result<usize> {
         return Ok(0);
     };
     let hooks = as_object(hooks, "hooks")?;
-    let Some(stop) = hooks.get_mut("Stop") else {
-        return Ok(0);
-    };
-    let Some(stop) = stop.as_array_mut() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "hooks.Stop is not a JSON array",
-        ));
-    };
     let mut removed = 0;
-    for group in stop.iter_mut() {
-        let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+    for kind in PuppetHook::ALL {
+        let event_name = kind.event();
+        let Some(list) = hooks.get_mut(event_name) else {
             continue;
         };
-        let before = inner.len();
-        inner.retain(|hook| !is_wake_hook(hook));
-        removed += before - inner.len();
-    }
-    stop.retain(|group| {
-        group
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_none_or(|inner| !inner.is_empty())
-    });
-    if stop.is_empty() {
-        hooks.remove("Stop");
+        let Some(list) = list.as_array_mut() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("hooks.{event_name} is not a JSON array"),
+            ));
+        };
+        for group in list.iter_mut() {
+            let Some(inner) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let before = inner.len();
+            inner.retain(|hook| !kind.matches(hook));
+            removed += before - inner.len();
+        }
+        list.retain(|group| {
+            group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_none_or(|inner| !inner.is_empty())
+        });
+        if list.is_empty() {
+            hooks.remove(event_name);
+        }
     }
     if hooks.is_empty() {
         root.remove("hooks");

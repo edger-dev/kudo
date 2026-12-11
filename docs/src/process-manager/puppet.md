@@ -44,13 +44,36 @@ kudo-shim puppet hook [--session <id>] [--settings <file>]
 ```
 
 It merges one `wait-message` Stop hook (`timeout` 86400, `asyncRewake` true)
-into `.claude/settings.local.json`, preserving every other setting, updates it
-when the session id changes, and is idempotent. Without `--session` the command
-is bare, so every Stop resolves its own session and store; `--session` is a
-fallback for a session that cannot be resolved. `--remove` takes only that
-hook out. Claude Code reloads settings edits; if a session does not pick one
-up, restart it. The workspace must be trusted for project hooks to run. The wake needs a long-lived interactive
+plus `UserPromptSubmit` and `Notification` status hooks (`timeout` 10) running
+`kudo-shim puppet notify <event>` into `.claude/settings.local.json`, preserving
+every other setting, updates them when the session id changes, and is
+idempotent. Without `--session` the commands are bare, so every hook resolves
+its own session and store; `--session` is a fallback for a session that cannot
+be resolved. `--remove` takes only those three hooks out. Claude Code reloads
+settings edits; if a session does not pick one up, restart it. The workspace
+must be trusted for project hooks to run. The wake needs a long-lived interactive
 session — async hooks are killed in headless `-p` runs.
+
+### Target status to the driver
+
+Once a target has accepted a controller, `puppet notify` sends one short
+message to the controller on two events:
+
+- `UserPromptSubmit` with a `PUPPET <code> #<n>:` prompt: `PUPPET STATUS #<n>:
+  started`, and records `n` as the current prompt number.
+- `Notification` (a permission prompt or idle wait): `PUPPET STATUS #<n>:
+  waiting — <one line, at most 200 chars>`, deduplicated per `(n, message)` so a
+  repeated notification does not wake the driver again. There is no PostToolUse
+  heartbeat.
+
+The hook is inert (exit 0, no output) when the session is not a target with a
+controller. Hooks inherit the CLI's environment, not the MCP wrapper's, so the
+shim records the hub address, the default `~/.config/kudo/hub.env`, and its
+`SessionInfo` in `<mailbox-parent>/puppet/<session>.hub`. `puppet notify` loads
+those (process environment wins), dials a short-lived session lane with the
+target's own `SessionInfo` — safe alongside the live shim because the hub
+reference-counts registrations per session id — and bounds the whole exchange
+to 3 seconds. An unreachable hub never stalls the CLI.
 
 ### agy
 
@@ -89,7 +112,8 @@ beginning `PUPPET ` are acted on.
 target → controller        controller → target
   PUPPET OK                  PUPPET HELLO <code> FROM <id>
   PUPPET DENIED              PUPPET <code> #<n>: <prompt>
-  PUPPET REPLY #<n>: …       PUPPET <code> QUIT
+  PUPPET STATUS #<n>: …      PUPPET <code> QUIT
+  PUPPET REPLY #<n>: …
   PUPPET BYE
 ```
 

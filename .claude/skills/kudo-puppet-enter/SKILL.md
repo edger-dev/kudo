@@ -56,13 +56,15 @@ kudo-shim puppet hook [--session <id>]
 ```
 
 It merges one `kudo-shim wait-message` Stop hook (`timeout` 86400,
-`asyncRewake` true) into `.claude/settings.local.json`, preserving every other
-setting, and updates the hook if this session's id changed. Run it **without**
+`asyncRewake` true) plus `UserPromptSubmit` and `Notification` hooks running
+`kudo-shim puppet notify <event>` (`timeout` 10) into
+`.claude/settings.local.json`, preserving every other setting, and updates the
+hooks if this session's id changed. Run it **without**
 `--session` so every session's Stop resolves its own id and store; add
 `--session <id>` only when this session cannot be resolved. When the shell's
 cwd is not this session's workspace, pass `--settings
 <workspace>/.claude/settings.local.json` (the workspace is in
-`/kudo-session-list`). `--remove` takes only that hook out. Claude Code reloads
+`/kudo-session-list`). `--remove` takes only those three hooks out. Claude Code reloads
 settings edits; if a session does not pick one up, restart it. The workspace
 must be trusted for its hooks to run. The hook re-arms itself on every stop;
 mail arrives as a system reminder.

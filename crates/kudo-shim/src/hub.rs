@@ -80,7 +80,7 @@ impl SessionEndpoint {
         // A bare session's hooks inherit the CLI's environment, not this
         // process's: leave a mapping the waiter can find from the CLI.
         if worker.is_none() {
-            crate::puppet::remember_session(&crate::session::mailbox_parent(None), &info.id);
+            crate::puppet::remember_session_info(&crate::session::mailbox_parent(None), &info);
         }
         Ok(Self { info, inbox })
     }
@@ -384,6 +384,27 @@ impl HubClient {
             signing_key_from_env()?,
         )
         .await
+    }
+
+    /// Dial as a short-lived consumer with explicit credentials (for hooks
+    /// that loaded them from a file rather than the process environment).
+    pub async fn dial_consumer_with(
+        addr: &str,
+        token: Option<String>,
+        signing_key: Option<Arc<SigningKey>>,
+    ) -> Result<Self, ShimError> {
+        Self::dial_with_endpoint(addr, token, None, signing_key).await
+    }
+
+    /// Dial a short-lived session with explicit identity and credentials, so a
+    /// hook can send a message whose `from` the hub authenticates.
+    pub async fn dial_session_with_credentials(
+        addr: &str,
+        token: Option<String>,
+        info: SessionInfo,
+        signing_key: Option<Arc<SigningKey>>,
+    ) -> Result<Self, ShimError> {
+        Self::dial_with_endpoint(addr, token, Some(SessionEndpoint::new(info)), signing_key).await
     }
 
     /// Dial with explicit session metadata and credential.

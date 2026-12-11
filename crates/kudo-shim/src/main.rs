@@ -8,6 +8,7 @@
 //!
 //! implements: 121ac6ebe48b717b93e775f5a0526076a9230ec0e10e748dbcbaf181bf758120
 
+use std::io::Read as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +44,9 @@ usage:
   kudo-shim puppet <enable|disable|status|state> [--session <id>]
                                  enter, leave or inspect puppet mode
   kudo-shim puppet hook [--session <id>] [--settings <file>] [--remove]
-                                 merge or remove the mail-wake Stop hook
+                                 merge or remove the wake and status hooks
+  kudo-shim puppet notify <user-prompt-submit|notification> [--session <id>]
+                                 report target started/waiting status (hook)
   kudo-shim --version | --help
 ";
 
@@ -113,7 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(run_wait_message(&args[2..]).await);
     }
     if args.get(1).map(String::as_str) == Some("puppet") {
-        std::process::exit(run_puppet(&args[2..]));
+        std::process::exit(run_puppet(&args[2..]).await);
     }
 
     // The local commands: drive a context by hand, start a worker here.
@@ -287,13 +290,13 @@ fn install_wake_hook(args: &[String]) -> i32 {
                 .join(".claude/settings.local.json")
         });
     if args.iter().any(|arg| arg == "--remove") {
-        return match kudo_shim::puppet::remove_wake_hook(&settings) {
+        return match kudo_shim::puppet::remove_puppet_hooks(&settings) {
             Ok(kudo_shim::puppet::HookChange::Removed(0)) => {
-                println!("no wake hook in {}", settings.display());
+                println!("no puppet hooks in {}", settings.display());
                 0
             }
             Ok(kudo_shim::puppet::HookChange::Removed(n)) => {
-                println!("removed {n} wake hook(s) from {}", settings.display());
+                println!("removed {n} puppet hook(s) from {}", settings.display());
                 0
             }
             Ok(_) => 0,
@@ -304,29 +307,25 @@ fn install_wake_hook(args: &[String]) -> i32 {
         };
     }
     // Only an explicitly passed id is embedded. The bare command lets every
-    // Stop resolve its own CLI session (and take the store from the mapping),
+    // hook resolve its own CLI session (and take the store from the mapping),
     // so one workspace hook serves every session without pinning one.
     let session = arg_value(args, "--session").map(str::to_owned);
-    let command = match &session {
-        Some(session) => {
-            if !kudo_shim::puppet::hook_safe_session(session) {
-                eprintln!(
-                    "session id {session:?} has characters a hook command cannot carry; \
-                     refusing to write it"
-                );
-                return 2;
-            }
-            format!("{} --session {session}", kudo_shim::puppet::WAKE_COMMAND)
-        }
-        None => kudo_shim::puppet::WAKE_COMMAND.to_owned(),
-    };
-    match kudo_shim::puppet::install_wake_hook(&settings, &command) {
+    if let Some(session) = &session
+        && !kudo_shim::puppet::hook_safe_session(session)
+    {
+        eprintln!(
+            "session id {session:?} has characters a hook command cannot carry; \
+             refusing to write it"
+        );
+        return 2;
+    }
+    match kudo_shim::puppet::install_puppet_hooks(&settings, session.as_deref()) {
         Ok(change) => {
             let what = match change {
-                kudo_shim::puppet::HookChange::Added => "wake hook added to",
-                kudo_shim::puppet::HookChange::Updated => "wake hook updated in",
-                kudo_shim::puppet::HookChange::Unchanged => "wake hook already current in",
-                kudo_shim::puppet::HookChange::Removed(_) => "wake hook removed from",
+                kudo_shim::puppet::HookChange::Added => "puppet hooks added to",
+                kudo_shim::puppet::HookChange::Updated => "puppet hooks updated in",
+                kudo_shim::puppet::HookChange::Unchanged => "puppet hooks already current in",
+                kudo_shim::puppet::HookChange::Removed(_) => "puppet hooks removed from",
             };
             println!("{what} {}", settings.display());
             if let Some(session) = session {
@@ -343,12 +342,145 @@ fn install_wake_hook(args: &[String]) -> i32 {
     }
 }
 
-/// `kudo-shim puppet <enable|disable|status|state>`.
-fn run_puppet(args: &[String]) -> i32 {
+/// `kudo-shim puppet notify <event>`: best-effort target status to the driver.
+/// Inert (exit 0, no output) without target+controller state or a reachable hub.
+async fn run_puppet_notify(args: &[String]) -> i32 {
+    use hub_protocol::SigningKey;
+    use kudo_shim::puppet::{NotifyStatus, claim_waiting, classify_notify, load_hub_hint};
+
+    let Some(event) = args.first().map(String::as_str) else {
+        return 0;
+    };
+    if arg_value(args, "--session").is_none() && args.iter().any(|arg| arg == "--session") {
+        return 0;
+    }
+    let Ok((session, parent)) = puppet_target(args) else {
+        return 0;
+    };
+    let Some(state) = kudo_shim::puppet::load(&parent, &session) else {
+        return 0;
+    };
+    let Some(controller) = state.controller.clone() else {
+        return 0;
+    };
+    let mut stdin_text = String::new();
+    if std::io::Read::read_to_string(&mut std::io::stdin().take(1 << 20), &mut stdin_text).is_err()
+    {
+        return 0;
+    }
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(&stdin_text) else {
+        return 0;
+    };
+    let Some(status) = classify_notify(&state, event, &input) else {
+        return 0;
+    };
+    if let NotifyStatus::Started { seq } = &status {
+        if *seq > state.seq {
+            let mut updated = state.clone();
+            updated.seq = *seq;
+            let _ = kudo_shim::puppet::save(&parent, &session, &updated);
+        }
+    } else if let NotifyStatus::Waiting { seq, message } = &status
+        && !claim_waiting(&parent, &session, *seq, message)
+    {
+        return 0;
+    }
+    let (hint_addr, hint_env, hint_info) = load_hub_hint(&parent, &session);
+    let addr = std::env::var("KUDO_HUB_ADDR")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or(hint_addr);
+    let Some(addr) = addr else {
+        return 0;
+    };
+    let file_vars = hint_env
+        .or_else(kudo_shim::puppet::default_hub_env)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_env_file(&text))
+        .unwrap_or_default();
+    let file_var = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                file_vars
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            })
+    };
+    let token = file_var("HUB_AUTH_TOKEN");
+    let signing_key = file_var("HUB_PRIVATE_KEY_FILE").and_then(|path| {
+        SigningKey::from_private_file(kudo_worker::env::node_name(), path)
+            .ok()
+            .map(std::sync::Arc::new)
+    });
+    let info = hint_info.unwrap_or_else(|| {
+        kudo_worker::session_info(
+            Some(&session),
+            kudo_worker::env::node_name(),
+            "claude".into(),
+            std::env::current_dir()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            None,
+        )
+        .unwrap_or_else(|_| hub_protocol::SessionInfo {
+            id: session.clone(),
+            node: kudo_worker::env::node_name(),
+            harness: "claude".into(),
+            workspace: String::new(),
+            context: None,
+        })
+    });
+    let budget = Duration::from_secs(3);
+    let Ok(Ok(hub)) = tokio::time::timeout(
+        budget,
+        kudo_shim::HubClient::dial_session_with_credentials(&addr, token, info, signing_key),
+    )
+    .await
+    else {
+        return 0;
+    };
+    let hub = hub.with_timeout(budget);
+    let Ok(message_id) = kudo_worker::new_lease_id() else {
+        return 0;
+    };
+    let _ = hub
+        .send_session(
+            controller,
+            format!("puppet-status-{message_id}"),
+            status.body(),
+        )
+        .await;
+    0
+}
+
+/// Parse simple `KEY=VALUE` lines from a sourced env file (no shell eval).
+fn parse_env_file(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            if key.is_empty() || key.starts_with('#') {
+                return None;
+            }
+            let value = value.trim().trim_matches(['"', '\'']).to_owned();
+            Some((key.to_owned(), value))
+        })
+        .collect()
+}
+
+/// `kudo-shim puppet <enable|disable|status|state|notify>`.
+async fn run_puppet(args: &[String]) -> i32 {
     let Some(command) = args.first().map(String::as_str) else {
-        eprintln!("usage: kudo-shim puppet <enable|disable|status|state> [--session <id>]");
+        eprintln!("usage: kudo-shim puppet <enable|disable|status|state|notify> [--session <id>]");
         return 2;
     };
+    if command == "notify" {
+        return run_puppet_notify(&args[1..]).await;
+    }
     if command == "hook" {
         return install_wake_hook(args);
     }

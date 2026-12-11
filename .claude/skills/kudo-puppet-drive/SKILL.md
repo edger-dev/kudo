@@ -83,7 +83,11 @@ a wake to handle now; exit 0 with no output carried no mail — arm again only
 if no waiter task is running and `kudo-shim puppet status` shows a role. `PUPPET REPLY #<n>: <answer>`
 from the target: show `<answer>` unchanged under `[<target-short> #<n>]`. Do
 not edit, summarise or continue the remote work yourself. A reply for an older
-`<n>` is shown too, labelled with its number. `PUPPET BYE` on its own means the
+`<n>` is shown too, labelled with its number. `PUPPET STATUS #<n>: <text>` from
+the target is a progress signal, not the reply: show it as one compact line
+`[<target-short> #<n> status] <text>`, never forward or act on it, and do not
+treat it as the reply (`started` means the target picked up `#<n>`; `waiting — …`
+means a human prompt or permission is blocking it). `PUPPET BYE` on its own means the
 target left: tell YJ, run `kudo-shim puppet disable`, and stop driving.
 
 Show unrelated mail to YJ as usual; do not forward it.

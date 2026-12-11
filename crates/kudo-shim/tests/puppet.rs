@@ -542,3 +542,215 @@ fn puppet_hook_refuses_a_flag_without_a_value() {
     let out = shim(&store, &["puppet", "hook", "--settings"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+/// `puppet hook` also installs UserPromptSubmit and Notification status hooks,
+/// updates them on session change, and removes all three.
+#[test]
+fn puppet_hook_manages_status_hooks_alongside_wake() {
+    let store = store();
+    let settings = store.join("settings.local.json");
+    std::fs::write(
+        &settings,
+        r#"{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"other-notify"}]}]}}"#,
+    )
+    .unwrap();
+    let path = settings.to_str().unwrap();
+    assert!(
+        shim(
+            &store,
+            &["puppet", "hook", "--settings", path, "--session", "s1"]
+        )
+        .status
+        .success()
+    );
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert_eq!(
+        text.matches("kudo-shim puppet notify user-prompt-submit")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("kudo-shim puppet notify notification").count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("other-notify"), "{text}");
+
+    assert!(
+        shim(
+            &store,
+            &["puppet", "hook", "--settings", path, "--session", "s2"]
+        )
+        .status
+        .success()
+    );
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert_eq!(text.matches("kudo-shim puppet notify").count(), 2, "{text}");
+    assert!(text.contains("--session s2"), "{text}");
+    assert!(!text.contains("--session s1"), "{text}");
+
+    assert!(
+        shim(&store, &["puppet", "hook", "--settings", path, "--remove"])
+            .status
+            .success()
+    );
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(!text.contains("kudo-shim"), "{text}");
+    assert!(text.contains("other-notify"), "{text}");
+}
+
+fn shim_stdin(store: &Path, args: &[&str], stdin_json: &str) -> Output {
+    use std::io::Write as _;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args(args)
+        .env("KUDO_CONTEXT_STORE", store)
+        .env_remove("KUDO_SESSION_ID")
+        .env_remove("KUDO_HUB_ADDR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_json.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// Without target+controller state, notify is inert and never dials a hub.
+#[test]
+fn puppet_notify_is_inert_without_target_controller() {
+    let store = store();
+    let out = shim_stdin(
+        &store,
+        &["puppet", "notify", "notification", "--session", "off"],
+        r#"{"message":"hi"}"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+
+    enable(&store, "drv", "drive", Some("123456"));
+    shim(
+        &store,
+        &["puppet", "state", "--session", "drv", "--target", "t1"],
+    );
+    let out = shim_stdin(
+        &store,
+        &["puppet", "notify", "user-prompt-submit", "--session", "drv"],
+        r#"{"prompt":"PUPPET 123456 #1: go"}"#,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+}
+
+/// Started fires only for matching PUPPET prompts; waiting dedupes per
+/// (seq, message) and collapses whitespace to one line.
+#[tokio::test(flavor = "multi_thread")]
+async fn puppet_notify_sends_started_and_deduped_waiting_over_hub() {
+    let listener = hub::HubListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().to_string();
+    let _server = tokio::spawn(listener.serve(hub::ServedHub::new().with_auth_token("secret")));
+    let driver = kudo_shim::HubClient::dial_session_with_token(
+        &addr,
+        "secret",
+        SessionInfo {
+            id: "driver".into(),
+            node: "n".into(),
+            harness: "test".into(),
+            workspace: "/w".into(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let store = store();
+    let env_file = store.join("hub.env");
+    std::fs::write(
+        &env_file,
+        format!("KUDO_HUB_ADDR={addr}\nHUB_AUTH_TOKEN=secret\n"),
+    )
+    .unwrap();
+    enable(&store, "tgt", "target", Some("123456"));
+    shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "tgt",
+            "--controller",
+            "driver",
+        ],
+    );
+    // Simulate the by-CLI record's hub hints via the target's own env file:
+    // write the hints where resolve_with_parent reads them for --session.
+    let hints_info = SessionInfo {
+        id: "tgt".into(),
+        node: "yolo".into(),
+        harness: "claude".into(),
+        workspace: "/w".into(),
+        context: None,
+    };
+    kudo_shim::puppet::save_hub_hint(
+        &parent(&store),
+        "tgt",
+        &addr,
+        Some(&env_file),
+        Some(&hints_info),
+    )
+    .unwrap();
+
+    let notify = |event: &str, json: &str| {
+        let out = shim_stdin(
+            &store,
+            &["puppet", "notify", event, "--session", "tgt"],
+            json,
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    notify("user-prompt-submit", r#"{"prompt":"local question"}"#);
+    notify(
+        "user-prompt-submit",
+        r#"{"prompt":"PUPPET 000000 #1: wrong code"}"#,
+    );
+    notify(
+        "user-prompt-submit",
+        r#"{"prompt":"PUPPET 123456 #3: build it"}"#,
+    );
+    notify(
+        "notification",
+        r#"{"message":"Permission\n  needed\t to run Bash"}"#,
+    );
+    notify(
+        "notification",
+        r#"{"message":"Permission needed to run Bash"}"#,
+    );
+    notify(
+        "notification",
+        &format!(r#"{{"message":"{}"}}"#, "x".repeat(300)),
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let messages = driver.take_session_messages().unwrap();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert_eq!(messages[0].body, "PUPPET STATUS #3: started");
+    assert_eq!(
+        messages[1].body,
+        "PUPPET STATUS #3: waiting — Permission needed to run Bash"
+    );
+    assert!(messages[2].body.starts_with("PUPPET STATUS #3: waiting — "));
+    assert_eq!(
+        messages[2].body.chars().count(),
+        "PUPPET STATUS #3: waiting — ".chars().count() + 200
+    );
+}
