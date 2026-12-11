@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"assign","kind":"kin::assign","id":"1fbf32e9bcf2a2fd9230357cd764e73526e24c614ee95a395e5121292ce16d77","hash":"1fbf32e9bcf2a2fd9230357cd764e73526e24c614ee95a395e5121292ce16d77","parents":[],"ts":"2026-12-11T08:02:11.40475793Z","author":"YJ Park","provenance":"ctx-guard handoff","metadata":{"kin::target_root":"tasks"}}
+{"event_kind":"store","kind":"markdown","id":"1fbf32e9bcf2a2fd9230357cd764e73526e24c614ee95a395e5121292ce16d77","hash":"1fbf32e9bcf2a2fd9230357cd764e73526e24c614ee95a395e5121292ce16d77","parents":[],"ts":"2026-12-11T08:02:11.40475793Z","author":"YJ Park","provenance":"ctx-guard handoff","metadata":{"case::state":"parked","name":"kudo::case::verify-send-file-and-puppet-status","status::active":"true"}}
