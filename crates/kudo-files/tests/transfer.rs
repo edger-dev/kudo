@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kudo_files::{
     DEFAULT_MAX_BYTES, FileHeader, IncomingStore, SendPolicy, check_policy_ownership, decode_frame,
@@ -258,6 +258,7 @@ fn policy_ownership_refuses_writable_or_user_owned_files() {
 
 #[test]
 fn policy_refuses_meaningless_or_over_broad_roots() {
+    let home = Path::new("/home/yj");
     for bad in [
         "/",
         "/etc",
@@ -279,7 +280,7 @@ fn policy_refuses_meaningless_or_over_broad_roots() {
         "/home/yj/.config",
     ] {
         assert!(
-            kudo_files::validate_policy_root(Path::new(bad)).is_err(),
+            kudo_files::validate_policy_root_with_home(Path::new(bad), Some(home)).is_err(),
             "accepted over-broad root {bad}"
         );
     }
@@ -289,10 +290,26 @@ fn policy_refuses_meaningless_or_over_broad_roots() {
         "/tmp/kudo-send-file-test",
     ] {
         assert!(
-            kudo_files::validate_policy_root(Path::new(good)).is_ok(),
+            kudo_files::validate_policy_root_with_home(Path::new(good), Some(home)).is_ok(),
             "refused specific root {good}"
         );
     }
+}
+
+#[test]
+fn policy_wrapper_consults_the_process_home() {
+    let current_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|path| std::fs::canonicalize(path).ok());
+    let Some(home) = current_home else {
+        return;
+    };
+    let candidate = home.join(".config");
+    assert_eq!(
+        kudo_files::validate_policy_root(&candidate),
+        kudo_files::validate_policy_root_with_home(&candidate, Some(&home))
+    );
+    assert!(kudo_files::validate_policy_root(&candidate).is_err());
 }
 
 #[test]
