@@ -53,17 +53,29 @@ impl Role {
     }
 }
 
+/// One target a controller drives: its session id, pass code, and last sent
+/// prompt number.
+// implements: ed27586339a56999472940bf08ae8e202b6bcdee1f1af9eeb2ad9e3db72abb9c
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub id: String,
+    pub code: Option<String>,
+    pub seq: u64,
+}
+
 /// The state one session keeps while in puppet mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct State {
     pub role: Option<Role>,
-    /// The target's six-digit code; none for a controller.
+    /// The target's six-digit code; for a controller, the mirrored code of the
+    /// most recently recorded target.
     pub code: Option<String>,
     /// The controller a target accepted, if any.
     pub controller: Option<String>,
-    /// The target a controller drives, if any.
+    /// For a controller, the most recently recorded target.
     pub target: Option<String>,
-    /// The last prompt number a target ran.
+    /// The last prompt number a target ran, or the mirrored sequence of the
+    /// most recently recorded target on a controller.
     pub seq: u64,
     /// The last prompt number a `UserPromptSubmit` hook saw start; kept apart
     /// from `seq` so the model's done-marker is never advanced by a hook.
@@ -71,6 +83,73 @@ pub struct State {
     /// A fresh random token per pairing. Message ids carry it, so re-entering
     /// with the same code does not collide with ids the mailbox has seen.
     pub nonce: Option<String>,
+    /// Every target a controller drives, in insertion order.
+    pub peers: Vec<Peer>,
+}
+
+impl State {
+    /// Record or update one target and mirror it to the top-level fields.
+    /// Without an explicit `seq`, an unchanged code keeps the target's last
+    /// sequence while a new code starts again at 0.
+    pub fn record_peer(&mut self, id: &str, code: Option<String>, seq: Option<u64>) {
+        let existing = self.peers.iter().position(|peer| peer.id == id);
+        let (code, seq) = match existing {
+            Some(index) => {
+                let code = match code {
+                    Some(new_code) if Some(&new_code) != self.peers[index].code.as_ref() => {
+                        Some(new_code)
+                    }
+                    _ => self.peers[index].code.clone(),
+                };
+                let reset = self.peers[index].code != code;
+                let seq = seq.unwrap_or(if reset { 0 } else { self.peers[index].seq });
+                (code, seq)
+            }
+            None => {
+                // Keep a code minted by `enable --code` or left on a legacy
+                // single-target state when the first peer is recorded without
+                // an explicit `--code`.
+                let fallback = if self.target.is_none() || self.target.as_deref() == Some(id) {
+                    self.code.clone()
+                } else {
+                    None
+                };
+                (code.or(fallback), seq.unwrap_or(0))
+            }
+        };
+        let peer = Peer {
+            id: id.to_owned(),
+            code: code.clone(),
+            seq,
+        };
+        if let Some(index) = existing {
+            self.peers[index] = peer;
+        } else {
+            self.peers.push(peer);
+        }
+        self.target = Some(id.to_owned());
+        self.code = code;
+        self.seq = seq;
+    }
+
+    /// Remove one target and re-mirror the last remaining one, or clear the
+    /// mirrored fields when none remain.
+    pub fn remove_peer(&mut self, id: &str) -> Option<Peer> {
+        let index = self.peers.iter().position(|peer| peer.id == id)?;
+        let removed = self.peers.remove(index);
+        if self.target.as_deref() == Some(id) {
+            if let Some(last) = self.peers.last() {
+                self.target = Some(last.id.clone());
+                self.code = last.code.clone();
+                self.seq = last.seq;
+            } else {
+                self.target = None;
+                self.code = None;
+                self.seq = 0;
+            }
+        }
+        Some(removed)
+    }
 }
 
 /// What a waiter found.
@@ -131,19 +210,51 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
             Some(("seq", value)) => state.seq = value.parse().unwrap_or(0),
             Some(("started_seq", value)) => state.started_seq = value.parse().unwrap_or(0),
             Some(("nonce", value)) if !value.is_empty() => state.nonce = Some(value.to_owned()),
+            Some(("peer", value)) => {
+                let mut fields = value.split('\t');
+                let (Some(id), Some(code), Some(seq)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                if !id.is_empty() && fields.next().is_none() {
+                    state.peers.push(Peer {
+                        id: id.to_owned(),
+                        code: (!code.is_empty()).then(|| code.to_owned()),
+                        seq: seq.parse().unwrap_or(0),
+                    });
+                }
+            }
             _ => {}
         }
     }
     // A file with no role is not puppet mode; do not wait on it.
-    state.role?;
+    let role = state.role?;
+    // Migrate a pre-multi-target controller state into its first peer record.
+    if role == Role::Drive
+        && state.peers.is_empty()
+        && let Some(id) = state.target.clone()
+    {
+        state.peers.push(Peer {
+            id,
+            code: state.code.clone(),
+            seq: state.seq,
+        });
+    }
     Some(state)
 }
 
-/// A value as one state-file line: no newlines, no carriage returns.
+/// A value as one state-file line: no newlines, carriage returns, or tabs.
 fn one_line(value: &str) -> String {
     value
         .chars()
-        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -152,7 +263,7 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
     let path = state_path(parent, session);
     let dir = path.parent().unwrap_or(parent);
     std::fs::create_dir_all(dir)?;
-    let text = format!(
+    let mut text = format!(
         "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\nstarted_seq={}\nnonce={}\n",
         state.role.map_or("", Role::as_str),
         one_line(state.code.as_deref().unwrap_or("")),
@@ -162,6 +273,14 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
         state.started_seq,
         one_line(state.nonce.as_deref().unwrap_or(""))
     );
+    for peer in &state.peers {
+        text.push_str(&format!(
+            "peer={}\t{}\t{}\n",
+            one_line(&peer.id),
+            one_line(peer.code.as_deref().unwrap_or("")),
+            peer.seq
+        ));
+    }
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         token(session),
@@ -190,6 +309,7 @@ pub fn enable(
         seq: 0,
         started_seq: 0,
         nonce: kudo_worker::new_lease_id().ok(),
+        peers: Vec::new(),
     };
     save(parent, session, &state)?;
     let _ = std::fs::remove_file(generation_path(parent, session));

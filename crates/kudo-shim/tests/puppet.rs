@@ -1059,7 +1059,10 @@ fn release_drops_one_target_and_disables_on_the_last() {
             .contains("puppet off")
     );
     let (exit, stderr) = finish(child, Duration::from_secs(10));
-    assert!(exit.success(), "waiter should exit 0 when disabled: {stderr}");
+    assert!(
+        exit.success(),
+        "waiter should exit 0 when disabled: {stderr}"
+    );
 }
 
 /// Releasing with nothing recorded is an error, not a silent disable.
@@ -1103,7 +1106,9 @@ fn peer_values_cannot_add_lines() {
     let text = String::from_utf8(status.stdout).unwrap();
     assert!(text.lines().all(|line| line != "role=target"), "{text}");
     assert_eq!(
-        text.lines().filter(|line| line.starts_with("peer=")).count(),
+        text.lines()
+            .filter(|line| line.starts_with("peer="))
+            .count(),
         1,
         "{text}"
     );

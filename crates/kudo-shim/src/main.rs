@@ -41,8 +41,12 @@ usage:
   kudo-shim wait-message [--session <id>] [--window <secs>]
                                  block until the session has mail, then exit 2
                                  with it (a Stop hook's asyncRewake)
-  kudo-shim puppet <enable|disable|status|state> [--session <id>]
+  kudo-shim puppet <enable|disable|status|state|release> [--session <id>]
                                  enter, leave or inspect puppet mode
+  kudo-shim puppet state --target <id> [--code <code>] [--seq <n>]
+                                 record a driven target's code and prompt seq
+  kudo-shim puppet release [--target <id>] [--session <id>]
+                                 release one target; disable when none remain
   kudo-shim puppet hook [--session <id>] [--settings <file>] [--remove]
                                  merge or remove the wake and status hooks
   kudo-shim puppet notify <user-prompt-submit|notification> [--session <id>]
@@ -494,10 +498,12 @@ fn parse_env_file(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `kudo-shim puppet <enable|disable|status|state|notify>`.
+/// `kudo-shim puppet <enable|disable|status|state|release|notify>`.
 async fn run_puppet(args: &[String]) -> i32 {
     let Some(command) = args.first().map(String::as_str) else {
-        eprintln!("usage: kudo-shim puppet <enable|disable|status|state|notify> [--session <id>]");
+        eprintln!(
+            "usage: kudo-shim puppet <enable|disable|status|state|release|notify> [--session <id>]"
+        );
         return 2;
     };
     if command == "notify" {
@@ -577,6 +583,14 @@ async fn run_puppet(args: &[String]) -> i32 {
                 println!("seq={}", state.seq);
                 println!("started_seq={}", state.started_seq);
                 println!("nonce={}", state.nonce.as_deref().unwrap_or(""));
+                for peer in &state.peers {
+                    println!(
+                        "peer={} code={} seq={}",
+                        peer.id,
+                        peer.code.as_deref().unwrap_or(""),
+                        peer.seq
+                    );
+                }
                 0
             }
             None => {
@@ -589,32 +603,51 @@ async fn run_puppet(args: &[String]) -> i32 {
                 eprintln!("puppet off. id={session}");
                 return 1;
             };
-            for (flag, slot) in [
-                ("--controller", &mut state.controller),
-                ("--target", &mut state.target),
-            ] {
-                if args.iter().any(|arg| arg == flag) {
-                    let Some(value) = arg_value(args, flag) else {
-                        eprintln!("{flag} needs a session id");
-                        return 2;
-                    };
-                    if flag == "--controller" && slot.as_deref() != Some(value) {
-                        state.started_seq = 0;
-                    }
-                    *slot = Some(value.to_owned());
+            if args.iter().any(|arg| arg == "--controller") {
+                let Some(value) = arg_value(args, "--controller") else {
+                    eprintln!("--controller needs a session id");
+                    return 2;
+                };
+                if state.controller.as_deref() != Some(value) {
+                    state.started_seq = 0;
                 }
+                state.controller = Some(value.to_owned());
             }
+            let mut seq = None;
             if args.iter().any(|arg| arg == "--seq") {
-                let Some(seq) = arg_value(args, "--seq") else {
+                let Some(value) = arg_value(args, "--seq") else {
                     eprintln!("--seq needs a number");
                     return 2;
                 };
-                match seq.parse::<u64>() {
-                    Ok(value) => state.seq = value,
+                match value.parse::<u64>() {
+                    Ok(value) => seq = Some(value),
                     Err(_) => {
                         eprintln!("--seq takes a number");
                         return 2;
                     }
+                }
+            }
+            let has_code = args.iter().any(|arg| arg == "--code");
+            let code = match arg_value(args, "--code") {
+                Some(value) => Some(value.to_owned()),
+                None if has_code => {
+                    eprintln!("--code needs a six-digit code");
+                    return 2;
+                }
+                None => None,
+            };
+            if args.iter().any(|arg| arg == "--target") {
+                let Some(target) = arg_value(args, "--target") else {
+                    eprintln!("--target needs a session id");
+                    return 2;
+                };
+                state.record_peer(target, code, seq);
+            } else {
+                if let Some(code) = code {
+                    state.code = Some(code);
+                }
+                if let Some(seq) = seq {
+                    state.seq = seq;
                 }
             }
             match kudo_shim::puppet::save(&parent, &session, &state) {
@@ -625,8 +658,59 @@ async fn run_puppet(args: &[String]) -> i32 {
                 }
             }
         }
+        // implements: ed27586339a56999472940bf08ae8e202b6bcdee1f1af9eeb2ad9e3db72abb9c
+        "release" => {
+            let Some(mut state) = kudo_shim::puppet::load(&parent, &session) else {
+                eprintln!("puppet off. id={session}");
+                return 1;
+            };
+            if state.role != Some(kudo_shim::puppet::Role::Drive) {
+                eprintln!("puppet release is for a drive session; use puppet disable");
+                return 2;
+            }
+            let target = if args.iter().any(|arg| arg == "--target") {
+                match arg_value(args, "--target") {
+                    Some(target) => target.to_owned(),
+                    None => {
+                        eprintln!("--target needs a session id");
+                        return 2;
+                    }
+                }
+            } else if let Some(target) = state.target.clone() {
+                target
+            } else {
+                eprintln!("no puppet target recorded for {session}");
+                return 1;
+            };
+            let Some(removed) = state.remove_peer(&target) else {
+                eprintln!("target {target} is not recorded for {session}");
+                return 1;
+            };
+            if state.peers.is_empty() {
+                kudo_shim::puppet::disable(&parent, &session);
+                println!("released={}", removed.id);
+                println!("puppet off. id={session}");
+                0
+            } else {
+                match kudo_shim::puppet::save(&parent, &session, &state) {
+                    Ok(()) => {
+                        println!("released={}", removed.id);
+                        for peer in &state.peers {
+                            println!("remaining={}", peer.id);
+                        }
+                        0
+                    }
+                    Err(error) => {
+                        eprintln!("cannot write puppet state: {error}");
+                        1
+                    }
+                }
+            }
+        }
         other => {
-            eprintln!("usage: kudo-shim puppet <enable|disable|status|state> [--session <id>]");
+            eprintln!(
+                "usage: kudo-shim puppet <enable|disable|status|state|release> [--session <id>]"
+            );
             eprintln!("unknown command `{other}`");
             2
         }
