@@ -853,6 +853,262 @@ fn concurrent_puppet_saves_use_unique_temp_files() {
     assert!(kudo_shim::puppet::load(&parent, "shared").is_some());
 }
 
+/// An orchestrating controller tracks several targets' codes and prompt
+/// sequences without overwriting one another, and mirrors the most recently
+/// recorded target to the legacy top-level fields.
+// implements: ed27586339a56999472940bf08ae8e202b6bcdee1f1af9eeb2ad9e3db72abb9c
+#[test]
+fn controller_tracks_multiple_targets_independently() {
+    let store = store();
+    enable(&store, "ctrl", "drive", None);
+    let state = |args: &[&str]| {
+        let out = shim(&store, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let status = || {
+        let out = shim(&store, &["puppet", "status", "--session", "ctrl"]);
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    state(&[
+        "puppet",
+        "state",
+        "--session",
+        "ctrl",
+        "--target",
+        "t1",
+        "--code",
+        "111111",
+        "--seq",
+        "0",
+    ]);
+    state(&[
+        "puppet",
+        "state",
+        "--session",
+        "ctrl",
+        "--target",
+        "t2",
+        "--code",
+        "222222",
+        "--seq",
+        "3",
+    ]);
+    let text = status();
+    assert!(text.contains("target=t2\n"), "{text}");
+    assert!(text.contains("code=222222\n"), "{text}");
+    assert!(text.contains("seq=3\n"), "{text}");
+    assert!(text.contains("peer=t1 code=111111 seq=0\n"), "{text}");
+    assert!(text.contains("peer=t2 code=222222 seq=3\n"), "{text}");
+
+    // Updating t1's sequence without a code keeps t1's own code.
+    state(&[
+        "puppet",
+        "state",
+        "--session",
+        "ctrl",
+        "--target",
+        "t1",
+        "--seq",
+        "2",
+    ]);
+    let text = status();
+    assert!(text.contains("target=t1\n"), "{text}");
+    assert!(text.contains("code=111111\n"), "{text}");
+    assert!(text.contains("peer=t1 code=111111 seq=2\n"), "{text}");
+    assert!(text.contains("peer=t2 code=222222 seq=3\n"), "{text}");
+
+    // A new code for a known target without an explicit seq resets its seq.
+    state(&[
+        "puppet",
+        "state",
+        "--session",
+        "ctrl",
+        "--target",
+        "t2",
+        "--code",
+        "333333",
+    ]);
+    let text = status();
+    assert!(text.contains("peer=t2 code=333333 seq=0\n"), "{text}");
+    assert!(text.contains("peer=t1 code=111111 seq=2\n"), "{text}");
+}
+
+/// A single-target state written before multi-target tracking still has its
+/// top-level code preserved when its sequence is next updated, and can be
+/// released by its default target.
+#[test]
+fn legacy_single_target_state_upgrades_and_releases() {
+    let store = store();
+    enable(&store, "ctrl", "drive", Some("123456"));
+    shim(
+        &store,
+        &["puppet", "state", "--session", "ctrl", "--target", "t1"],
+    );
+    let legacy = parent(&store).join("puppet/ctrl.state");
+    let text = std::fs::read_to_string(&legacy).unwrap();
+    let stripped: String = text
+        .lines()
+        .filter(|line| !line.starts_with("peer="))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&legacy, stripped).unwrap();
+
+    shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "ctrl",
+            "--target",
+            "t1",
+            "--seq",
+            "5",
+        ],
+    );
+    let status = shim(&store, &["puppet", "status", "--session", "ctrl"]);
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("peer=t1 code=123456 seq=5\n"), "{text}");
+
+    let out = shim(&store, &["puppet", "release", "--session", "ctrl"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status = shim(&store, &["puppet", "status", "--session", "ctrl"]);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("puppet off")
+    );
+}
+
+/// Releasing one of several targets keeps the controller awake; releasing the
+/// last target disables puppet mode and lets a running waiter exit on its own.
+// implements: ed27586339a56999472940bf08ae8e202b6bcdee1f1af9eeb2ad9e3db72abb9c
+#[test]
+fn release_drops_one_target_and_disables_on_the_last() {
+    let store = store();
+    enable(&store, "ctrl", "drive", None);
+    for (target, code) in [("t1", "111111"), ("t2", "222222")] {
+        assert!(
+            shim(
+                &store,
+                &[
+                    "puppet",
+                    "state",
+                    "--session",
+                    "ctrl",
+                    "--target",
+                    target,
+                    "--code",
+                    code,
+                ],
+            )
+            .status
+            .success()
+        );
+    }
+
+    let out = shim(
+        &store,
+        &["puppet", "release", "--session", "ctrl", "--target", "t1"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status = shim(&store, &["puppet", "status", "--session", "ctrl"]);
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.contains("role=drive\n"), "{text}");
+    assert!(!text.contains("peer=t1 "), "{text}");
+    assert!(text.contains("peer=t2 code=222222 seq=0\n"), "{text}");
+    assert!(text.contains("target=t2\n"), "{text}");
+    assert!(text.contains("code=222222\n"), "{text}");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args(["wait-message", "--session", "ctrl", "--window", "30"])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env_remove("KUDO_SESSION_ID")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let out = shim(
+        &store,
+        &["puppet", "release", "--session", "ctrl", "--target", "t2"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status = shim(&store, &["puppet", "status", "--session", "ctrl"]);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("puppet off")
+    );
+    let (exit, stderr) = finish(child, Duration::from_secs(10));
+    assert!(exit.success(), "waiter should exit 0 when disabled: {stderr}");
+}
+
+/// Releasing with nothing recorded is an error, not a silent disable.
+#[test]
+fn release_without_a_recorded_target_fails() {
+    let store = store();
+    let out = shim(&store, &["puppet", "release", "--session", "off"]);
+    assert!(!out.status.success(), "{out:?}");
+
+    enable(&store, "ctrl", "drive", None);
+    let out = shim(&store, &["puppet", "release", "--session", "ctrl"]);
+    assert!(!out.status.success(), "{out:?}");
+    let status = shim(&store, &["puppet", "status", "--session", "ctrl"]);
+    assert!(
+        String::from_utf8(status.stdout)
+            .unwrap()
+            .contains("role=drive")
+    );
+}
+
+/// A target id or code with a newline cannot inject state lines or peers.
+#[test]
+fn peer_values_cannot_add_lines() {
+    let store = store();
+    enable(&store, "ctrl", "drive", None);
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "ctrl",
+            "--target",
+            "evil\nrole=target",
+            "--code",
+            "123\nrole=target",
+        ],
+    );
+    assert!(out.status.success());
+    let status = shim(&store, &["puppet", "status", "--session", "ctrl"]);
+    let text = String::from_utf8(status.stdout).unwrap();
+    assert!(text.lines().all(|line| line != "role=target"), "{text}");
+    assert_eq!(
+        text.lines().filter(|line| line.starts_with("peer=")).count(),
+        1,
+        "{text}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn puppet_notify_budget_bounds_dial_and_send_together() {
     // A TCP listener that accepts but never answers the Vox handshake.
