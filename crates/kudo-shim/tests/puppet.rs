@@ -989,6 +989,137 @@ fn legacy_single_target_state_upgrades_and_releases() {
     );
 }
 
+/// Releasing the currently mirrored target re-mirrors the last remaining one;
+/// an unknown target or a target-role session cannot be released.
+#[test]
+fn release_re_mirrors_remaining_target_and_rejects_bad_requests() {
+    let store = store();
+    enable(&store, "ctrl", "drive", None);
+    for (target, code, seq) in [("t1", "111111", "2"), ("t2", "222222", "4")] {
+        assert!(
+            shim(
+                &store,
+                &[
+                    "puppet",
+                    "state",
+                    "--session",
+                    "ctrl",
+                    "--target",
+                    target,
+                    "--code",
+                    code,
+                    "--seq",
+                    seq,
+                ],
+            )
+            .status
+            .success()
+        );
+    }
+
+    let out = shim(
+        &store,
+        &["puppet", "release", "--session", "ctrl", "--target", "t2"],
+    );
+    assert!(out.status.success());
+    let text =
+        String::from_utf8(shim(&store, &["puppet", "status", "--session", "ctrl"]).stdout).unwrap();
+    assert!(text.contains("target=t1\n"), "{text}");
+    assert!(text.contains("code=111111\n"), "{text}");
+    assert!(text.contains("seq=2\n"), "{text}");
+    assert!(text.contains("peer=t1 code=111111 seq=2\n"), "{text}");
+
+    let before = std::fs::read_to_string(parent(&store).join("puppet/ctrl.state")).unwrap();
+    let unknown = shim(
+        &store,
+        &["puppet", "release", "--session", "ctrl", "--target", "nope"],
+    );
+    assert_eq!(unknown.status.code(), Some(1), "{unknown:?}");
+    assert_eq!(
+        std::fs::read_to_string(parent(&store).join("puppet/ctrl.state")).unwrap(),
+        before,
+        "unknown release must not touch state"
+    );
+
+    enable(&store, "tgt", "target", Some("123456"));
+    assert!(
+        shim(
+            &store,
+            &["puppet", "state", "--session", "tgt", "--target", "other"]
+        )
+        .status
+        .success()
+    );
+    let text =
+        String::from_utf8(shim(&store, &["puppet", "status", "--session", "tgt"]).stdout).unwrap();
+    assert!(
+        !text.contains("peer="),
+        "a target-role session holds no peers: {text}"
+    );
+    let out = shim(&store, &["puppet", "release", "--session", "tgt"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+/// Empty target ids and malformed codes are refused; tabs cannot split a
+/// `peer=` record into extra fields.
+#[test]
+fn peer_state_validates_ids_and_codes() {
+    let store = store();
+    enable(&store, "ctrl", "drive", None);
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "ctrl",
+            "--target",
+            "",
+            "--code",
+            "123456",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "ctrl",
+            "--target",
+            "t1",
+            "--code",
+            "abc",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "ctrl",
+            "--target",
+            "a\tb",
+            "--code",
+            "123456",
+        ],
+    );
+    assert!(out.status.success());
+    let text =
+        String::from_utf8(shim(&store, &["puppet", "status", "--session", "ctrl"]).stdout).unwrap();
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("peer="))
+            .count(),
+        1,
+        "{text}"
+    );
+}
+
 /// Releasing one of several targets keeps the controller awake; releasing the
 /// last target disables puppet mode and lets a running waiter exit on its own.
 // implements: ed27586339a56999472940bf08ae8e202b6bcdee1f1af9eeb2ad9e3db72abb9c
@@ -1098,7 +1229,7 @@ fn peer_values_cannot_add_lines() {
             "--target",
             "evil\nrole=target",
             "--code",
-            "123\nrole=target",
+            "123456",
         ],
     );
     assert!(out.status.success());

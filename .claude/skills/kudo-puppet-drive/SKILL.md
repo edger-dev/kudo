@@ -39,7 +39,10 @@ Repeat this section for each target you want to drive.
    - `role=target`: this session is a puppet target, not a controller; tell YJ
      and stop.
 
-3. Record the target, its code, and its sequence number:
+3. Record the target and its code. On the **first** connect to this target (or
+   when its code changed), start at `--seq 0`; when reconnecting an already
+   recorded target with the same code, omit `--seq` so its sequence continues
+   instead of colliding with prompts the target already ran:
 
    ```
    kudo-shim puppet state --target <target> --code <code> --seq 0
@@ -51,12 +54,14 @@ Repeat this section for each target you want to drive.
 4. On the first connect only, drain old mail once (`session_messages`) and drop
    it.
 
-5. Say hello:
+5. Say hello with a fresh id for this connect attempt (`<attempt>` is 1 on the
+   first connect to this target and increases on every reconnect, so a
+   repeated HELLO is never swallowed as a duplicate):
 
    ```
    session_send {
      "target": "<target>",
-     "id": "puppet-hello-<nonce>-<target-short>",
+     "id": "puppet-hello-<nonce>-<target-short>-<attempt>",
      "body": "PUPPET HELLO <code> FROM <this-session-id>"
    }
    ```

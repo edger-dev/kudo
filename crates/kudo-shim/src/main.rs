@@ -234,6 +234,14 @@ fn arg_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .filter(|value| !value.starts_with("--"))
 }
 
+/// A six-digit puppet pass code, normalized to zero-padded form.
+fn normalized_code(raw: &str) -> Option<String> {
+    raw.parse::<u32>()
+        .ok()
+        .filter(|value| *value < 1_000_000)
+        .map(|value| format!("{value:06}"))
+}
+
 /// The session a puppet command acts on and the store its shim really uses,
 /// or a reason it cannot be told.
 fn puppet_target(args: &[String]) -> Result<(String, std::path::PathBuf), String> {
@@ -533,9 +541,9 @@ async fn run_puppet(args: &[String]) -> i32 {
                 }
             };
             let code = match arg_value(args, "--code") {
-                Some(code) => match code.parse::<u32>() {
-                    Ok(value) if value < 1_000_000 => Some(format!("{value:06}")),
-                    _ => {
+                Some(raw) => match normalized_code(raw) {
+                    Some(code) => Some(code),
+                    None => {
                         eprintln!("a code is six digits, 000000–999999");
                         return 2;
                     }
@@ -629,7 +637,13 @@ async fn run_puppet(args: &[String]) -> i32 {
             }
             let has_code = args.iter().any(|arg| arg == "--code");
             let code = match arg_value(args, "--code") {
-                Some(value) => Some(value.to_owned()),
+                Some(raw) => match normalized_code(raw) {
+                    Some(code) => Some(code),
+                    None => {
+                        eprintln!("--code takes six digits, 000000–999999");
+                        return 2;
+                    }
+                },
                 None if has_code => {
                     eprintln!("--code needs a six-digit code");
                     return 2;
@@ -637,11 +651,22 @@ async fn run_puppet(args: &[String]) -> i32 {
                 None => None,
             };
             if args.iter().any(|arg| arg == "--target") {
-                let Some(target) = arg_value(args, "--target") else {
+                let Some(target) = arg_value(args, "--target").filter(|id| !id.trim().is_empty())
+                else {
                     eprintln!("--target needs a session id");
                     return 2;
                 };
-                state.record_peer(target, code, seq);
+                if state.role == Some(kudo_shim::puppet::Role::Drive) {
+                    state.record_peer(target, code, seq);
+                } else {
+                    state.target = Some(target.to_owned());
+                    if let Some(code) = code {
+                        state.code = Some(code);
+                    }
+                    if let Some(seq) = seq {
+                        state.seq = seq;
+                    }
+                }
             } else {
                 if let Some(code) = code {
                     state.code = Some(code);
@@ -669,7 +694,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                 return 2;
             }
             let target = if args.iter().any(|arg| arg == "--target") {
-                match arg_value(args, "--target") {
+                match arg_value(args, "--target").filter(|id| !id.trim().is_empty()) {
                     Some(target) => target.to_owned(),
                     None => {
                         eprintln!("--target needs a session id");

@@ -132,10 +132,11 @@ choose when to prompt which target, while `/kudo-puppet-prompt` forwards every
 prompt YJ types verbatim to one target (a prompt beginning `local:` runs
 locally instead).
 
-Message ids carry a random per-pairing nonce (`puppet-hello-<nonce>`,
-`drive-<nonce>-<n>`, …). The mailbox remembers every id it has delivered, so a
+Message ids carry a random per-pairing nonce plus the target (`puppet-hello-<nonce>-<target-short>-<attempt>`,
+`drive-<nonce>-<target-short>-<n>`, …). The mailbox remembers every id it has delivered, so a
 fixed id would be silently dropped on a later pairing with the same code; the
-nonce makes re-entering with a chosen code work.
+nonce makes re-entering with a chosen code work, and the connect attempt keeps
+a same-session reconnect from colliding.
 
 The code keeps stray mail in the same mesh from being executed; it is not a
 security boundary. The hub's authenticated identity is.
