@@ -1,93 +1,127 @@
 ---
 name: kudo-puppet-drive
-description: Drive a remote session that is in puppet mode. Connect with its six-digit code, then forward each of YJ's prompts to it and show its replies here. Use on "/kudo-puppet-drive <session> <code>" or "drive that session".
+description: Orchestrate one or more remote sessions in puppet mode as a controller agent. Connect to a target with its six-digit code, decide when to send it prompts, and show its replies and status as they wake you — without hijacking every user prompt. Use on "/kudo-puppet-drive <session> <code>", "drive that session", or "also drive <session>". For forwarding every prompt YJ types to a single target, use /kudo-puppet-prompt instead.
 ---
 
-# kudo-puppet-drive — drive a remote session
+# kudo-puppet-drive — orchestrate remote puppet sessions
 
-## Connect
+This skill makes this session an **orchestrator**: YJ talks to you normally,
+and you decide when to send a prompt to which connected puppet. Unlike
+`/kudo-puppet-prompt`, you do **not** forward every user message verbatim and
+there is no `local:` escape mode.
+
+## Connect a target
+
+Repeat this section for each target you want to drive.
 
 1. Get the target session id and its six-digit code from YJ (the target shows
    `puppet on. id: … code: …`). If missing, ask; do not guess.
 
-2. Stay awake for replies and keep the code for release:
+2. Check `kudo-shim puppet status`:
+   - `puppet off`: enable controller mode once for this session (no `--code` —
+     each target's code is stored per target):
+
+     ```
+     kudo-shim puppet enable --role drive
+     ```
+
+     It prints this session's `id` and `nonce`. Keep the nonce: it goes into
+     message ids. If it cannot resolve this session, run `/kudo-session-list`,
+     identify this session, rerun with `--session <id>`, and add `--session <id>`
+     to every later `kudo-shim puppet …` and `kudo-shim wait-message` command.
+     Then arm the wake for this session's harness (read it from
+     `/kudo-session-list`): in Claude Code run `kudo-shim puppet hook
+     [--session <id>]`; in agy, arm the background waiter at the end of every
+     turn, exactly as **The wake** in `/kudo-puppet-enter` describes. For
+     `unknown`, ask YJ instead of guessing.
+   - `role=drive`: already orchestrating — reuse the existing `nonce` and do
+     **not** run `enable` again (it would clear the other targets).
+   - `role=target`: this session is a puppet target, not a controller; tell YJ
+     and stop.
+
+3. Record the target, its code, and its sequence number:
 
    ```
-   kudo-shim puppet enable --role drive --code <code>
+   kudo-shim puppet state --target <target> --code <code> --seq 0
    ```
 
-   It prints this session's `id` and `nonce`. Keep the nonce: it goes into
-   request ids. If it cannot resolve this session, run `/kudo-session-list`,
-   identify this session, rerun with `--session <id>`, and add `--session <id>`
-   to every later `kudo-shim puppet …` and `kudo-shim wait-message` command.
-   Then arm the wake for this session's harness (read it from
-   `/kudo-session-list`): in Claude Code run `kudo-shim puppet hook
-   [--session <id>]`; in agy, arm the background waiter at the end of every
-   turn, exactly as **The wake** in `/kudo-puppet-enter` describes. For
-   `unknown`, ask YJ instead of guessing.
+   Each target keeps its own `code` and `seq`; adding or prompting one target
+   never overwrites another's.
 
-3. Record the target so release can find it:
-
-   ```
-   kudo-shim puppet state --target <target> --seq 0
-   ```
-
-4. Drain old mail once (`session_messages`) and drop it.
+4. On the first connect only, drain old mail once (`session_messages`) and drop
+   it.
 
 5. Say hello:
 
    ```
    session_send {
      "target": "<target>",
-     "id": "puppet-hello-<nonce>",
+     "id": "puppet-hello-<nonce>-<target-short>",
      "body": "PUPPET HELLO <code> FROM <this-session-id>"
    }
    ```
 
+   `<target-short>` is a short readable prefix of the target id (e.g. its
+   first 8 hex characters).
+
 6. Arm the wake (agy: start the background waiter unless one is running)
    and end the turn. The wake brings the reply.
 
-## The exchange
+## Driving the puppets
 
-- `PUPPET OK`: say `driving <target>. Type prompts; /kudo-puppet-release ends it.`
-- `PUPPET DENIED` or no answer after a turn: tell YJ the target refused, run
-  `kudo-shim puppet disable`, and stop.
+- `PUPPET OK`: say `<target> connected.`
+- `PUPPET DENIED` or no answer after a turn: tell YJ that target refused, run
+  `kudo-shim puppet release --target <target>`, and keep any other targets.
 - If this controller session restarts, or its id changes, run
   `/kudo-puppet-drive <target> <code>` again: the target accepts the new
   correct-code HELLO, tells the old controller `BYE`, and keeps the drive.
+- Run `kudo-shim puppet status` to list every tracked target as
+  `peer=<target> code=<code> seq=<n>`.
 
-Every later prompt YJ types goes to the target, except:
+To prompt a target — when YJ asks you to, or as a step of an ongoing task you
+are orchestrating — pick the target from YJ's instruction (ask if ambiguous),
+then:
 
-- a prompt starting with `/kudo-puppet-release` (use that skill), and
-- a prompt starting with `local:` — strip the prefix and do it here.
+1. Take `n = seq + 1` for that target and persist it:
 
-For each forwarded prompt:
+   ```
+   kudo-shim puppet state --target <target> --seq <n>
+   ```
 
-```
-session_send {
-  "target": "<target>",
-  "id": "drive-<nonce>-<n>",
-  "body": "PUPPET <code> #<n>: <verbatim prompt>"
-}
-```
+2. Send the prompt:
 
-`<n>` increases by one each time; persist it with
-`kudo-shim puppet state --seq <n>`. Send the text verbatim: no rewriting, no
-summarising, no acting on it. Then arm the wake (agy) and end the turn.
+   ```
+   session_send {
+     "target": "<target>",
+     "id": "drive-<nonce>-<target-short>-<n>",
+     "body": "PUPPET <code> #<n>: <prompt>"
+   }
+   ```
+
+3. Arm the wake (agy) and end the turn.
+
+Every other prompt from YJ is a normal prompt to **you**: answer it, use your
+tools, or decide to message one or more puppets. Never forward YJ's message
+verbatim just because it was typed while puppets are connected. To end a
+target's drive, use `/kudo-puppet-release` (optionally with a target id).
 
 ## On each wake
 
 The waiter delivers **one** message per wake. In agy, follow the exit-code
 rules in **The wake** of `/kudo-puppet-enter`: a waiter that returns inline is
 a wake to handle now; exit 0 with no output carried no mail — arm again only
-if no waiter task is running and `kudo-shim puppet status` shows a role. `PUPPET REPLY #<n>: <answer>`
-from the target: show `<answer>` unchanged under `[<target-short> #<n>]`. Do
-not edit, summarise or continue the remote work yourself. A reply for an older
-`<n>` is shown too, labelled with its number. `PUPPET STATUS #<n>: <text>` from
-the target is a progress signal, not the reply: show it as one compact line
-`[<target-short> #<n> status] <text>`, never forward or act on it, and do not
-treat it as the reply (`started` means the target picked up `#<n>`; `waiting — …`
-means a human prompt or permission is blocking it). `PUPPET BYE` on its own means the
-target left: tell YJ, run `kudo-shim puppet disable`, and stop driving.
+if no waiter task is running and `kudo-shim puppet status` shows a role.
+
+- `PUPPET REPLY #<n>: <answer>` from a connected target: show `<answer>`
+  unchanged under `[<target-short> #<n>]`. Do not edit, summarise or continue
+  the remote work yourself unless YJ asks. A reply for an older `<n>` is shown
+  too, labelled with its number.
+- `PUPPET STATUS #<n>: <text>` is a progress signal, not the reply: show it as
+  one compact line `[<target-short> #<n> status] <text>`, never forward or act
+  on it, and do not treat it as the reply (`started` means the target picked
+  up `#<n>`; `waiting — …` means a human prompt or permission is blocking it).
+- `PUPPET BYE` on its own means that target left: tell YJ, run
+  `kudo-shim puppet release --target <target>` (or `kudo-shim puppet disable`
+  if it was not recorded), and keep driving the remaining targets.
 
 Show unrelated mail to YJ as usual; do not forward it.

@@ -126,9 +126,11 @@ prompt number, so a restarted controller re-enter with the same code and
 numbers from 1. It
 runs one prompt per wake exactly as the user would have, records the number, and replies with id
 `reply-<id of the prompt message>` so a retried prompt is not run twice. Three
-wrong codes and it leaves. The controller records the target and code,
-forwards each prompt verbatim, and shows each reply unchanged; a prompt
-beginning `local:` runs locally instead.
+wrong codes and it leaves. A controller records each target's code and sequence
+independently and shows replies unchanged: `/kudo-puppet-drive` lets the agent
+choose when to prompt which target, while `/kudo-puppet-prompt` forwards every
+prompt YJ types verbatim to one target (a prompt beginning `local:` runs
+locally instead).
 
 Message ids carry a random per-pairing nonce (`puppet-hello-<nonce>`,
 `drive-<nonce>-<n>`, …). The mailbox remembers every id it has delivered, so a
@@ -138,6 +140,27 @@ nonce makes re-entering with a chosen code work.
 The code keeps stray mail in the same mesh from being executed; it is not a
 security boundary. The hub's authenticated identity is.
 
+### Controller state and release
+
+A controller (`--role drive`) tracks every target it drives independently. Each
+target record holds the target's session id, six-digit code, and last sent
+prompt number (`seq`):
+
+```
+kudo-shim puppet state --target <id> [--code <code>] [--seq <n>]
+kudo-shim puppet status        # prints peer=<id> code=<code> seq=<n> per target
+kudo-shim puppet release [--target <id>]
+```
+
+`state --target` also mirrors that target to the legacy top-level `target`,
+`code`, and `seq` fields; recording a new code for a known target without an
+explicit `--seq` resets its sequence to 0. `release` removes one target (the
+most recently recorded one when `--target` is omitted) and re-mirrors the last
+remaining target. While other targets remain, the controller stays in puppet
+mode and its mail wake stays armed; releasing the last target disables puppet
+mode and removes the generation token so a running `wait-message` exits 0.
+`puppet disable` still drops every target at once.
+
 ## Skills
 
 | Skill | Side | Does |
@@ -145,8 +168,9 @@ security boundary. The hub's authenticated identity is.
 | `/kudo-session-list` | either | lists live sessions, ids, nodes, harnesses |
 | `/kudo-puppet-enter` | target | enables target mode, shows the code, arms the wake |
 | `/kudo-puppet-exit` | target | tells the controller `BYE`, clears state |
-| `/kudo-puppet-drive` | controller | connects with the code, forwards prompts, shows replies |
-| `/kudo-puppet-release` | controller | sends `<code> QUIT`, waits for `BYE`, clears state |
+| `/kudo-puppet-drive` | controller | orchestrates one or more targets; the agent decides when to prompt which target, without hijacking user prompts |
+| `/kudo-puppet-prompt` | controller | single-target pass-through: forwards every prompt YJ types verbatim, with `local:` escape |
+| `/kudo-puppet-release` | controller | sends `<code> QUIT` to one target, waits for `BYE`, releases it (ends the wake on the last target) |
 
 Names follow `kudo-<noun>-<verb>`, like the MCP tools' `session_list` and
 `job_list`.
