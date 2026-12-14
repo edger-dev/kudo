@@ -28,6 +28,7 @@
 - [RFC-0004: Kinora-Backed Crate APIs](./rfcs/rfc-0004_kinora-backed-crate-apis.md)
 - [RFC-0005: Storage Layering and the Kura Media Archive](./rfcs/rfc-0005_storage-layering-kura.md)
 - [RFC-0006: Component Boundaries and Cross-Repo Intent](./rfcs/rfc-0006_component-boundaries.md)
+- [RFC-0007: Kinora Index](./rfcs/rfc-0007_kinora-index.md)
 
 # References
 
