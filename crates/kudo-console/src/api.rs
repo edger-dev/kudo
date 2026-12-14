@@ -44,8 +44,10 @@ pub async fn wait_version(after: u64) -> Result<u64, ServerFnError> {
 }
 
 /// The server's event version now, without waiting or reading the store: the
-/// cheap probe a resumed page makes before it reads.
-#[server]
+/// cheap probe a resumed page makes before it reads. Uses GET because it takes
+/// no arguments (a zero-arg POST carries no `Content-Type: application/json`,
+/// which the CSRF guard refuses) and only reads a counter.
+#[get("/api/console_version")]
 pub async fn console_version() -> Result<u64, ServerFnError> {
     crate::server::guarded().await?;
     Ok(crate::server::console_version())

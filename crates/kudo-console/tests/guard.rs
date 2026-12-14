@@ -144,3 +144,29 @@ fn a_proxied_console_accepts_the_origin_it_is_told_of() {
         "a host not named is refused"
     );
 }
+
+/// Regression: `console_version` is a zero-arg read-only resume probe, so it
+/// uses GET (passing the guard without `Content-Type`), while an empty POST
+/// without `Content-Type` remains refused by the guard.
+#[test]
+fn resume_probe_uses_get_while_empty_post_stays_refused() {
+    let probe = dioxus::server::ServerFunction::collect()
+        .into_iter()
+        .find(|sf| sf.path() == "/api/console_version")
+        .expect("console_version server function must be registered");
+    assert_eq!(probe.method(), Method::GET);
+
+    let no_ct = headers(&[
+        ("host", "8080.yolo.incus"),
+        ("origin", "https://kudo.yjpark.org"),
+        ("sec-fetch-site", "same-origin"),
+        ("content-length", "0"),
+    ]);
+    let hosts = vec!["8080.yolo.incus".to_owned()];
+    let origins = vec!["https://kudo.yjpark.org".to_owned()];
+
+    assert!(kudo_console::guard::allowed_with(&Method::GET, &no_ct, &hosts, &origins).is_ok());
+    let err = kudo_console::guard::allowed_with(&Method::POST, &no_ct, &hosts, &origins)
+        .expect_err("empty POST without Content-Type must still be refused");
+    assert!(err.contains("JSON only"), "{err}");
+}
