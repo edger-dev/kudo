@@ -35,6 +35,7 @@ use kinora::resolve::Resolver;
 use kinora::store::ContentStore;
 use kinora_index::{
     EdgeSource, Index, IndexOptions, IndexedEvent, KeyType, Pred, PredScope, ScalarType,
+    StoreFingerprint,
 };
 
 use crate::{
@@ -1017,11 +1018,7 @@ impl ContextStore {
         if !after.is_empty() {
             metadata.insert(
                 AFTER.to_owned(),
-                after
-                    .iter()
-                    .map(|id| id.0.as_str())
-                    .collect::<Vec<_>>()
-                    .join(","),
+                format_styx_list(after.iter().map(|id| id.0.as_str())),
             );
         }
         if let Some(check) = check {
@@ -1383,7 +1380,7 @@ impl ContextStore {
                     .join(", ")
             ));
         }
-        let cited = checked.kinos().join(",");
+        let cited = format_styx_list(checked.kinos());
         let mut metadata = meta([
             (KIND, "submission"),
             (CONTEXT, &ctx.0),
@@ -1399,12 +1396,7 @@ impl ContextStore {
         if blocked {
             metadata.insert(
                 BLOCKED_ON.to_owned(),
-                submission
-                    .blocked_on
-                    .iter()
-                    .map(|id| id.0.as_str())
-                    .collect::<Vec<_>>()
-                    .join(","),
+                format_styx_list(submission.blocked_on.iter().map(|id| id.0.as_str())),
             );
         }
         metadata.insert(DOWNGRADED.to_owned(), checked.downgraded.len().to_string());
@@ -1832,11 +1824,7 @@ impl ContextStore {
         if !blocked_on.is_empty() {
             metadata.insert(
                 BLOCKED_ON.to_owned(),
-                blocked_on
-                    .iter()
-                    .map(|id| id.0.as_str())
-                    .collect::<Vec<_>>()
-                    .join(","),
+                format_styx_list(blocked_on.iter().map(|id| id.0.as_str())),
             );
         }
         self.put("text", content.into_bytes(), metadata, None, now)?;
@@ -1924,27 +1912,31 @@ impl ContextStore {
     }
 
     fn view(&self) -> Result<View, Error> {
-        // Lock order: `sync()` acquires and releases `sync_state` before we
-        // lock `self.index` and check freshness.
+        // Lock order: `sync()` acquires and releases `sync_state`, then we
+        // compute the fingerprint OUTSIDE `self.index` and only hold the index
+        // mutex to compare and swap `Arc<Index>`.
         self.sync(false)?;
+        let fp = StoreFingerprint::compute(&self.kinora).map_err(kin)?;
+        {
+            let guard = self
+                .index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref()
+                && existing.matches_fingerprint(fp)
+            {
+                return Ok(View {
+                    index: Arc::clone(existing),
+                });
+            }
+        }
+        let loaded = Arc::new(Index::load(&self.kinora, index_options()).map_err(kin)?);
         let mut guard = self
             .index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let index = match guard.as_mut() {
-            Some(existing) => {
-                if !existing.is_fresh().map_err(kin)? {
-                    *existing = Arc::new(Index::load(&self.kinora, index_options()).map_err(kin)?);
-                }
-                Arc::clone(existing)
-            }
-            None => {
-                let loaded = Arc::new(Index::load(&self.kinora, index_options()).map_err(kin)?);
-                *guard = Some(Arc::clone(&loaded));
-                loaded
-            }
-        };
-        Ok(View { index })
+        *guard = Some(Arc::clone(&loaded));
+        Ok(View { index: loaded })
     }
 }
 
@@ -2622,8 +2614,31 @@ fn excerpt(text: &str, keep: usize) -> String {
     )
 }
 
+fn format_styx_list<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::from("(");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(item);
+    }
+    out.push(')');
+    out
+}
+
+/// Parse a list of ids from either canonical styx list form `(a b)` or legacy CSV `a,b`.
 fn split_ids(text: &str) -> Vec<&str> {
-    text.split(',').filter(|id| !id.is_empty()).collect()
+    let inner = text
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(text);
+    inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|id| !id.is_empty())
+        .collect()
 }
 
 /// An item's due time, if it has one.
@@ -2895,6 +2910,35 @@ mod tests {
         assert_eq!(store.contexts().unwrap()[0].title, "birth-meta");
         assert_eq!(store.resolve_context(&ctx.0[..8]).unwrap(), ctx);
         assert!(store.worktree_per_lease(&ctx).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `kudo::after` writes canonical styx list `(a b)`, while `split_ids`
+    /// accepts both canonical styx lists and legacy CSV `a,b`.
+    #[test]
+    fn list_metadata_writes_styx_and_reads_both_styx_and_legacy_csv() {
+        assert_eq!(split_ids("(aaa bbb)"), vec!["aaa", "bbb"]);
+        assert_eq!(split_ids("()"), Vec::<&str>::new());
+        assert_eq!(split_ids("aaa,bbb"), vec!["aaa", "bbb"]);
+        assert_eq!(split_ids(""), Vec::<&str>::new());
+
+        let dir =
+            std::env::temp_dir().join(format!("kudo-context-styx-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContextStore::init(&dir).unwrap();
+        let ctx = store.create_context("styx-list", "h0\n", T0).unwrap();
+        let a = store.enqueue(&ctx, "first", T0).unwrap();
+        let b = store.enqueue(&ctx, "second", T0 + 1).unwrap();
+        let c = store
+            .enqueue_with_dependencies(&ctx, "third", None, &[a.clone(), b.clone()], T0 + 2)
+            .unwrap();
+        let view = store.view().unwrap();
+        let ev = view.birth_of(&c.0).unwrap();
+        assert_eq!(
+            ev.metadata.get(AFTER).map(String::as_str),
+            Some(format!("({} {})", a.0, b.0)).as_deref()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

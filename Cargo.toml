@@ -58,10 +58,10 @@ serde_json = "1"
 # The context store is a kinora store, written through kinora's library. A
 # third facet line (kinora is on 0.46) joins the graph; nothing facet-derived
 # crosses between kinora and the hub, only strings and bytes.
-kinora = { git = "https://github.com/edger-dev/kinora", rev = "26309b4772794bf71f2fb6681896992407dd303a" }
+kinora = { git = "https://github.com/edger-dev/kinora", rev = "42743be45634cfe6e1bfa9bdba657f803a4f2cb0" }
 # The context store's mirror (object store sync), from the same revision.
-kinora-remote = { git = "https://github.com/edger-dev/kinora", rev = "26309b4772794bf71f2fb6681896992407dd303a" }
-kinora-index = { git = "https://github.com/edger-dev/kinora", rev = "26309b4772794bf71f2fb6681896992407dd303a" }
+kinora-remote = { git = "https://github.com/edger-dev/kinora", rev = "42743be45634cfe6e1bfa9bdba657f803a4f2cb0" }
+kinora-index = { git = "https://github.com/edger-dev/kinora", rev = "42743be45634cfe6e1bfa9bdba657f803a4f2cb0" }
 jiff = "0.2.23"
 sha2 = "0.10"
 
