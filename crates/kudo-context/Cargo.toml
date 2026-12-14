@@ -13,6 +13,7 @@ workspace = true
 # puts that store on an object store.
 [dependencies]
 kinora = { workspace = true }
+kinora-index = { workspace = true }
 kinora-remote = { workspace = true }
 object_store = { version = "0.14.2", default-features = false }
 jiff = { workspace = true }

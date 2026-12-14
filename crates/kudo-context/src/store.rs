@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use kinora::event::Event;
 use kinora::hash::Hash;
@@ -32,6 +33,9 @@ use kinora::kino::{StoreKinoParams, store_kino};
 use kinora::paths::kinora_root;
 use kinora::resolve::Resolver;
 use kinora::store::ContentStore;
+use kinora_index::{
+    EdgeSource, Index, IndexOptions, IndexedEvent, KeyType, Pred, PredScope, ScalarType,
+};
 
 use crate::{
     Claim, ClaimId, ContextId, ContextSummary, Error, Head, InboxEntry, Item, ItemId, Now,
@@ -88,6 +92,9 @@ pub struct ContextStore {
     backoff: std::time::Duration,
     /// When the mirror was last pulled, last failed, last written to.
     sync_state: std::sync::Mutex<SyncState>,
+    /// Cached derived index; lock ordering: `sync()` acquires and releases
+    /// `sync_state` before this mutex is ever locked.
+    index: std::sync::Mutex<Option<Arc<Index>>>,
 }
 
 /// The mirror's recent history within this process.
@@ -151,6 +158,7 @@ impl ContextStore {
             spacing: std::time::Duration::from_secs(1),
             backoff: std::time::Duration::from_secs(30),
             sync_state: std::sync::Mutex::new(SyncState::default()),
+            index: std::sync::Mutex::new(None),
         })
     }
 
@@ -328,7 +336,7 @@ impl ContextStore {
         cards
             .into_iter()
             .map(|card| {
-                let content = self.read(&card.hash)?;
+                let content = self.read(&card.version)?;
                 let title = strip_marker(&content)
                     .lines()
                     .next()
@@ -348,11 +356,10 @@ impl ContextStore {
     pub fn worktree_per_lease(&self, ctx: &ContextId) -> Result<bool, Error> {
         let view = self.view()?;
         let card = view
-            .cards()
-            .into_iter()
-            .find(|card| card.id == ctx.0)
+            .birth_of(&ctx.0)
+            .filter(|card| field(card, KIND) == "context")
             .ok_or_else(|| Error::UnknownContext(ctx.0.clone()))?;
-        Ok(field(card, KIND) == "context" && field(card, WORKTREE) == "lease")
+        Ok(field(card, WORKTREE) == "lease")
     }
 
     /// The context `id_or_prefix` names: its full id, or a prefix of it that
@@ -363,13 +370,9 @@ impl ContextStore {
             return Err(Error::UnknownContext(String::new()));
         }
         let view = self.view()?;
-        let matches: Vec<&Event> = view
-            .cards()
-            .into_iter()
-            .filter(|card| card.id.starts_with(id_or_prefix))
-            .collect();
+        let matches: Vec<String> = view.context_ids_with_prefix(id_or_prefix);
         match matches.as_slice() {
-            [one] => Ok(ContextId(one.id.clone())),
+            [one] => Ok(ContextId(one.clone())),
             [] => Err(Error::UnknownContext(id_or_prefix.to_owned())),
             many => Err(Error::AmbiguousContext(id_or_prefix.to_owned(), many.len())),
         }
@@ -384,8 +387,8 @@ impl ContextStore {
         view.require_context(ctx)?;
         let birth = format!("<!-- kudo repos {} -->\n# Repos\n", ctx.0);
         let id = Hash::of_content(birth.as_bytes()).as_hex().to_owned();
-        let tips: Vec<String> = match view.by_id.contains_key(&id) {
-            true => view.tips_of(&id).iter().map(|e| e.hash.clone()).collect(),
+        let tips: Vec<String> = match view.contains_id(&id) {
+            true => view.tips_of(&id).iter().map(|e| e.version.clone()).collect(),
             false => vec![
                 self.put(
                     "markdown",
@@ -450,7 +453,7 @@ impl ContextStore {
         // entry of either tip may be lost (on a clash the newer path wins).
         let mut repos: Vec<Repo> = Vec::new();
         for tip in view.tips_of(&id) {
-            for line in self.read(&tip.hash)?.lines() {
+            for line in self.read(&tip.version)?.lines() {
                 let Some((name, rest)) = line.strip_prefix("- ").and_then(|l| l.split_once(" @ "))
                 else {
                     continue;
@@ -486,13 +489,6 @@ impl ContextStore {
         // ledgers (or ones another context cached): a bookkeeping id cited
         // by mistake costs no ledger load.
         let known = view.known(ctx);
-        let held: std::collections::HashSet<&str> = view
-            .by_id
-            .iter()
-            .flat_map(|(id, events)| {
-                std::iter::once(id.as_str()).chain(events.iter().map(|e| e.hash.as_str()))
-            })
-            .collect();
         let wanted: Vec<String> = submission
             .established
             .iter()
@@ -500,7 +496,7 @@ impl ContextStore {
             .filter(|e| {
                 is_kino_id(e)
                     && !known.contains(e.as_str())
-                    && (!held.contains(e.as_str()) || view.cited_elsewhere(e))
+                    && (!view.holds(e) || view.cited_elsewhere(e))
             })
             .collect();
         if wanted.is_empty() {
@@ -685,11 +681,9 @@ impl ContextStore {
     pub fn kino_text(&self, id: &str) -> Result<String, Error> {
         let view = self.view()?;
         let event = view
-            .by_id
-            .get(id)
-            .and_then(|events| events.first())
+            .first_event(id)
             .ok_or_else(|| Error::Kinora(format!("no kino {id}")))?;
-        Ok(strip_marker(&self.read(&event.hash)?))
+        Ok(strip_marker(&self.read(&event.version)?))
     }
 
     /// The shell evidence recorded by one lease, oldest first.
@@ -700,7 +694,7 @@ impl ContextStore {
     ) -> Result<Vec<crate::ToolEvidence>, Error> {
         let view = self.view()?;
         view.require_context(ctx)?;
-        let mut events: Vec<&Event> = view
+        let mut events: Vec<&IndexedEvent> = view
             .of_kind_in("trace", ctx)
             .into_iter()
             .filter(|event| field(event, LEASE) == lease && field(event, EVENT) == "tool-call")
@@ -808,14 +802,14 @@ impl ContextStore {
         });
         // Leases interleave by the clock, but a lease's own events keep its
         // own order (seq): a clock that stepped back must not reorder them.
-        let mut by_lease: HashMap<&str, Vec<&Event>> = HashMap::new();
+        let mut by_lease: HashMap<&str, Vec<&IndexedEvent>> = HashMap::new();
         for e in &events {
             by_lease.entry(field(e, LEASE)).or_default().push(e);
         }
         for own in by_lease.values_mut() {
             own.sort_by_key(|e| std::cmp::Reverse(seq_of(e)));
         }
-        let events: Vec<&Event> = events
+        let events: Vec<&IndexedEvent> = events
             .iter()
             .filter_map(|e| by_lease.get_mut(field(e, LEASE)).and_then(Vec::pop))
             .collect();
@@ -853,11 +847,7 @@ impl ContextStore {
         let view = self.view()?;
         view.require_context(ctx)?;
         // A head version names the claim that wrote it; the first head none.
-        let Some(head) = view
-            .by_id
-            .get(&ctx.0)
-            .and_then(|events| events.iter().find(|e| e.hash == version))
-        else {
+        let Some(head) = view.version_of(&ctx.0, version) else {
             return Err(Error::Kinora(format!(
                 "no head version {version} in {}",
                 ctx.0
@@ -868,9 +858,7 @@ impl ContextStore {
             return Ok(None);
         }
         let claim_event = view
-            .by_id
-            .get(claim)
-            .and_then(|events| claim_birth(events))
+            .claim_birth_of(claim)
             .ok_or_else(|| Error::UnknownClaim(claim.to_owned()))?;
         let submission = view
             .of_kind_in("submission", ctx)
@@ -880,9 +868,7 @@ impl ContextStore {
                 Error::Kinora(format!("claim {claim} wrote a head but no submission"))
             })?;
         let item = view
-            .by_id
-            .get(field(claim_event, ITEM))
-            .and_then(|events| birth(events))
+            .birth_of(field(claim_event, ITEM))
             .ok_or_else(|| Error::Kinora(format!("claim {claim} names a missing item")))?;
         Ok(Some(Provenance {
             submission: SubmissionId(submission.id.clone()),
@@ -1067,7 +1053,7 @@ impl ContextStore {
     pub fn not_yet_due(&self, ctx: &ContextId, now: Now) -> Result<Vec<Item>, Error> {
         let view = self.view()?;
         view.require_context(ctx)?;
-        let mut later: Vec<&Event> = view
+        let mut later: Vec<&IndexedEvent> = view
             .of_kind_in("item", ctx)
             .into_iter()
             .filter(|item| due_of(item).is_some_and(|due| due > now))
@@ -1114,7 +1100,7 @@ impl ContextStore {
         let declared = view
             .of_kind_in("wake", ctx)
             .into_iter()
-            .max_by_key(|e| (e.ts.clone(), seq_of(e), e.hash.clone()))
+            .max_by_key(|e| (e.ts.clone(), seq_of(e), e.version.clone()))
             .map(|e| field(e, NODE).to_owned());
         if declared.is_some() {
             return Ok(declared);
@@ -1196,13 +1182,10 @@ impl ContextStore {
         // The content is (item, attempt) and nothing else, so an attempt can be
         // claimed once: a second writer computes the same id and finds it taken.
         let content = format!("kudo claim\nitem: {}\nattempt: {attempt}\n", item.id.0);
-        if view
-            .by_id
-            .contains_key(Hash::of_content(content.as_bytes()).as_hex())
-        {
+        if view.contains_id(Hash::of_content(content.as_bytes()).as_hex()) {
             return Ok(None);
         }
-        let base: Vec<String> = view.tips(ctx)?.iter().map(|e| e.hash.clone()).collect();
+        let base: Vec<String> = view.tips(ctx)?.iter().map(|e| e.version.clone()).collect();
         let base_s = base.join(",");
         let attempt_s = attempt.to_string();
         let deadline_s = deadline.to_string();
@@ -1263,13 +1246,13 @@ impl ContextStore {
             let Some((id, first, last)) = transcript_span(&evidence) else {
                 continue;
             };
-            let Some(event) = view.by_id.get(id).and_then(|events| events.first()) else {
+            let Some(event) = view.first_event(id) else {
                 continue;
             };
             if field(event, KIND) != "transcript-distilled" || field(event, CONTEXT) != ctx.0 {
                 continue;
             }
-            let lines = self.read(&event.hash)?.lines().count();
+            let lines = self.read(&event.version)?.lines().count();
             if first > 0 && first <= last && last <= lines {
                 valid.insert(evidence);
             }
@@ -1295,9 +1278,7 @@ impl ContextStore {
         // A check closes with a verdict; nothing else takes one.
         // implements: c11043084f97c61ff3f41e4d07fb2361aa871213021e9c15d0e4cee37c99bde1
         let item_event = view
-            .by_id
-            .get(&item)
-            .and_then(|events| events.first())
+            .first_event(&item)
             .ok_or_else(|| Error::UnknownClaim(claim.0.clone()))?;
         let is_check = field(item_event, CHECK) == "true";
         match (&submission.check, is_check) {
@@ -1329,7 +1310,7 @@ impl ContextStore {
         view.validate_dependencies(&ctx, &submission.blocked_on, Some(&item))?;
 
         let tips = view.tips(&ctx)?;
-        let current: Vec<String> = tips.iter().map(|e| e.hash.clone()).collect();
+        let current: Vec<String> = tips.iter().map(|e| e.version.clone()).collect();
         let head_version = if blocked {
             current
                 .first()
@@ -1352,7 +1333,7 @@ impl ContextStore {
                 });
             }
             let unchanged = match tips.as_slice() {
-                [only] if self.head_of(only)?.body == submission.head => Some(only.hash.clone()),
+                [only] if self.head_of(only)?.body == submission.head => Some(only.version.clone()),
                 _ => None,
             };
             match unchanged {
@@ -1439,7 +1420,7 @@ impl ContextStore {
                     .of_kind_in("item", &ctx)
                     .into_iter()
                     .filter(|e| field(e, SNOOZED_FROM) == snoozed.id.0)
-                    .min_by(|a, b| a.hash.cmp(&b.hash))
+                    .min_by(|a, b| a.version.cmp(&b.version))
                     .map(|e| ItemId(e.id.clone()));
                 match existing {
                     Some(id) => Some(id),
@@ -1492,9 +1473,7 @@ impl ContextStore {
     /// The lease a claim was taken by.
     pub fn claim_lease(&self, claim: &ClaimId) -> Result<String, Error> {
         let view = self.view()?;
-        view.by_id
-            .get(&claim.0)
-            .and_then(|events| claim_birth(events))
+        view.claim_birth_of(&claim.0)
             .map(|e| field(e, LEASE).to_owned())
             .ok_or_else(|| Error::UnknownClaim(claim.0.clone()))
     }
@@ -1504,18 +1483,15 @@ impl ContextStore {
         let view = self.view()?;
         view.require_context(ctx)?;
         let held = view
-            .by_id
-            .values()
-            .filter_map(|events| claim_birth(events))
-            .filter(|e| field(e, CONTEXT) == ctx.0 && field(e, LEASE) == lease)
+            .claims_in(ctx)
+            .into_iter()
+            .filter(|e| field(e, LEASE) == lease)
             .find(|e| view.live_claim(&ClaimId(e.id.clone()), now).is_ok());
         let Some(claim) = held else {
             return Ok(None);
         };
         let item = view
-            .by_id
-            .get(field(claim, ITEM))
-            .and_then(|events| birth(events))
+            .birth_of(field(claim, ITEM))
             .ok_or_else(|| Error::Kinora(format!("claim {} names a missing item", claim.id)))?;
         Ok(Some(Claim {
             id: ClaimId(claim.id.clone()),
@@ -1616,7 +1592,7 @@ impl ContextStore {
         lease: &str,
     ) -> Result<Vec<crate::TranscriptIds>, Error> {
         let view = self.view()?;
-        let mut raw: Vec<&Event> = view
+        let mut raw: Vec<&IndexedEvent> = view
             .of_kind_in("transcript-raw", ctx)
             .into_iter()
             .filter(|event| field(event, LEASE) == lease)
@@ -1643,11 +1619,9 @@ impl ContextStore {
     pub fn transcript(&self, id: &str) -> Result<String, Error> {
         let view = self.view()?;
         let event = view
-            .by_id
-            .get(id)
-            .and_then(|events| events.first())
+            .first_event(id)
             .ok_or_else(|| Error::Kinora(format!("no transcript {id}")))?;
-        self.read(&event.hash)
+        self.read(&event.version)
     }
 
     /// Park one external MCP call for a single-use verdict.
@@ -1697,10 +1671,8 @@ impl ContextStore {
     pub fn pending_mcp(&self, now: Now) -> Result<Vec<crate::McpRequest>, Error> {
         let view = self.view()?;
         let mut requests = view
-            .by_id
-            .values()
-            .filter_map(|events| events.first())
-            .filter(|event| field(event, KIND) == "mcp-request")
+            .all_mcp_requests()
+            .into_iter()
             .filter(|event| deadline_of(event) > now)
             .filter(|event| view.mcp_verdict(&event.id).is_none())
             .map(|event| self.mcp_request(event))
@@ -1805,7 +1777,7 @@ impl ContextStore {
         entries
             .into_iter()
             .map(|e| {
-                let text = strip_marker(&self.read(&e.hash)?);
+                let text = strip_marker(&self.read(&e.version)?);
                 let (first, rest) = text.split_once('\n').unwrap_or((&text, ""));
                 let body = rest.trim();
                 Ok(InboxEntry {
@@ -1824,7 +1796,7 @@ impl ContextStore {
         let mut subs = view.of_kind_in("submission", ctx);
         subs.sort_by_key(|e| seq_of(e));
         subs.into_iter()
-            .map(|e| Ok(strip_marker(&self.read(&e.hash)?)))
+            .map(|e| Ok(strip_marker(&self.read(&e.version)?)))
             .collect()
     }
 
@@ -1836,10 +1808,7 @@ impl ContextStore {
         // mirror while this one wrote its own.
         self.sync(true)?;
         let view = self.view()?;
-        let holder = view
-            .by_id
-            .get(&claim.0)
-            .and_then(|events| claim_birth(events));
+        let holder = view.claim_birth_of(&claim.0);
         Ok(holder.is_some_and(|e| field(e, LEASE) == lease))
     }
 
@@ -1912,26 +1881,26 @@ impl ContextStore {
         String::from_utf8(bytes).map_err(kin)
     }
 
-    fn head_of(&self, event: &Event) -> Result<Head, Error> {
-        self.head_version(&event.hash)
+    fn head_of(&self, event: &IndexedEvent) -> Result<Head, Error> {
+        self.head_version(&event.version)
     }
 
-    fn mcp_request(&self, event: &Event) -> Result<crate::McpRequest, Error> {
+    fn mcp_request(&self, event: &IndexedEvent) -> Result<crate::McpRequest, Error> {
         Ok(crate::McpRequest {
             id: event.id.clone(),
             context: ContextId(field(event, CONTEXT).to_owned()),
             lease: field(event, LEASE).to_owned(),
             tool: field(event, TOOL).to_owned(),
-            arguments: strip_marker(&self.read(&event.hash)?),
+            arguments: strip_marker(&self.read(&event.version)?),
             deadline: deadline_of(event),
         })
     }
 
-    fn item_of(&self, event: &Event) -> Result<Item, Error> {
+    fn item_of(&self, event: &IndexedEvent) -> Result<Item, Error> {
         Ok(Item {
             id: ItemId(event.id.clone()),
             seq: seq_of(event),
-            ask: strip_marker(&self.read(&event.hash)?),
+            ask: strip_marker(&self.read(&event.version)?),
             due: due_of(event),
             after: split_ids(field(event, AFTER))
                 .into_iter()
@@ -1955,62 +1924,158 @@ impl ContextStore {
     }
 
     fn view(&self) -> Result<View, Error> {
+        // Lock order: `sync()` acquires and releases `sync_state` before we
+        // lock `self.index` and check freshness.
         self.sync(false)?;
-        View::load(&self.kinora)
+        let mut guard = self
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = match guard.as_mut() {
+            Some(existing) => {
+                if !existing.is_fresh().map_err(kin)? {
+                    *existing = Arc::new(Index::load(&self.kinora, index_options()).map_err(kin)?);
+                }
+                Arc::clone(existing)
+            }
+            None => {
+                let loaded = Arc::new(Index::load(&self.kinora, index_options()).map_err(kin)?);
+                *guard = Some(Arc::clone(&loaded));
+                loaded
+            }
+        };
+        Ok(View { index })
     }
 }
 
-/// One read of the whole store, indexed for the queries above.
+fn index_options() -> IndexOptions {
+    IndexOptions::default()
+        .with_content_refs(false)
+        .with_key_type(CONTEXT, KeyType::Scalar(ScalarType::Ref))
+        .with_key_type(ITEM, KeyType::Scalar(ScalarType::Ref))
+        .with_key_type(CLAIM, KeyType::Scalar(ScalarType::Ref))
+        .with_key_type(ORIGIN_ID, KeyType::Scalar(ScalarType::Ref))
+        .with_key_type(SUBMISSION, KeyType::Scalar(ScalarType::Ref))
+        .with_key_type(SNOOZED_FROM, KeyType::Scalar(ScalarType::Ref))
+        .with_key_type(REQUEST, KeyType::Scalar(ScalarType::Ref))
+        .with_key_type(DERIVED_FROM, KeyType::Scalar(ScalarType::Ref))
+        .with_key_type(AFTER, KeyType::List(ScalarType::Ref))
+        .with_key_type(BLOCKED_ON, KeyType::List(ScalarType::Ref))
+        .with_key_type(EVIDENCE, KeyType::List(ScalarType::Ref))
+}
+
+/// Snapshot view backed by the fingerprint-checked `kinora_index::Index`.
 struct View {
-    /// Every identity's events, by id.
-    by_id: HashMap<String, Vec<Event>>,
+    index: Arc<Index>,
 }
 
 impl View {
-    fn load(kinora: &Path) -> Result<Self, Error> {
-        let resolver = Resolver::load(kinora).map_err(kin)?;
-        let by_id = resolver
-            .identities()
-            .iter()
-            .map(|(id, identity)| (id.clone(), identity.events.clone()))
-            .collect();
-        Ok(Self { by_id })
+    fn contains_id(&self, id: &str) -> bool {
+        self.index.contains_id(id)
+    }
+
+    fn holds(&self, id_or_version: &str) -> bool {
+        self.index.contains_id(id_or_version) || self.index.contains_version(id_or_version)
+    }
+
+    fn first_event(&self, id: &str) -> Option<&IndexedEvent> {
+        self.index
+            .birth(id)
+            .into_iter()
+            .next()
+            .or_else(|| self.index.versions(id).into_iter().next())
+    }
+
+    fn birth_of(&self, id: &str) -> Option<&IndexedEvent> {
+        self.index.birth(id).into_iter().next()
+    }
+
+    fn claim_birth_of(&self, claim_id: &str) -> Option<&IndexedEvent> {
+        let births = self.index.birth(claim_id);
+        claim_birth(&births)
+    }
+
+    fn version_of(&self, id: &str, version: &str) -> Option<&IndexedEvent> {
+        self.index.version(id, version).into_iter().next()
+    }
+
+    fn context_ids_with_prefix(&self, prefix: &str) -> Vec<String> {
+        self.index
+            .id_prefix(prefix)
+            .into_iter()
+            .filter(|id| {
+                self.index
+                    .birth(id)
+                    .into_iter()
+                    .any(|e| field(e, KIND) == "context")
+            })
+            .collect()
     }
 
     /// The birth event of each write-once kino of `kind` under `ctx`.
-    fn of_kind_in(&self, kind: &str, ctx: &ContextId) -> Vec<&Event> {
-        self.by_id
-            .values()
-            .filter_map(|events| events.first())
-            .filter(|e| field(e, KIND) == kind && field(e, CONTEXT) == ctx.0)
+    fn of_kind_in(&self, kind: &str, ctx: &ContextId) -> Vec<&IndexedEvent> {
+        let pred = Pred::and(vec![
+            Pred::eq(KIND, kind),
+            Pred::eq(CONTEXT, ctx.0.as_str()),
+        ]);
+        self.index
+            .query(&pred, PredScope::Birth)
+            .into_iter()
+            .filter_map(|m| m.matched_events.first().and_then(|eh| self.index.event(eh)))
+            .collect()
+    }
+
+    /// Winning claim birth of every claim under `ctx`.
+    fn claims_in(&self, ctx: &ContextId) -> Vec<&IndexedEvent> {
+        let pred = Pred::and(vec![
+            Pred::eq(KIND, "claim"),
+            Pred::eq(CONTEXT, ctx.0.as_str()),
+        ]);
+        self.index
+            .query(&pred, PredScope::Birth)
+            .into_iter()
+            .filter_map(|m| self.claim_birth_of(&m.id))
+            .collect()
+    }
+
+    fn all_mcp_requests(&self) -> Vec<&IndexedEvent> {
+        let pred = Pred::eq(KIND, "mcp-request");
+        self.index
+            .query(&pred, PredScope::Birth)
+            .into_iter()
+            .filter_map(|m| m.matched_events.first().and_then(|eh| self.index.event(eh)))
             .collect()
     }
 
     /// The card (birth event) of every context.
-    fn cards(&self) -> Vec<&Event> {
-        self.by_id
-            .values()
-            .filter_map(|events| birth(events))
-            .filter(|e| field(e, KIND) == "context")
+    fn cards(&self) -> Vec<&IndexedEvent> {
+        let pred = Pred::eq(KIND, "context");
+        self.index
+            .query(&pred, PredScope::Birth)
+            .into_iter()
+            .filter_map(|m| m.matched_events.first().and_then(|eh| self.index.event(eh)))
             .collect()
     }
 
     fn require_context(&self, ctx: &ContextId) -> Result<(), Error> {
-        match self.by_id.get(&ctx.0).and_then(|events| birth(events)) {
-            Some(card) if field(card, KIND) == "context" => Ok(()),
-            _ => Err(Error::UnknownContext(ctx.0.clone())),
+        if self
+            .index
+            .birth(&ctx.0)
+            .into_iter()
+            .any(|card| field(card, KIND) == "context")
+        {
+            Ok(())
+        } else {
+            Err(Error::UnknownContext(ctx.0.clone()))
         }
     }
 
     /// The head versions of a context, oldest first (the card excluded).
-    fn head_chain(&self, ctx: &ContextId) -> Result<Vec<&Event>, Error> {
+    fn head_chain(&self, ctx: &ContextId) -> Result<Vec<&IndexedEvent>, Error> {
         self.require_context(ctx)?;
-        let events = self
-            .by_id
-            .get(&ctx.0)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let by_hash: HashMap<&str, &Event> = events.iter().map(|e| (e.hash.as_str(), e)).collect();
+        let events = self.index.versions(&ctx.0);
+        let by_hash: HashMap<&str, &IndexedEvent> =
+            events.into_iter().map(|e| (e.version.as_str(), e)).collect();
         // On a fork, follow the newest tip; a merge's first parent is the
         // newest tip it closed.
         let mut chain = Vec::new();
@@ -2035,39 +2100,52 @@ impl View {
     /// claims, settles, repos, inbox lines — back nothing, and nothing of
     /// another context counts.
     fn known(&self, ctx: &ContextId) -> std::collections::HashSet<&str> {
-        self.by_id
-            .iter()
-            .filter(|(_, events)| {
-                events.iter().any(|b| {
-                    b.parents.is_empty()
-                        && field(b, CONTEXT) == ctx.0
-                        && (matches!(field(b, KIND), "cite" | "submission")
-                            // The loop's own records of what ran.
-                            // implements: 6061a14e7f9b9eb2c7a3bbc0f5ff4f3778ceb08d71d46f8de4515f62ef3a2a0b@fdf56a326ad7b945b7ee31bb9503ee3365f629c5bf46347c3a8c970398fa65bd
-                            || (field(b, KIND) == "trace"
-                                && matches!(field(b, EVENT), "tool-call" | "job-start" | "job")))
-                })
-            })
-            .flat_map(|(id, events)| {
-                std::iter::once(id.as_str())
-                    .chain(events.iter().map(|e| e.hash.as_str()))
-                    .chain(
-                        events
-                            .iter()
-                            .filter(|e| field(e, KIND) == "cite" && field(e, CONTEXT) == ctx.0)
-                            .map(|e| field(e, ORIGIN_ID)),
-                    )
-            })
-            .collect()
+        let pred = Pred::eq(CONTEXT, ctx.0.as_str());
+        let mut out = std::collections::HashSet::new();
+        for m in self.index.query(&pred, PredScope::Birth) {
+            let births = self.index.birth(&m.id);
+            let eligible = births.iter().any(|b| {
+                field(b, CONTEXT) == ctx.0
+                    && (matches!(field(b, KIND), "cite" | "submission")
+                        // The loop's own records of what ran.
+                        // implements: 6061a14e7f9b9eb2c7a3bbc0f5ff4f3778ceb08d71d46f8de4515f62ef3a2a0b@fdf56a326ad7b945b7ee31bb9503ee3365f629c5bf46347c3a8c970398fa65bd
+                        || (field(b, KIND) == "trace"
+                            && matches!(field(b, EVENT), "tool-call" | "job-start" | "job")))
+            });
+            if !eligible {
+                continue;
+            }
+            for e in self.index.versions(&m.id) {
+                out.insert(e.id.as_str());
+                out.insert(e.version.as_str());
+                if field(e, KIND) == "cite" && field(e, CONTEXT) == ctx.0 {
+                    out.insert(field(e, ORIGIN_ID));
+                }
+            }
+        }
+        out
     }
 
     /// Whether `id` is a kino some context cached from a repo ledger — the
     /// only store-held id another context may cache again for itself.
     fn cited_elsewhere(&self, id: &str) -> bool {
-        self.by_id
-            .values()
-            .flatten()
-            .any(|e| field(e, KIND) == "cite" && (e.id == id || field(e, ORIGIN_ID) == id))
+        if self
+            .index
+            .versions(id)
+            .into_iter()
+            .any(|e| field(e, KIND) == "cite")
+        {
+            return true;
+        }
+        self.index
+            .edges_to(id, Some(EdgeSource::Metadata), Some(ORIGIN_ID))
+            .into_iter()
+            .any(|edge| {
+                self.index
+                    .versions(&edge.from_id)
+                    .into_iter()
+                    .any(|e| field(e, KIND) == "cite" && field(e, ORIGIN_ID) == id)
+            })
     }
 
     /// Sort a submission's established lines by whether their evidence
@@ -2111,49 +2189,40 @@ impl View {
 
     /// The head versions nothing supersedes, newest first: one, unless two
     /// submits raced.
-    fn tips(&self, ctx: &ContextId) -> Result<Vec<&Event>, Error> {
+    fn tips(&self, ctx: &ContextId) -> Result<Vec<&IndexedEvent>, Error> {
         self.require_context(ctx)?;
         Ok(self.tips_of(&ctx.0))
     }
 
     /// The versions of an identity nothing supersedes, newest first.
-    fn tips_of(&self, id: &str) -> Vec<&Event> {
-        let events = self.by_id.get(id).map(Vec::as_slice).unwrap_or_default();
-        let referenced: std::collections::HashSet<&str> = events
-            .iter()
-            .flat_map(|e| e.parents.iter().map(String::as_str))
-            .collect();
-        let mut tips: Vec<&Event> = events
-            .iter()
-            .filter(|e| !referenced.contains(e.hash.as_str()))
-            .collect();
-        tips.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| a.hash.cmp(&b.hash)));
-        tips.dedup_by(|a, b| a.hash == b.hash);
+    fn tips_of(&self, id: &str) -> Vec<&IndexedEvent> {
+        let mut tips = self.index.tips(id);
+        tips.dedup_by(|a, b| a.version == b.version);
         tips
     }
 
     /// Claims on an item, as (claim birth event, its settle outcome if any).
-    fn claims_on<'a>(&'a self, item: &str) -> Vec<(&'a Event, Option<&'a str>)> {
+    fn claims_on<'a>(&'a self, item: &str) -> Vec<(&'a IndexedEvent, Option<&'a str>)> {
+        let settle_pred = Pred::and(vec![Pred::eq(KIND, "settle"), Pred::eq(ITEM, item)]);
         let settles: HashMap<&str, &str> = self
-            .by_id
-            .values()
-            .filter_map(|events| events.first())
-            .filter(|e| field(e, KIND) == "settle")
+            .index
+            .query(&settle_pred, PredScope::Birth)
+            .into_iter()
+            .filter_map(|m| m.matched_events.first().and_then(|eh| self.index.event(eh)))
             .map(|e| (field(e, CLAIM), field(e, OUTCOME)))
             .collect();
-        self.by_id
-            .values()
-            .filter_map(|events| claim_birth(events))
-            .filter(|e| field(e, ITEM) == item)
+        let claim_pred = Pred::and(vec![Pred::eq(KIND, "claim"), Pred::eq(ITEM, item)]);
+        self.index
+            .query(&claim_pred, PredScope::Birth)
+            .into_iter()
+            .filter_map(|m| self.claim_birth_of(&m.id))
             .map(|e| (e, settles.get(e.id.as_str()).copied()))
             .collect()
     }
 
-    fn mcp_request(&self, ctx: &ContextId, request: &str) -> Result<&Event, Error> {
+    fn mcp_request(&self, ctx: &ContextId, request: &str) -> Result<&IndexedEvent, Error> {
         let event = self
-            .by_id
-            .get(request)
-            .and_then(|events| events.first())
+            .first_event(request)
             .ok_or_else(|| Error::InvalidApproval(format!("no request {request}")))?;
         if field(event, KIND) != "mcp-request" || field(event, CONTEXT) != ctx.0 {
             return Err(Error::InvalidApproval(format!(
@@ -2165,11 +2234,15 @@ impl View {
     }
 
     fn mcp_verdict(&self, request: &str) -> Option<crate::McpVerdict> {
+        let pred = Pred::and(vec![
+            Pred::eq(KIND, "mcp-verdict"),
+            Pred::eq(REQUEST, request),
+        ]);
         let mut verdict = None;
-        for event in self.by_id.values().filter_map(|events| events.first()) {
-            if field(event, KIND) != "mcp-verdict" || field(event, REQUEST) != request {
+        for m in self.index.query(&pred, PredScope::Birth) {
+            let Some(event) = m.matched_events.first().and_then(|eh| self.index.event(eh)) else {
                 continue;
-            }
+            };
             match field(event, VERDICT) {
                 "deny" => return Some(crate::McpVerdict::Deny),
                 "allow" => verdict = Some(crate::McpVerdict::Allow),
@@ -2198,7 +2271,7 @@ impl View {
                     dep.0
                 )));
             }
-            let Some(event) = self.by_id.get(&dep.0).and_then(|events| events.first()) else {
+            let Some(event) = self.first_event(&dep.0) else {
                 return Err(Error::InvalidDependency(format!("no item {}", dep.0)));
             };
             if field(event, KIND) != "item" || field(event, CONTEXT) != ctx.0 {
@@ -2211,16 +2284,18 @@ impl View {
         Ok(())
     }
 
-    fn waiting_on(&self, item: &Event) -> Vec<String> {
+    fn waiting_on(&self, item: &IndexedEvent) -> Vec<String> {
         let mut deps: Vec<String> = split_ids(field(item, AFTER))
             .into_iter()
             .map(str::to_owned)
             .collect();
-        for event in self.by_id.values().filter_map(|events| events.first()) {
-            if field(event, KIND) == "settle"
-                && field(event, ITEM) == item.id
-                && field(event, OUTCOME) == BLOCKED
-            {
+        let pred = Pred::and(vec![
+            Pred::eq(KIND, "settle"),
+            Pred::eq(ITEM, item.id.as_str()),
+            Pred::eq(OUTCOME, BLOCKED),
+        ]);
+        for m in self.index.query(&pred, PredScope::Birth) {
+            if let Some(event) = m.matched_events.first().and_then(|eh| self.index.event(eh)) {
                 deps.extend(
                     split_ids(field(event, BLOCKED_ON))
                         .into_iter()
@@ -2231,7 +2306,7 @@ impl View {
         deps
     }
 
-    fn dependencies_met(&self, item: &Event) -> bool {
+    fn dependencies_met(&self, item: &IndexedEvent) -> bool {
         self.waiting_on(item).into_iter().all(|dep| {
             self.claims_on(&dep)
                 .iter()
@@ -2240,14 +2315,14 @@ impl View {
     }
 
     /// The oldest ready item under `ctx` and the attempt its next claim takes.
-    fn next_ready(&self, ctx: &ContextId, now: Now) -> Option<(&Event, u32)> {
+    fn next_ready(&self, ctx: &ContextId, now: Now) -> Option<(&IndexedEvent, u32)> {
         self.ready(ctx, now).into_iter().next()
     }
 
     /// Every ready item under `ctx`, oldest first, with the attempt its next
     /// claim takes.
-    fn ready(&self, ctx: &ContextId, now: Now) -> Vec<(&Event, u32)> {
-        let mut items: Vec<&Event> = self
+    fn ready(&self, ctx: &ContextId, now: Now) -> Vec<(&IndexedEvent, u32)> {
+        let mut items: Vec<&IndexedEvent> = self
             .of_kind_in("item", ctx)
             .into_iter()
             // Not before its time (kudo::queue::due-items).
@@ -2279,23 +2354,26 @@ impl View {
     /// Whether `item` is the one successor of the check it was snoozed from:
     /// two machines snoozing the same check during a partition may each
     /// queue one, and the lowest hash stands for both.
-    fn first_successor(&self, item: &Event) -> bool {
+    fn first_successor(&self, item: &IndexedEvent) -> bool {
         let origin = field(item, SNOOZED_FROM);
-        origin.is_empty()
-            || self
-                .by_id
-                .values()
-                .filter_map(|events| events.first())
-                .filter(|e| field(e, KIND) == "item" && field(e, SNOOZED_FROM) == origin)
-                .all(|e| e.hash >= item.hash)
+        if origin.is_empty() {
+            return true;
+        }
+        let pred = Pred::and(vec![
+            Pred::eq(KIND, "item"),
+            Pred::eq(SNOOZED_FROM, origin),
+        ]);
+        self.index
+            .query(&pred, PredScope::Birth)
+            .into_iter()
+            .filter_map(|m| m.matched_events.first().and_then(|eh| self.index.event(eh)))
+            .all(|e| e.version >= item.version)
     }
 
     /// The claim's birth event, if it is still live at `now`.
-    fn live_claim(&self, claim: &ClaimId, now: Now) -> Result<&Event, Error> {
+    fn live_claim(&self, claim: &ClaimId, now: Now) -> Result<&IndexedEvent, Error> {
         let event = self
-            .by_id
-            .get(&claim.0)
-            .and_then(|events| claim_birth(events))
+            .claim_birth_of(&claim.0)
             .ok_or_else(|| Error::UnknownClaim(claim.0.clone()))?;
         let settled = self
             .claims_on(field(event, ITEM))
@@ -2486,7 +2564,11 @@ fn render(submission: &Submission, checked: &Checked, head_version: &str) -> Str
 
 /// Refuse a claim the given lease does not hold — judged on the same view
 /// the write is made from, after the forced pull.
-fn held_by_lease(claim_event: &Event, claim: &ClaimId, lease: Option<&str>) -> Result<(), Error> {
+fn held_by_lease(
+    claim_event: &IndexedEvent,
+    claim: &ClaimId,
+    lease: Option<&str>,
+) -> Result<(), Error> {
     match lease {
         Some(lease) if field(claim_event, LEASE) != lease => Err(Error::ClaimNotHeld {
             claim: claim.0.clone(),
@@ -2496,21 +2578,18 @@ fn held_by_lease(claim_event: &Event, claim: &ClaimId, lease: Option<&str>) -> R
     }
 }
 
-fn birth(events: &[Event]) -> Option<&Event> {
-    events.iter().find(|e| e.parents.is_empty())
-}
-
 /// The birth that holds a claim: racing pulls of one attempt each write a
 /// birth with the same id, and the smallest lease wins — the same answer for
 /// every reader, with no lock.
-fn claim_birth(events: &[Event]) -> Option<&Event> {
+fn claim_birth<'a>(events: &[&'a IndexedEvent]) -> Option<&'a IndexedEvent> {
     events
         .iter()
+        .copied()
         .filter(|e| e.parents.is_empty() && field(e, KIND) == "claim")
         .min_by(|a, b| field(a, LEASE).cmp(field(b, LEASE)))
 }
 
-fn field<'a>(event: &'a Event, key: &str) -> &'a str {
+fn field<'a>(event: &'a IndexedEvent, key: &str) -> &'a str {
     event
         .metadata
         .get(key)
@@ -2548,16 +2627,16 @@ fn split_ids(text: &str) -> Vec<&str> {
 }
 
 /// An item's due time, if it has one.
-fn due_of(event: &Event) -> Option<Now> {
+fn due_of(event: &IndexedEvent) -> Option<Now> {
     field(event, DUE).parse().ok()
 }
 
-fn seq_of(event: &Event) -> u64 {
+fn seq_of(event: &IndexedEvent) -> u64 {
     field(event, SEQ).parse().unwrap_or(0)
 }
 
 /// The head versions a claim was taken from.
-fn base_of(event: &Event) -> Vec<String> {
+fn base_of(event: &IndexedEvent) -> Vec<String> {
     field(event, BASE)
         .split(',')
         .filter(|v| !v.is_empty())
@@ -2565,7 +2644,7 @@ fn base_of(event: &Event) -> Vec<String> {
         .collect()
 }
 
-fn deadline_of(event: &Event) -> Now {
+fn deadline_of(event: &IndexedEvent) -> Now {
     field(event, DEADLINE).parse().unwrap_or(0)
 }
 
@@ -2780,11 +2859,43 @@ mod tests {
     }
 
     fn birth_hash(view: &View, id: &str) -> String {
-        view.by_id
-            .get(id)
-            .and_then(|events| birth(events))
-            .map(|e| e.hash.clone())
-            .unwrap()
+        view.birth_of(id).map(|e| e.version.clone()).unwrap()
+    }
+
+    /// Context lookup (`contexts`, `resolve_context`, `worktree_per_lease`)
+    /// reads birth-event metadata (`kudo::kind = context`, `kudo::worktree =
+    /// lease`) even after multiple head versions supersede the birth card.
+    #[test]
+    fn context_lookup_reads_birth_metadata_after_head_updates() {
+        let dir =
+            std::env::temp_dir().join(format!("kudo-context-birth-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ContextStore::init(&dir).unwrap();
+        let ctx = store
+            .create_context_with_options(
+                "birth-meta",
+                "h0\n",
+                crate::ContextOptions { worktree: true },
+                T0,
+            )
+            .unwrap();
+        // Advance the head via submit so the tip carries `kudo::kind = head`,
+        // not `kudo::kind = context` or `kudo::worktree = lease`.
+        store.enqueue(&ctx, "advance", T0 + 1).unwrap();
+        let claim = store.pull(&ctx, "lease-a", T0 + 1, 600).unwrap().unwrap();
+        let sub = Submission {
+            head: "h1\n".into(),
+            log: "updated".into(),
+            ..Default::default()
+        };
+        store.submit(&claim.id, &sub, T0 + 2).unwrap();
+
+        assert_eq!(store.contexts().unwrap().len(), 1);
+        assert_eq!(store.contexts().unwrap()[0].title, "birth-meta");
+        assert_eq!(store.resolve_context(&ctx.0[..8]).unwrap(), ctx);
+        assert!(store.worktree_per_lease(&ctx).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A claim taken before claims recorded their base is checked against
