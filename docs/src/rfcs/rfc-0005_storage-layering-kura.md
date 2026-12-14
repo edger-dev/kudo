@@ -2,6 +2,7 @@
 
 - **Status**: Draft
 - **Created**: 2026-06-28
+- **Updated**: 2026-12-14
 - **Project**: Kudo (edger-dev/kudo)
 - **Components**: Moco, Kinora, Kura
 
@@ -72,11 +73,13 @@ Most of the media concept needs no new Kinora concepts:
 | Media need | Kinora primitive |
 |---|---|
 | Import media; never changed; may gain future versions | Kino: identity (birth hash) + content versions |
-| Searchable/filterable metadata, originals untouched | Kino metadata (latest-wins per field) |
-| Albums, blog posts (manual or dynamic-filtered) | Kinograph (composition; entries by id) |
+| Searchable/filterable metadata, originals untouched | Kino metadata (originally specified as latest-wins per field; see note below) |
+| Albums, blog posts (manual or dynamic-filtered) | Kinograph (composition; entries by id, or a stored metadata predicate) |
 | Notes on an item or a collection | A kino linked via weak metadata links / kinograph entry notes |
 | Provenance (imported from trip X, by whom, when) | Mandatory provenance, already core |
 | Starred subset gets extra backup copies | A kinograph + per-collection **replication policy** (generalizes the post-bootstrap per-root GC policy) |
+
+> **Current state (Dec 2026):** In Kinora as built today, each kino version carries its own full `metadata` map and nothing is inherited or merged across ancestors; whether metadata stays per-version or adopts field-level merging is an open question for the upcoming index design (see RFC-0003). Dynamic collections and backup rules are now specified in Kinora as styx metadata predicates (`a-dynamic-collection-stores-a-predicate`), not yet implemented.
 
 Kinora is already designed to be extended here: RFC-0003 reserves namespaced kinds (`kudo::diagram`, `user::sketch`) with kind-specific renderers, and RFC-0004 anticipates extracting the store + ledger primitives. Media kinds (`kura::photo`, `kura::video`) plus their renderers fit that extension model directly.
 
