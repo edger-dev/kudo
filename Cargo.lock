@@ -4094,7 +4094,7 @@ dependencies = [
 [[package]]
 name = "kinora"
 version = "0.0.1"
-source = "git+https://github.com/edger-dev/kinora?rev=42743be45634cfe6e1bfa9bdba657f803a4f2cb0#42743be45634cfe6e1bfa9bdba657f803a4f2cb0"
+source = "git+https://github.com/edger-dev/kinora?rev=a8f335df47c04327801a69d87eea22ccef31d9f8#a8f335df47c04327801a69d87eea22ccef31d9f8"
 dependencies = [
  "blake3",
  "facet 0.46.5",
@@ -4111,7 +4111,7 @@ dependencies = [
 [[package]]
 name = "kinora-index"
 version = "0.0.1"
-source = "git+https://github.com/edger-dev/kinora?rev=42743be45634cfe6e1bfa9bdba657f803a4f2cb0#42743be45634cfe6e1bfa9bdba657f803a4f2cb0"
+source = "git+https://github.com/edger-dev/kinora?rev=a8f335df47c04327801a69d87eea22ccef31d9f8#a8f335df47c04327801a69d87eea22ccef31d9f8"
 dependencies = [
  "blake3",
  "jiff",
@@ -4122,7 +4122,7 @@ dependencies = [
 [[package]]
 name = "kinora-remote"
 version = "0.0.1"
-source = "git+https://github.com/edger-dev/kinora?rev=42743be45634cfe6e1bfa9bdba657f803a4f2cb0#42743be45634cfe6e1bfa9bdba657f803a4f2cb0"
+source = "git+https://github.com/edger-dev/kinora?rev=a8f335df47c04327801a69d87eea22ccef31d9f8#a8f335df47c04327801a69d87eea22ccef31d9f8"
 dependencies = [
  "futures",
  "kinora",

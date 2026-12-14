@@ -29,13 +29,13 @@ use std::sync::Arc;
 
 use kinora::event::Event;
 use kinora::hash::Hash;
-use kinora::kino::{StoreKinoParams, store_kino};
+use kinora::kino::{StoreKinoParams, store_if_changed, store_kino};
 use kinora::paths::kinora_root;
 use kinora::resolve::Resolver;
+use kinora::schema::{SCHEMA_KIND, SchemaDoc};
 use kinora::store::ContentStore;
 use kinora_index::{
-    EdgeSource, Index, IndexOptions, IndexedEvent, KeyType, Pred, PredScope, ScalarType,
-    StoreFingerprint,
+    EdgeSource, Index, IndexOptions, IndexedEvent, KeyType, Pred, PredScope, StoreFingerprint,
 };
 
 use crate::{
@@ -153,6 +153,7 @@ impl ContextStore {
                 format!("no context store at {}", dir.display()),
             )));
         }
+        ensure_kudo_schema(&kinora)?;
         Ok(Self {
             kinora,
             mirror: None,
@@ -1940,20 +1941,88 @@ impl ContextStore {
     }
 }
 
+const KUDO_SCHEMA_NAME: &str = "kudo-schema";
+
+/// Canonical `kudo::*` schema document persisted as a `kind = "schema"` kino
+/// (RFC-0007 Phase 3).
+fn kudo_schema_doc() -> SchemaDoc {
+    SchemaDoc {
+        namespace: "kudo".to_owned(),
+        keys: BTreeMap::from([
+            ("kind".into(), "string".into()),
+            ("context".into(), "ref".into()),
+            ("item".into(), "ref".into()),
+            ("claim".into(), "ref".into()),
+            ("origin_id".into(), "ref".into()),
+            ("submission".into(), "ref".into()),
+            ("snoozed_from".into(), "ref".into()),
+            ("request".into(), "ref".into()),
+            ("derived-from".into(), "ref".into()),
+            ("after".into(), "list<ref>".into()),
+            ("blocked_on".into(), "list<ref>".into()),
+            ("evidence".into(), "list<ref>".into()),
+            ("due".into(), "time".into()),
+            ("attempt".into(), "int".into()),
+            ("seq".into(), "int".into()),
+            ("check".into(), "bool".into()),
+            ("downgraded".into(), "bool".into()),
+        ]),
+    }
+}
+
+/// Persist (or update) the `kudo` schema kino idempotently via
+/// `kinora::kino::store_if_changed`. A restart with an unchanged schema writes
+/// zero staged events.
+fn ensure_kudo_schema(kinora: &Path) -> Result<(), Error> {
+    let content = kudo_schema_doc().to_styx().map_err(kin)?.into_bytes();
+    let metadata = BTreeMap::from([("name".to_owned(), KUDO_SCHEMA_NAME.to_owned())]);
+
+    // Reuse the existing `kudo-schema` identity if one is already present, so
+    // future schema evolutions version the same identity rather than minting a
+    // second schema identity for namespace `kudo`.
+    let existing_id = Resolver::load(kinora)
+        .ok()
+        .and_then(|r| {
+            r.identities()
+                .values()
+                .find(|ident| {
+                    ident.heads.iter().any(|h| {
+                        h.kind == SCHEMA_KIND
+                            && h.metadata.get("name").map(String::as_str) == Some(KUDO_SCHEMA_NAME)
+                    })
+                })
+                .map(|ident| ident.id.clone())
+        });
+
+    store_if_changed(
+        kinora,
+        StoreKinoParams {
+            kind: SCHEMA_KIND.to_owned(),
+            content,
+            author: "kudo".to_owned(),
+            provenance: "kudo-context:schema".to_owned(),
+            ts: jiff::Timestamp::now().to_string(),
+            metadata,
+            id: existing_id,
+            parents: vec![],
+        },
+    )
+    .map_err(kin)?;
+    Ok(())
+}
+
+/// Fallback programmatic key-type declarations matching `kudo_schema_doc()`.
+/// Persisted schema kinos take precedence during `Index::load`; these stay as
+/// a fallback for stores that have not yet written the schema kino.
 fn index_options() -> IndexOptions {
-    IndexOptions::default()
-        .with_content_refs(false)
-        .with_key_type(CONTEXT, KeyType::Scalar(ScalarType::Ref))
-        .with_key_type(ITEM, KeyType::Scalar(ScalarType::Ref))
-        .with_key_type(CLAIM, KeyType::Scalar(ScalarType::Ref))
-        .with_key_type(ORIGIN_ID, KeyType::Scalar(ScalarType::Ref))
-        .with_key_type(SUBMISSION, KeyType::Scalar(ScalarType::Ref))
-        .with_key_type(SNOOZED_FROM, KeyType::Scalar(ScalarType::Ref))
-        .with_key_type(REQUEST, KeyType::Scalar(ScalarType::Ref))
-        .with_key_type(DERIVED_FROM, KeyType::Scalar(ScalarType::Ref))
-        .with_key_type(AFTER, KeyType::List(ScalarType::Ref))
-        .with_key_type(BLOCKED_ON, KeyType::List(ScalarType::Ref))
-        .with_key_type(EVIDENCE, KeyType::List(ScalarType::Ref))
+    let mut opts = IndexOptions::default().with_content_refs(false);
+    let doc = kudo_schema_doc();
+    for (local_key, ty_str) in &doc.keys {
+        if let Some(kt) = KeyType::from_type_name(ty_str) {
+            opts = opts.with_key_type(doc.full_key(local_key), kt);
+        }
+    }
+    opts
 }
 
 /// Snapshot view backed by the fingerprint-checked `kinora_index::Index`.
@@ -2977,6 +3046,60 @@ mod tests {
         };
         store.submit(&ClaimId(born.id), &sub, T0 + 1).unwrap();
         assert_eq!(store.head(&ctx).unwrap().body, "h2\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_writes_kudo_schema_kino_and_restart_is_a_noop() {
+        let dir = std::env::temp_dir().join(format!(
+            "kudo-context-schema-restart-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = ContextStore::init(&dir).unwrap();
+        let ctx = store.create_context("schema-test", "h\n", T0).unwrap();
+        let item = store.enqueue(&ctx, "work item", T0 + 1).unwrap();
+
+        let kin_root = kinora_root(&dir);
+        let events_before = kinora::ledger::Ledger::new(&kin_root)
+            .read_all_events()
+            .unwrap()
+            .len();
+
+        // Re-opening (simulating process restart) must not write any new staged event.
+        drop(store);
+        let _reopened = ContextStore::open(&dir).unwrap();
+        let events_after = kinora::ledger::Ledger::new(&kin_root)
+            .read_all_events()
+            .unwrap()
+            .len();
+        assert_eq!(
+            events_after, events_before,
+            "restart must not leak a new staged schema event"
+        );
+
+        // Plain Index::load with EMPTY IndexOptions must load kudo::* types from
+        // the persisted schema kino and extract `kudo::context` metadata ref edges.
+        let plain_idx = Index::load(&kin_root, IndexOptions::default()).unwrap();
+        assert!(
+            plain_idx.diagnostics().is_empty(),
+            "unexpected diagnostics: {:?}",
+            plain_idx.diagnostics()
+        );
+        let edges = plain_idx.edges_from(&item.0, Some(EdgeSource::Metadata), Some(CONTEXT));
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].target.as_str(), ctx.0);
+
+        // Confirm context head version metadata does not inherit birth fields
+        // (`title`, `kudo::kind=context`, etc.) from `store_kino` (carry-forward is CLI-only).
+        let tips = plain_idx.tips(&ctx.0);
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].metadata.get(KIND).map(String::as_str), Some("head"));
+        assert!(!tips[0].metadata.contains_key("title"));
+        assert!(!tips[0].metadata.contains_key(WORKTREE));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
