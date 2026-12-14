@@ -56,9 +56,10 @@ The index must answer five core queries:
    `range`, `prefix`, `has`, combined with `and`, `or`, `not`.
 2. **Edges in both directions** — forward links and reverse backlinks,
    filterable by edge type and source.
-3. **Tips / latest per sequence** — unsuperseded versions of a kino identity
+3. **Tips / latest per subject** — unsuperseded versions of a kino identity
    (for `MultipleHeads` and `kudo-context` head chains), and latest write-once
-   state record per subject ordered by sequence number or parent chain.
+   state record(s) per subject ordered by parent chain (returning a set of
+   tips, plus a `latest_one()` helper that flags contested state).
 4. **`name → id`** — resolving a `metadata.name` value from tip versions to its
    matching kino id(s).
 5. **Filtered recursive walk** — starting from one or more seed nodes, follow
@@ -79,34 +80,81 @@ of scope for v1.
   simply the head version's map (or each tip's map when forked).
 - **Carry-forward is a tooling concern, not a read-time merge.** On
   `store --parents …`, tooling carries the parent version's metadata map forward
-  by default unless a field is explicitly overridden or unset (via an explicit
-  unset flag). On disk, the new version event still stores the resulting full
-  map.
+  by default unless a field is explicitly overridden (`-m`) or unset (via an
+  explicit unset flag). On disk, the new version event still stores the
+  resulting full map.
+  - **Multi-parent carry-forward** (same rule for fork resolution and combine,
+    with no ancestor walk): fields equal across all parents are carried
+    forward automatically; fields that differ across parents, or are present in
+    only some parents, must be supplied with `-m` or explicitly unset,
+    otherwise `store` refuses and lists exactly those fields. A Dolt-style
+    three-way per-field merge is a possible later upgrade (the strict refusal
+    set is a strict superset/compatible subset of what a three-way merge would
+    flag or auto-resolve).
 - **No latest-wins-per-field.** RFC-0003's original "latest-wins per field by
   timestamp" rule is **rejected**: wall-clock timestamps create clock-skew
   winners and subtle silent forks across machines.
-- **Changing state uses write-once records.** Mutable-feeling domain state
-  (task status, due dates, whose move, settlements) is modeled as small
-  write-once kinos that reference their subject, following `kudo-context`'s
-  pattern. Current state is a query result ("latest per subject") ordered by a
-  sequence number or parent chain — never by wall-clock time.
+- **Changing state uses write-once records chained by parent.** Mutable-feeling
+  domain state (task status, due dates, whose move, settlements) is modeled as
+  small write-once kinos that reference their subject, following
+  `kudo-context`'s pattern. Each new state record lists the previous latest
+  record(s) for its subject as parent — forming a DAG just like kino versions,
+  reusing the same tips logic, with **no sequence numbers** and no wall-clock
+  ordering.
+  - `latest_per_subject` returns a **set** of unsuperseded tips (usually of
+    size one). Multiple tips represent **contested state**, surfaced explicitly
+    and never silently resolved; a subsequent record naming all contested tips
+    as parents resolves the contest.
+  - A convenience helper `latest_one()` returns the single tip or flags the
+    subject as contested.
 
 ### Typed Values and Schema Kinos
 
 - **Values stay strings on disk.** No change to `Event::metadata` or
   `RootEntry::metadata` on disk, and no store migration.
-- **Types are declared per key.**
-  - Kinora fixes the types of its reserved bare keys: `tags` (`list`), `links`
-    (`list of refs`), `draft` (`bool`), `inline` (`bool`), and string defaults
-    for `name`, `title`, `description`, `entry_notes`.
+- **Wire grammar for typed string values**:
+  - **Canonical scalars**:
+    - `time`: UTC RFC 3339 at fixed precision (so values sort lexicographically
+      even when untyped).
+    - `int`: base-10 decimal.
+    - `bool`: `true` / `false`.
+    - `ref`: 64-char lowercase hex kino id.
+  - **Lists**: styx sequences, e.g. `(idea kinora)`.
+  - **`links`**: a styx sequence of `type:id` items, e.g.
+    `(spec:<id> plan:<id>)`; a bare `<id>` defaults to type `ref`.
+  - **No structured values in metadata.** A link that needs `name`, `pin`, or
+    `note` becomes a link kino (the planned extension) rather than an embedded
+    object in metadata. (This supersedes RFC-0003's `metadata.links: [{type, id, name?, pin?, note?}]`
+    sketch.) Kinograph entries keep their own `{id, name?, pin?, note?}` format
+    because kinographs are content, not metadata.
+- **Types are declared per key via schema kinos**:
+  - Kinora's reserved bare keys are fixed in code and cannot be overridden:
+    `tags` (`list`), `links` (`list of refs`), `draft` (`bool`), `inline`
+    (`bool`), and string defaults for `name`, `title`, `description`,
+    `entry_notes`.
   - Extension namespaces (e.g. `kudo::*`, `kura::*`) declare their key types in
-    their own code **and** write those declarations into the store as a
-    **schema kino**. Because declarations live in the store, every reader — the
-    plain `kinora` CLI, Kura, or a future explorer — sees the same typed fields
-    and the same edge graph without linking the extension's Rust crate.
-- **Graceful fallback.** Any undeclared key is treated as a plain string. A
-  value that fails to parse against its declared type stays a string and is
-  reported as a diagnostic — it is never silently dropped.
+    their own code **and** write those declarations into the store as a kino of
+    a new reserved bare kind **`schema`** (styx content declaring that
+    namespace's key types). Because declarations live in the store, every
+    reader — the plain `kinora` CLI, Kura, or a future explorer — sees the same
+    typed fields and the same edge graph without linking the extension's crate.
+  - Schema kinos live in an auto-provisioned root **`schemas`** with policy
+    `never` (parallel to `inbox` and `commits`). Each store carries its own
+    schemas.
+  - **One schema identity per namespace**; its tip is in force. Consumer code
+    writes or updates its schema kino at startup only when its declarations
+    differ (Phase 3 makes storing unchanged content a no-op rather than an
+    error).
+  - **Two-pass index load**: pass 1 picks out `kind = schema` kinos directly
+    from root entry lines (and staged events) to assemble the active type map;
+    pass 2 parses and indexes everything else against it.
+  - **Conflicts and evolution**: if a schema kino is forked (`MultipleHeads`)
+    or two identities claim the same namespace, keys where they agree are
+    typed, while keys where they disagree fall back to plain strings and are
+    reported — loading never blocks. Absent schema means plain strings. A
+    schema change reinterprets existing data on the next rebuild (accepted
+    because the index is derived); values that fail to parse stay strings and
+    are reported as diagnostics, never dropped.
 
 ### Unified Edge Model
 
@@ -151,9 +199,14 @@ Edge {
 ### Freshness and Rebuild Lifecycle
 
 - **Store fingerprint.** A store's indexable state is uniquely identified by:
-  - the set of current root head versions (`.kinora/roots/<name>/<ts>-<hash>.styxl`), plus
+  - the set of current root head versions (`.kinora/roots/<name>/<ts>-<hash>.styxl`
+    filenames, plus reading the 64-byte body of any legacy `roots/<name>`
+    pointer file so unmigrated roots remain exact), and
   - the set of staged event hashes (`.kinora/staged/<ab>/<event-hash>.jsonl`).
-  Computing this fingerprint is two directory listings and is exact.
+  Computing this fingerprint is two directory listings (plus 64-byte reads for
+  any remaining legacy pointers) and is exact. *(Follow-up: migrate the
+  `edger-dev/kinora` repo's remaining legacy `inbox` and `rules` pointer files
+  to streams via `kinora commit`.)*
 - **CLI processes**: build the index once per process invocation.
 - **Long-running processes** (e.g. `kudo-node`): keep the index in memory,
   re-check the store fingerprint before each query, and rebuild when the
@@ -262,8 +315,9 @@ case `C` with current status" expresses against the planned `kinora-index` API:
   - Relations between nodes are `ref` edges (from `kino://` links) or declared
     metadata reference edges (e.g. `kudo::supports`, `kudo::blocks`).
   - Status updates are write-once kinos with `kudo::kind = status`,
-    `kudo::subject = <node-id>`, `kudo::seq = <n>` (or parent chain), and
-    `kudo::state = open|decided|superseded`.
+    `kudo::subject = <node-id>`, `kudo::state = open|decided|superseded`, and
+    the previous latest status record(s) for that subject named as parent(s)
+    (no sequence numbers).
 - **Query plan**:
   1. **Walk the case graph (Query 5 — filtered recursive walk)**:
      ```text
@@ -276,12 +330,13 @@ case `C` with current status" expresses against the planned `kinora-index` API:
      ```
   2. **Fetch current status for each node (Query 1 + Query 3 — latest per subject)**:
      ```text
+     // Returns a set of unsuperseded tips per subject; >1 tip = contested state.
      statuses = index.latest_per_subject(
        subject_key: "kudo::subject",
        subjects:    nodes.ids(),
        where_pred:  Pred::eq("kudo::kind", "status"),
-       order_by:    Order::Seq("kudo::seq"), // or parent-chain tips
      )
+     // Or `index.latest_one(...)` to get the single tip or flag contested.
      ```
   3. **Surface dangling references (Query 2)**:
      ```text
@@ -310,14 +365,18 @@ case `C` with current status" expresses against the planned `kinora-index` API:
   metadata ref keys, and `parent` links into one edge model and index. Updating
   or retiring `e298936a` in `edger-dev/kinora` is a follow-up task.
 - **Kinora task-lifecycle draft (`617c9ea4`)**: Status maps onto Q1
-  (write-once status records) and epic/parent relationships map onto Q3
-  (typed metadata/ref edges); task-specific vocabulary stays its own small spec.
-  *Conflict noted*: `617c9ea4` framed status as either a metadata field on the
-  task kino, a dedicated event kind, or a root-per-status, and coupled "done
-  tasks sink" to routing done tasks to a short-term root; under Q1's separate
-  write-once status kinos, root GC on a task's `head_ts` does not automatically
-  see a separate status kino unless completion also reassigns the task (see Open
-  Questions).
+  (write-once status records chained by parent) and epic/parent relationships
+  map onto Q3 (typed metadata/ref edges). "Sinking" a done task is split in
+  two:
+  - **Out of view** is an index query (`latest status != done`), available
+    immediately with no storage mechanics.
+  - **Out of storage** is deferred and explicit: if ever needed, completion
+    `assign`s the task **and** its status records together to a sinking root
+    (*rule: records move with their subject*).
+  Task status vocabulary and pruning choices stay in the task-lifecycle spec.
+  *(Growth note: `kudo-context`-style stores write many small state records;
+  storage compaction/pruning of old state records is deferred until actual
+  store size is measured.)*
 - **Kinora GC waterline draft (`4b0c148a`)**: Stays separate. The index copes
   with pruning (tip-only edges, dangling targets kept and reported, backlinks
   available for advisory "still referenced?" checks) without ever deciding GC
@@ -332,6 +391,13 @@ case `C` with current status" expresses against the planned `kinora-index` API:
 - **Typed values on disk**: Rejected because changing `BTreeMap<String, String>`
   on disk forces a format change and store migration for no storage benefit when
   types can be declared per key and parsed at index time.
+- **Ad-hoc CSV/colon list syntax**: Rejected because it re-invents quoting and
+  escaping rules that styx sequences already handle cleanly.
+- **Every metadata value as a styx expression**: Rejected because it double-encodes
+  plain strings and is hostile to CLI `-m key=value` authoring.
+- **Hash or timestamp tiebreaks on concurrent state records**: Rejected because
+  hash tiebreaks silently hide conflicts and timestamp tiebreaks depend on
+  wall-clock skew; contested state must surface as multiple tips.
 - **SurrealDB-on-moco via internal `Transactable` trait**: Rejected because
   SurrealDB's storage trait has no SemVer stability guarantee and its MVCC key
   layout fights moco's content-defined chunk sync.
@@ -344,14 +410,17 @@ case `C` with current status" expresses against the planned `kinora-index` API:
 
 1. **Phase 1 — Core + in-memory backend + `kudo-context` migration**:
    Implement `kinora-index` core types, backend trait, in-memory Rust backend,
-   store fingerprinting, and migrate `kudo-context` off `View::load` (replacing
-   its ~43 per-call full rebuilds with a fingerprint-checked in-memory index).
+   store fingerprinting (including legacy pointer fallback), and migrate
+   `kudo-context` off `View::load` (replacing its ~43 per-call full rebuilds
+   with a fingerprint-checked in-memory index).
 2. **Phase 2 — CLI integration**: Wire `kinora` CLI lookups onto the index
    (`resolve` by name, filtered `list`, `links` / `backlinks`, and `check` for
    dangling references and parse diagnostics).
-3. **Phase 3 — Schema kinos + metadata carry-forward**: Add schema kino format
-   and loading for extension namespaces, plus parent metadata carry-forward and
-   explicit unset on `kinora store --parents`.
+3. **Phase 3 — Schema kinos + metadata carry-forward**: Add the reserved
+   `schema` kind and auto-provisioned `schemas` root, two-pass schema loading,
+   make storing unchanged content a no-op (so consumer startup schema checks
+   are idempotent), and add parent metadata carry-forward (with multi-parent
+   disagreement refusal and explicit unset) on `kinora store --parents`.
 4. **Phase 4 — Incremental and persisted index (only when measured)**: Add
    per-root incremental rebuilds and fingerprint-keyed persistence under
    `~/.cache/kinora/<shorthash>-<name>/` once cold-start measurements justify it
@@ -359,35 +428,15 @@ case `C` with current status" expresses against the planned `kinora-index` API:
 
 ## Open Questions
 
-1. **String wire syntax for typed metadata values**: Q2 keeps values as strings
-   on disk and fixes `tags` (`list`) and `links` (`list of refs`), while
-   RFC-0003 wrote `links: [{type, id, name?, pin?, note?}]` and the superseded
-   typed-links draft (`e298936a`) proposed `spec:<id>,plan:<id>`. A concrete
-   wire grammar for `list`, `links`, and range-comparable types (dates,
-   integers) must be fixed before Phase 2/3.
-2. **Schema kino identification and conflicts**: How does the index discover
-   schema kinos on rebuild (a reserved `schema` kind, or a metadata marker?),
-   and what happens when two schema kinos disagree on the type of the same key
-   or when a schema kino itself has `MultipleHeads`?
-3. **Carry-forward on multi-parent `store --parents a,b`**: Carrying a single
-   parent's metadata map forward on `store --parents` is straightforward, but
-   reconciling two parents whose maps disagree on a key needs a clear rule
-   (e.g., require explicit `--metadata` / `--unset` for conflicting keys rather
-   than silently picking one parent). Also note that `kudo/AGENTS.md` currently
-   documents the old "metadata is not inherited, re-pass `--name` and `-m`"
-   behavior and will need updating when Phase 3 lands.
-4. **Task-lifecycle sinking under write-once status records**: Because Q1 puts
-   changing state in separate write-once kinos rather than mutating the task
-   kino's metadata, `RootPolicy::MaxAge` on the task's `head_ts` will not know
-   when a task became `done`, and sinking a task leaves the question of whether
-   its status kinos sink with it or become dangling pointers.
-5. **Fingerprint with legacy `roots/<name>` pointer files**: Two directory
-   listings (`roots/` and `staged/`) are exact for stream entries
-   (`<ts>-<hash>.styxl`, where the hash is in the filename), but legacy
-   overwritten pointer files (`roots/<name>`) require reading their 64-byte
-   body to detect changes until all roots are migrated to streams.
-6. **Concurrent state records in "latest per subject"**: When two writers emit
-   write-once state records for the same subject with the same sequence number
-   (or two concurrent parent-chain tips), `latest_per_subject` must decide
-   whether to return all tied tips (mirroring `MultipleHeads`) rather than
-   breaking ties arbitrarily.
+1. **Cross-identity `parents` for write-once state records in `store_kino`**:
+   State records are distinct write-once kinos that chain by naming the
+   previous latest record as parent. In `kinora` today, `store_kino` rejects
+   non-empty `parents` when `id` is omitted (`StoreKinoError::ParentsWithoutId`),
+   requiring callers to pass an explicit `--id` (detach) or else use a declared
+   metadata ref key (e.g. `kudo::prev`) instead of `Event::parents`. Phase 1
+   needs to settle whether write-once state chains use `Event::parents` (by
+   allowing birth-with-parents in `store_kino`) or a declared metadata ref key.
+2. **Rendering visibility of the `schemas` root**: Like `commits` (which
+   `kinora render` currently skips by hardcoded name), Phase 3 should decide
+   whether `kinora render` hides `schemas` or renders schema kinos as
+   reference pages.
