@@ -46,7 +46,7 @@ the working tree. The full loop for any kino change is always:
 
 ```
 kinora store …      # write the new kino version into the ledger (staged)
-kinora commit       # fold the declared roots into a kinora commit  (main only)
+kinora commit       # fold the declared roots into a kinora commit
 git commit          # (or at least `git add .kinora`) — now it's real
 kinora render       # optional: rebuild the mdbook from committed state
 ```
@@ -54,16 +54,15 @@ kinora render       # optional: rebuild the mdbook from committed state
 Skipping `git commit` is the most common mistake. If a render looks stale, you
 forgot it.
 
-### Concurrent worktrees: stage on the branch, `kinora commit` only on `main`
+### Concurrent worktrees: append-only root streams
 
-kinora has no ledger merge yet. `store`/`assign` write only additive, hash-named
-files under `.kinora/staged/` and `.kinora/store/` (union-merge, zero conflict);
-only `commit` touches `roots/*`. So in a feature branch: **stage, never commit**
-— `kinora store …` then `git commit` the staged files (no `kinora commit` on a
-branch). **Promote on `main`**: after the branch merges, run a single
-`kinora commit` on `main`, then `git commit` the `.kinora` change. A staged id is
-content-derived and stable, so it is valid for a `kino://`/`// implements:` ref
-immediately and survives promotion.
+`kinora commit` is **no longer main-only** (see RFC-0003). Both staged events
+(`.kinora/staged/<ab>/<event-hash>.jsonl`) and root versions
+(`.kinora/roots/<name>/<ts>-<hash>.styxl`) are append-only files, so concurrent
+commits on feature branches or separate machines never conflict in git. Readers
+fold multiple root heads on read (`fold_heads`), and the next `kinora commit`
+merges them into a multi-parent root version. A staged id is content-derived
+and stable, so it is valid for a `kino://`/`// implements:` ref immediately.
 
 ### Bracket every code change with spec + task maintenance — before *and* after
 
@@ -74,7 +73,7 @@ first** — intent leads the work.
 **After coding:** reconcile intent with what you built — re-version the affected
 spec if behavior changed and fix any drifted `// implements:` ref; update the
 plan kino's status note; when the task is done mark **both the task and the plan**
-`-m status::resolved=true`; then `kinora commit` (on main) → `git commit`.
+`-m status::resolved=true`; then `kinora commit` → `git commit`.
 
 ### Writing code (TDD), linked to intent
 
@@ -98,7 +97,7 @@ plan kino's status note; when the task is done mark **both the task and the plan
    1–2 commits (prefer a fresh subagent) and fix in a separate commit.
 
 As a phase finishes, update the plan kino's status note (re-store → `kinora
-commit` on main → `git commit`). A task is **done** when: tests pass, warnings
+commit` → `git commit`). A task is **done** when: tests pass, warnings
 are zero, the spec kinos are satisfied, the plan notes mark its phases done, both
 the task and plan kinos are `-m status::resolved=true`, and everything —
 including `.kinora` — is committed.
@@ -134,7 +133,7 @@ back into the backlog.
 - [ ] After code: re-version drifted specs; fix drifted refs; update the plan note.
 - [ ] Per phase: tests commit → impl commit → review-fixes commit.
 - [ ] Task done: both task **and** plan `-m status::resolved=true`.
-- [ ] Every kino change: `kinora store` → `kinora commit` (main) → `git commit` `.kinora`.
+- [ ] Every kino change: `kinora store` → `kinora commit` → `git commit` `.kinora`.
 <!-- /jig:kinora -->
 
 <!-- jig:rust -->
