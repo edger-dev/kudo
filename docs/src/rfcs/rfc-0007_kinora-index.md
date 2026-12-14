@@ -94,13 +94,16 @@ of scope for v1.
 - **No latest-wins-per-field.** RFC-0003's original "latest-wins per field by
   timestamp" rule is **rejected**: wall-clock timestamps create clock-skew
   winners and subtle silent forks across machines.
-- **Changing state uses write-once records chained by parent.** Mutable-feeling
-  domain state (task status, due dates, whose move, settlements) is modeled as
-  small write-once kinos that reference their subject, following
-  `kudo-context`'s pattern. Each new state record lists the previous latest
-  record(s) for its subject as parent — forming a DAG just like kino versions,
-  reusing the same tips logic, with **no sequence numbers** and no wall-clock
-  ordering.
+- **Changing state uses write-once records chained by `Event::parents`.**
+  Mutable-feeling domain state (task status, due dates, whose move,
+  settlements) is modeled as small write-once kinos that reference their
+  subject, following `kudo-context`'s pattern. Each new state record names the
+  previous latest record(s) for its subject in `Event::parents` across
+  identities (which RFC-0003's version DAG already allows; Phase 1 lifts
+  `store_kino`'s `ParentsWithoutId` guard for newly created kinos with
+  cross-identity parents). That gives Kinora **one chaining mechanism** — the
+  version-DAG tips and fork logic is reused directly for state records, with
+  **no sequence numbers** and no wall-clock ordering.
   - `latest_per_subject` returns a **set** of unsuperseded tips (usually of
     size one). Multiple tips represent **contested state**, surfaced explicitly
     and never silently resolved; a subsequent record naming all contested tips
@@ -139,8 +142,9 @@ of scope for v1.
     reader — the plain `kinora` CLI, Kura, or a future explorer — sees the same
     typed fields and the same edge graph without linking the extension's crate.
   - Schema kinos live in an auto-provisioned root **`schemas`** with policy
-    `never` (parallel to `inbox` and `commits`). Each store carries its own
-    schemas.
+    `never` (parallel to `inbox` and `commits`). `kinora render` hides
+    `schemas` the same way it hides `commits` (a rendered schema reference page
+    is a possible later addition). Each store carries its own schemas.
   - **One schema identity per namespace**; its tip is in force. Consumer code
     writes or updates its schema kino at startup only when its declarations
     differ (Phase 3 makes storing unchanged content a no-op rather than an
@@ -398,6 +402,9 @@ case `C` with current status" expresses against the planned `kinora-index` API:
 - **Hash or timestamp tiebreaks on concurrent state records**: Rejected because
   hash tiebreaks silently hide conflicts and timestamp tiebreaks depend on
   wall-clock skew; contested state must surface as multiple tips.
+- **Metadata ref key (e.g. `kudo::prev`) for state-record chains**: Rejected
+  because it would introduce a second chaining mechanism with its own tips
+  logic instead of reusing `Event::parents` across identities.
 - **SurrealDB-on-moco via internal `Transactable` trait**: Rejected because
   SurrealDB's storage trait has no SemVer stability guarantee and its MVCC key
   layout fights moco's content-defined chunk sync.
@@ -410,33 +417,22 @@ case `C` with current status" expresses against the planned `kinora-index` API:
 
 1. **Phase 1 — Core + in-memory backend + `kudo-context` migration**:
    Implement `kinora-index` core types, backend trait, in-memory Rust backend,
-   store fingerprinting (including legacy pointer fallback), and migrate
-   `kudo-context` off `View::load` (replacing its ~43 per-call full rebuilds
-   with a fingerprint-checked in-memory index).
+   store fingerprinting (including legacy pointer fallback), lift
+   `store_kino`'s `ParentsWithoutId` guard for cross-identity birth parents,
+   and migrate `kudo-context` off `View::load` (replacing its ~43 per-call full
+   rebuilds with a fingerprint-checked in-memory index; `kudo-context`'s
+   existing `kudo::seq` stays as a legacy field until it migrates onto
+   `latest_per_subject`).
 2. **Phase 2 — CLI integration**: Wire `kinora` CLI lookups onto the index
    (`resolve` by name, filtered `list`, `links` / `backlinks`, and `check` for
    dangling references and parse diagnostics).
 3. **Phase 3 — Schema kinos + metadata carry-forward**: Add the reserved
-   `schema` kind and auto-provisioned `schemas` root, two-pass schema loading,
-   make storing unchanged content a no-op (so consumer startup schema checks
-   are idempotent), and add parent metadata carry-forward (with multi-parent
-   disagreement refusal and explicit unset) on `kinora store --parents`.
+   `schema` kind and auto-provisioned `schemas` root (hidden in `kinora render`
+   like `commits`), two-pass schema loading, make storing unchanged content a
+   no-op (so consumer startup schema checks are idempotent), and add parent
+   metadata carry-forward (with multi-parent disagreement refusal and explicit
+   unset) on `kinora store --parents`.
 4. **Phase 4 — Incremental and persisted index (only when measured)**: Add
    per-root incremental rebuilds and fingerprint-keyed persistence under
    `~/.cache/kinora/<shorthash>-<name>/` once cold-start measurements justify it
    (e.g. common CLI commands exceeding ~200 ms, or Kura at 100k+).
-
-## Open Questions
-
-1. **Cross-identity `parents` for write-once state records in `store_kino`**:
-   State records are distinct write-once kinos that chain by naming the
-   previous latest record as parent. In `kinora` today, `store_kino` rejects
-   non-empty `parents` when `id` is omitted (`StoreKinoError::ParentsWithoutId`),
-   requiring callers to pass an explicit `--id` (detach) or else use a declared
-   metadata ref key (e.g. `kudo::prev`) instead of `Event::parents`. Phase 1
-   needs to settle whether write-once state chains use `Event::parents` (by
-   allowing birth-with-parents in `store_kino`) or a declared metadata ref key.
-2. **Rendering visibility of the `schemas` root**: Like `commits` (which
-   `kinora render` currently skips by hardcoded name), Phase 3 should decide
-   whether `kinora render` hides `schemas` or renders schema kinos as
-   reference pages.
