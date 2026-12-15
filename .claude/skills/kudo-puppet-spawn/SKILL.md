@@ -1,22 +1,39 @@
 ---
 name: kudo-puppet-spawn
-description: Spawn a remote puppet session from a node's `puppet` choice recipe, read its six-digit code from `job_screen`, connect as a controller, and record the job so `/kudo-puppet-release` tears it down cleanly. Use on "/kudo-puppet-spawn <variant> <cwd> [node]" or "spawn a puppet".
+description: Spawn a remote puppet session from a node's `puppet` choice recipe, pair as a controller in one step, and record the job so `/kudo-puppet-release` tears it down cleanly. Use on "/kudo-puppet-spawn <variant> <cwd> [node]" or "spawn a puppet".
 ---
 
-# kudo-puppet-spawn — start and drive a remote puppet session
+# kudo-puppet-spawn — start and connect a remote puppet in one step
 
-Starts a puppet session on a node using its `puppet` choice recipe (`puppets.styx`),
-pairs with it as a `/kudo-puppet-drive` controller, and records its job id and node
-on the peer state so `/kudo-puppet-release` kills the job (and any `zellij-puppet`
-session) when done.
+Executes the whole spawn-and-pair flow in **one step** — preflight rules, start
+the job, wait for registration, connect as a `/kudo-puppet-drive` controller,
+record the job, and report `<target id> code <code>, connected`. Do not make YJ
+poll, sleep, or run `enable`/`hook`/`state` by hand.
 
-## 1. Resolve node, variant, and cwd
+## Rules (read before calling any job tool)
 
-- **`node`**: if omitted, call `nodes`. If exactly one node offers the `puppets-0`
-  (`choice-recipes`) connector, use it; otherwise ask YJ which node to spawn on.
-- **`variant` and `cwd`**: if either is missing or unknown, call `recipes(node)` to
-  show the `puppet` choice recipe's listed `variants` and `cwds`, and ask YJ to
-  choose from them. Never guess or pass free text.
+- **NEVER call `job_wait` on a puppet job**: a puppet is an interactive session
+  that stays alive until released; `job_wait` will just hang until timeout.
+- **NEVER call `job_tail` on a puppet job**: TUI scrollback is noisy terminal
+  output; use `job_screen` only (current 120x40 frame).
+- **Ownership**: the spawned job belongs to **this driver's workspace** (the
+  shim's caller `cwd`), so only this driver (or the kudo console) can `job_kill`
+  it.
+
+## 1. Resolve node, variant, cwd, and check rules BEFORE starting
+
+1. **`node`**: if omitted, call `nodes`. If exactly one node offers `puppets-0`
+   (`choice-recipes`), use it; otherwise ask YJ which node to spawn on.
+2. Call **`recipes(node)`** and **`job_rules(node)`** before calling `job_start`:
+   - If `variant` or `cwd` is missing or not in the `puppet` choice recipe's
+     listed `variants` / `cwds`, show the listed choices and ask YJ to pick
+     (never guess or pass free text).
+   - Expand the chosen `variant` to its exact argv from `recipes(node)` and
+     check whether `job_rules(node)` has a matching `allow` rule (seed or
+     standing) for that exact argv (and no `deny` rule).
+   - If **no `allow` rule matches**, tell YJ plainly:
+     `this will need your approval in the console` before/when starting so a
+     `PendingApproval` job never sits unexplained.
 
 ## 2. Start the choice recipe
 
@@ -30,14 +47,12 @@ job_start {
 }
 ```
 
-- Keep the returned `<job-id>`.
+- Keep `<job-id>`.
 - If the reply says the job is waiting for the author's verdict (`PendingApproval`)
-  or was denied (`Denied`), show the reply to YJ and stop — no rule allows that
-  variant's argv on `<node>`.
-- **Ownership note**: the spawned job belongs to **this driver's workspace** (the
-  shim's caller `cwd`), so only this driver (or the kudo console) can `job_kill` it.
+  or was denied (`Denied`), report the job id and reply to YJ (reminding them to
+  approve in the console if pending) and stop.
 
-## 3. Wait for the six-digit code and session id
+## 3. Wait for `puppet on.` and the live session id
 
 1. Poll `job_screen(node="<node>", id="<job-id>")` every few seconds, up to ~90s,
    for the line:
@@ -46,37 +61,36 @@ job_start {
    puppet on. id: <raw-id>  code: <code>
    ```
 
-   The harness may run a few setup commands before printing that line. If the job
-   exits early or hits a blocking prompt on screen, show the screen to YJ, run
-   `job_kill(node="<node>", id="<job-id>")` if it is still running, and stop.
+   Do not use `job_wait` or `job_tail`. If the job exits early or hits a
+   blocking prompt on screen, show the screen to YJ, run
+   `job_kill(node="<node>", id="<job-id>")` if still running, and stop.
 
-2. Call `session_list` and locate the live entry matching `<raw-id>`. Use the
-   **exact session id as `session_list` shows it** — when `<node>` is behind a
-   peer hub, `session_list` carries the peer prefix (e.g. `edger::<raw-id>` or
+2. Call `session_list` and find the live entry matching `<raw-id>`. Always use
+   the **exact session id as `session_list` shows it** — when `<node>` is behind
+   a peer hub, `session_list` carries the peer prefix (e.g. `edger::<raw-id>` or
    `hub::<raw-id>`), and a bare id fails with `UnknownSession`.
 
-## 4. Connect as controller and record the job
+## 4. Connect as controller and record `target <-> job <-> node`
 
-Follow the same controller connect steps as `/kudo-puppet-drive`, recording the
-spawned job on the peer entry:
+Perform all of these automatically (never ask YJ to run them):
 
 1. Check `kudo-shim puppet status`:
-   - `puppet off`: run `kudo-shim puppet enable --role drive` (keep the printed
-     `id` and `nonce`) and arm the wake for this session's harness (read from
-     `session_list`: Claude Code runs `kudo-shim puppet hook`; agy arms the
-     background `kudo-shim wait-message` waiter at the end of every turn).
+   - `puppet off`: run `kudo-shim puppet enable --role drive` (keep `id` and
+     `nonce`) and arm the wake for this session's harness (Claude Code:
+     `kudo-shim puppet hook`; agy: arm background `kudo-shim wait-message` at the
+     end of every turn).
    - `role=drive`: reuse the existing `nonce`; do **not** run `enable` again.
    - `role=target`: this session is a target, not a controller; tell YJ and stop.
 
-2. Record the target, its six-digit code, initial sequence `0`, and the spawned job
-   and node:
+2. Record the target, code, initial seq `0`, and the spawned job + node so
+   `/kudo-puppet-release` kills the exact right job:
 
    ```
    kudo-shim puppet state --target <session-id> --code <code> --seq 0 --job <job-id> --node <node>
    ```
 
-   `job=` and `node=` are stored on that peer's record in puppet state and
-   preserved across `--seq` updates until `/kudo-puppet-release` removes the peer.
+   `job=` and `node=` persist on that peer's record across `--seq` updates until
+   `/kudo-puppet-release` removes the peer.
 
 3. On the first connect only, drain old mail once (`session_messages`) and drop it.
 
@@ -91,8 +105,11 @@ spawned job on the peer entry:
    ```
 
 5. Arm the wake (agy: start the background waiter unless one is running) and end
-   the turn.
+   the turn. When `PUPPET OK` arrives, report:
 
-Once `PUPPET OK` arrives, drive the target normally as in `/kudo-puppet-drive`.
-When finished, end it with `/kudo-puppet-release <session-id>` so the recorded job
-is killed cleanly.
+   ```
+   <session-id> code <code>, connected
+   ```
+
+Drive it normally as in `/kudo-puppet-drive`, and end it cleanly with
+`/kudo-puppet-release <session-id>`.

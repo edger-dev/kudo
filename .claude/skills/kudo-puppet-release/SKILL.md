@@ -31,21 +31,8 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    On that wake, continue with step 3. If no BYE arrives after a turn, say
    so and continue.
 
-3. If the target's `peer=` line recorded a spawned `job=<job-id>` and
-   `node=<node>`, kill that job now and confirm it ended:
-
-   - Call `job_kill(node="<node>", id="<job-id>")`.
-   - Confirm it reached a terminal state with `job_tail(node="<node>",
-     id="<job-id>")` (retry once after a few seconds if still stopping; report
-     to YJ if it did not end).
-   - Why: `PUPPET QUIT` alone only leaves puppet mode and leaves the spawned
-     agent process — and for `z*` variants, its zellij session — running.
-     `job_kill` stops the job and triggers the `zellij-puppet` wrapper's trap
-     to delete its zellij session.
-   - If no `job=` was recorded (a puppet YJ started manually), skip this step:
-     release behaves exactly as before.
-
-4. Release that target's state:
+3. Release that target's state (remembering any `job=` and `node=` read in
+   step 1):
 
    ```
    kudo-shim puppet release --target <target>
@@ -56,12 +43,27 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    - When the last target is released, it prints `puppet off. id=…` and clears
      puppet mode so the waiter exits.
 
+4. If the target's `peer=` line recorded a spawned `job=<job-id>` and
+   `node=<node>`, kill that job now and confirm it ended:
+
+   - Call `job_kill(node="<node>", id="<job-id>")`.
+   - Confirm it reached a terminal state with `job_list(node="<node>")` (or
+     `job_tail(node="<node>", id="<job-id>")`; retry once after a few seconds if
+     still stopping, and report to YJ if it did not end).
+   - Why: `PUPPET QUIT` alone only leaves puppet mode and leaves the spawned
+     agent process — and for `z*` variants, its zellij session — running.
+     `job_kill` stops the job and triggers the `zellij-puppet` wrapper's trap
+     to delete its zellij session.
+   - If no `job=` was recorded (a puppet YJ started manually), skip this step:
+     release behaves exactly as before.
+
 5. Tell YJ `released <target>` (and whether its spawned job ended; plus
    `still driving <others>`, or `drive off.` when none remain).
 
 If a `PUPPET BYE` arrives without this skill being used, that target left on
-its own: tell YJ, kill its recorded `job=`/`node=` if one is present, run
-`kudo-shim puppet release --target <target>` (or `kudo-shim puppet disable`
-if it was not recorded), and stop forwarding prompts to it. If YJ wants to
-stop driving **all** targets at once, send `QUIT` to each one, `job_kill` any
-target with a recorded `job=`/`node=`, and run `kudo-shim puppet disable`.
+its own: tell YJ, note any recorded `job=`/`node=` from `kudo-shim puppet
+status`, run `kudo-shim puppet release --target <target>` (or `kudo-shim puppet
+disable` if it was not recorded), `job_kill` the recorded job if present, and
+stop forwarding prompts to it. If YJ wants to stop driving **all** targets at
+once, note any recorded `job=`/`node=` pairs, send `QUIT` to each target, run
+`kudo-shim puppet disable`, and `job_kill` each recorded job.
