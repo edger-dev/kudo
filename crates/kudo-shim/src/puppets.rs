@@ -1,0 +1,124 @@
+//! Talking to a node's choice-recipes connector (`puppets-0`).
+
+use std::collections::BTreeMap;
+
+use hub_protocol::routing::RoutedCall;
+use serde::{Deserialize, Serialize};
+
+use crate::error::ShimError;
+use crate::hub::HubClient;
+use crate::route::{RouteFailure, Target};
+
+/// The connector id a node conventionally offers choice recipes under.
+pub const DEFAULT_PUPPETS_CONNECTOR: &str = "puppets-0";
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceRecipeSummary {
+    pub name: String,
+    pub about: String,
+    pub human_view: String,
+    pub variants: BTreeMap<String, Vec<String>>,
+    pub cwds: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChoiceRecipesReply {
+    pub recipes: Vec<ChoiceRecipeSummary>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StartChoiceRequest {
+    pub name: String,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub caller_cwd: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StartChoiceReply {
+    pub id: String,
+}
+
+async fn route(
+    hub: &HubClient,
+    target: Target,
+    connector: &str,
+    method: &str,
+    payload: Vec<u8>,
+) -> Result<Vec<u8>, ShimError> {
+    let reply = hub
+        .route(
+            target,
+            RoutedCall {
+                connector: connector.to_string(),
+                method: method.to_string(),
+                payload,
+            },
+        )
+        .await?;
+    Ok(reply.payload)
+}
+
+/// List a node's choice recipes (`puppets.styx`). Returns empty on older nodes
+/// that do not offer the `puppets-0` connector.
+pub async fn list_best_effort(
+    hub: &HubClient,
+    target: Target,
+    connector: &str,
+) -> Result<ChoiceRecipesReply, ShimError> {
+    match route(hub, target, connector, "list", b"{}".to_vec()).await {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| ShimError::Hub(format!("could not decode choice recipes reply: {e}"))),
+        Err(ShimError::Route {
+            side: RouteFailure::Node,
+            detail,
+            ..
+        }) if detail == "UnknownConnector" => Ok(ChoiceRecipesReply::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Start one choice recipe on the node (gated through the node's exact-argv rules).
+pub async fn start(
+    hub: &HubClient,
+    target: Target,
+    connector: &str,
+    request: &StartChoiceRequest,
+) -> Result<StartChoiceReply, ShimError> {
+    let payload = serde_json::to_vec(request)
+        .map_err(|e| ShimError::Hub(format!("could not encode choice start request: {e}")))?;
+    let bytes = route(hub, target, connector, "start", payload).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ShimError::Hub(format!("could not decode choice start reply: {e}")))
+}
+
+/// Render choice recipes for `recipes` output.
+pub fn render_choice_recipes(reply: &ChoiceRecipesReply) -> String {
+    reply
+        .recipes
+        .iter()
+        .map(|r| {
+            let about = if r.about.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", r.about)
+            };
+            let mut lines = vec![format!(
+                "{}{about}  (choice recipe, {})",
+                r.name, r.human_view
+            )];
+            let variants: Vec<String> = r
+                .variants
+                .iter()
+                .map(|(k, argv)| format!("{k} = {}", argv.join(" ")))
+                .collect();
+            lines.push(format!("  variants: {}", variants.join(" | ")));
+            lines.push(format!("  cwds: {}", r.cwds.join(", ")));
+            lines.join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

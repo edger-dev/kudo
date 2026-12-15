@@ -23,10 +23,12 @@ pub mod files;
 pub mod governance;
 pub mod intake;
 pub mod job;
+pub mod puppets;
 pub mod rules;
 pub mod worker;
 
 pub use job::JobConnector;
+pub use puppets::PuppetsConnector;
 pub use rules::RulesConnector;
 
 /// The node's job registry: governed by `policy`, kept in `state` (with its

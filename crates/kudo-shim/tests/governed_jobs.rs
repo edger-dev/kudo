@@ -22,9 +22,11 @@ use node::Connectors;
 use node::reconnect::{Backoff, DialOutcome};
 
 use kudo_node::JobConnector;
+use kudo_node::puppets::{PUPPETS_CONNECTOR, PUPPETS_FILE, PuppetsConnector};
 use kudo_node::rules::{RULES_CONNECTOR, RulesConnector};
 use kudo_shim::hub::HubClient;
 use kudo_shim::jobs::{self, DEFAULT_JOB_CONNECTOR};
+use kudo_shim::puppets::{self, DEFAULT_PUPPETS_CONNECTOR, StartChoiceRequest};
 use kudo_shim::route::Target;
 use kudo_shim::rules::{self, DEFAULT_RULES_CONNECTOR, RuleRow};
 use kudo_shim::worker_tools;
@@ -66,6 +68,10 @@ async fn mesh() -> (String, Arc<JobRegistry>) {
         "alpha",
         None,
     )));
+    connectors.register(Box::new(PuppetsConnector::new(
+        PUPPETS_CONNECTOR,
+        registry.clone(),
+    )));
     let connectors = Arc::new(connectors);
 
     let cfg = node::NodeConfig::new(
@@ -80,6 +86,10 @@ async fn mesh() -> (String, Arc<JobRegistry>) {
             Connector {
                 id: RULES_CONNECTOR.to_string(),
                 kind: ConnectorKind::Other("job-rules".into()),
+            },
+            Connector {
+                id: PUPPETS_CONNECTOR.to_string(),
+                kind: ConnectorKind::Other("choice-recipes".into()),
             },
         ],
         "test".to_string(),
@@ -504,4 +514,108 @@ async fn a_named_recipe_start_reports_pending_and_denied_truthfully() {
         !matches!(allowed.status, JobStatus::Denied { .. }),
         "seeded recipe must not be denied"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
+    let (addr, registry) = mesh().await;
+    let client = connected(&addr).await;
+
+    std::fs::write(
+        registry.dir().join(PUPPETS_FILE),
+        r#"recipes (
+  {
+    name puppet
+    about "spawn a yolo puppet"
+    human_view @Terminal
+    variants {
+      seeded (echo seeded)
+      unseeded (echo needs-verdict)
+      barred (echo barred)
+    }
+    cwds ("/tmp")
+  }
+)
+"#,
+    )
+    .expect("write puppets.styx");
+
+    let listed = puppets::list_best_effort(&client, alpha(), DEFAULT_PUPPETS_CONNECTOR)
+        .await
+        .expect("list choice recipes");
+    assert_eq!(listed.recipes.len(), 1);
+    let rendered = puppets::render_choice_recipes(&listed);
+    assert!(rendered.contains("puppet") && rendered.contains("seeded = echo seeded"));
+    assert!(rendered.contains("cwds: /tmp"));
+
+    // Unlisted variant and cwd are refused and name allowed values.
+    let bad_variant = puppets::start(
+        &client,
+        alpha(),
+        DEFAULT_PUPPETS_CONNECTOR,
+        &StartChoiceRequest {
+            name: "puppet".into(),
+            variant: Some("free-text".into()),
+            cwd: Some("/tmp".into()),
+            caller_cwd: "/tmp".into(),
+        },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(bad_variant.contains("unknown variant") && bad_variant.contains("seeded"));
+
+    let bad_cwd = puppets::start(
+        &client,
+        alpha(),
+        DEFAULT_PUPPETS_CONNECTOR,
+        &StartChoiceRequest {
+            name: "puppet".into(),
+            variant: Some("seeded".into()),
+            cwd: Some("/etc".into()),
+            caller_cwd: "/tmp".into(),
+        },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(bad_cwd.contains("not in its allowed list") && bad_cwd.contains("/tmp"));
+
+    // Unseeded variant parks in PendingApproval; denied variant becomes Denied.
+    let pending_reply = puppets::start(
+        &client,
+        alpha(),
+        DEFAULT_PUPPETS_CONNECTOR,
+        &StartChoiceRequest {
+            name: "puppet".into(),
+            variant: Some("unseeded".into()),
+            cwd: Some("/tmp".into()),
+            caller_cwd: "/tmp".into(),
+        },
+    )
+    .await
+    .expect("unseeded choice");
+    let pending = jobs::probe_started(&client, alpha(), DEFAULT_JOB_CONNECTOR, pending_reply.id)
+        .await
+        .expect("probe pending");
+    assert!(pending.waiting);
+    assert_eq!(pending.status, JobStatus::PendingApproval);
+
+    let denied_reply = puppets::start(
+        &client,
+        alpha(),
+        DEFAULT_PUPPETS_CONNECTOR,
+        &StartChoiceRequest {
+            name: "puppet".into(),
+            variant: Some("barred".into()),
+            cwd: Some("/tmp".into()),
+            caller_cwd: "/tmp".into(),
+        },
+    )
+    .await
+    .expect("barred choice");
+    let denied = jobs::probe_started(&client, alpha(), DEFAULT_JOB_CONNECTOR, denied_reply.id)
+        .await
+        .expect("probe denied");
+    assert!(matches!(denied.status, JobStatus::Denied { .. }));
 }

@@ -28,6 +28,7 @@ pub mod mesh;
 pub mod panes;
 mod process;
 pub mod puppet;
+pub mod puppets;
 pub mod route;
 pub mod rules;
 pub mod server;

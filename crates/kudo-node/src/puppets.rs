@@ -1,0 +1,624 @@
+//! Choice recipes: node-owned recipes whose harness variant and working
+//! directory are chosen from fixed lists in `<MOCO_DIR>/puppets.styx`.
+//!
+//! Re-read on every list/start so editing the file needs no daemon restart or
+//! flake switch. Every start expands to a concrete `(argv, cwd)` and goes
+//! through the normal governed `JobRegistry::start` gate (never vouched):
+//! exact-argv rules apply to the expanded argv, while `cwd` choices add no
+//! rules.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, NodeError};
+use moco_job::lens::HumanView;
+use moco_job::{JobRegistry, JobRequest, Scope};
+use node::connector::Connector;
+use serde::{Deserialize, Serialize};
+
+/// The connector id a node offers choice recipes under.
+pub const PUPPETS_CONNECTOR: &str = "puppets-0";
+
+/// The Styx file inside `<MOCO_DIR>` declaring choice recipes.
+pub const PUPPETS_FILE: &str = "puppets.styx";
+
+/// One choice recipe parsed from `puppets.styx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceRecipe {
+    pub name: String,
+    pub about: String,
+    pub human_view: HumanView,
+    pub variants: BTreeMap<String, Vec<String>>,
+    pub cwds: Vec<String>,
+}
+
+/// Wire summary of one choice recipe, for `recipes`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceRecipeSummary {
+    pub name: String,
+    pub about: String,
+    pub human_view: String,
+    pub variants: BTreeMap<String, Vec<String>>,
+    pub cwds: Vec<String>,
+}
+
+/// Wire reply for `puppets-0` `list`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChoiceRecipesReply {
+    pub recipes: Vec<ChoiceRecipeSummary>,
+}
+
+/// Wire request for `puppets-0` `start`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StartChoiceRequest {
+    pub name: String,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub caller_cwd: String,
+}
+
+/// Wire reply for `puppets-0` `start`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StartChoiceReply {
+    pub id: String,
+}
+
+impl ChoiceRecipe {
+    fn summary(&self) -> ChoiceRecipeSummary {
+        ChoiceRecipeSummary {
+            name: self.name.clone(),
+            about: self.about.clone(),
+            human_view: match self.human_view {
+                HumanView::Terminal => "terminal".to_owned(),
+                HumanView::Logs => "logs".to_owned(),
+            },
+            variants: self.variants.clone(),
+            cwds: self.cwds.clone(),
+        }
+    }
+
+    /// Validate `(variant, cwd)` against the declared choices and return the
+    /// expanded `(argv, cwd)`. Never accepts free text.
+    pub fn expand(
+        &self,
+        variant: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<(Vec<String>, PathBuf), String> {
+        let allowed_variants: Vec<&str> = self.variants.keys().map(String::as_str).collect();
+        let chosen_variant = match variant.filter(|v| !v.is_empty()) {
+            Some(v) => v,
+            None => {
+                return Err(format!(
+                    "recipe '{}' requires a variant; allowed: {}",
+                    self.name,
+                    allowed_variants.join(", ")
+                ));
+            }
+        };
+        let Some(argv) = self.variants.get(chosen_variant) else {
+            return Err(format!(
+                "recipe '{}': unknown variant {:?}; allowed: {}",
+                self.name,
+                chosen_variant,
+                allowed_variants.join(", ")
+            ));
+        };
+
+        let chosen_cwd = match cwd.filter(|c| !c.is_empty()) {
+            Some(c) => c,
+            None => {
+                return Err(format!(
+                    "recipe '{}' requires a cwd; allowed: {}",
+                    self.name,
+                    self.cwds.join(", ")
+                ));
+            }
+        };
+        if !self.cwds.iter().any(|allowed| allowed == chosen_cwd) {
+            return Err(format!(
+                "recipe '{}': cwd {:?} is not in its allowed list: {}",
+                self.name,
+                chosen_cwd,
+                self.cwds.join(", ")
+            ));
+        }
+
+        Ok((argv.clone(), PathBuf::from(chosen_cwd)))
+    }
+}
+
+/// Load `<dir>/puppets.styx`. A missing file is empty; a broken file is an error.
+pub fn load_file(dir: &Path) -> Result<Vec<ChoiceRecipe>, String> {
+    let path = dir.join(PUPPETS_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    parse_styx(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Parse the `puppets.styx` subset:
+/// `recipes ( { name …, about …, human_view @Terminal|@Logs, variants { k (argv…) }, cwds (path…) } )`.
+pub fn parse_styx(input: &str) -> Result<Vec<ChoiceRecipe>, String> {
+    let tokens = tokenize(input)?;
+    let mut parser = Parser::new(&tokens);
+    let mut recipes = Vec::new();
+    let mut seen_names = BTreeSet::new();
+
+    while !parser.at_end() {
+        let key = parser.expect_atom("top-level key")?;
+        if key != "recipes" {
+            return Err(format!("unexpected top-level key {key:?}; expected `recipes`"));
+        }
+        parser.expect(Token::LParen, "`(` after `recipes`")?;
+        while !parser.eat(Token::RParen) {
+            if parser.at_end() {
+                return Err("unterminated `recipes (` list".to_owned());
+            }
+            let entry = parse_recipe(&mut parser)?;
+            if !seen_names.insert(entry.name.clone()) {
+                return Err(format!("duplicate recipe name {:?}", entry.name));
+            }
+            recipes.push(entry);
+        }
+    }
+    Ok(recipes)
+}
+
+fn parse_recipe(p: &mut Parser<'_>) -> Result<ChoiceRecipe, String> {
+    p.expect(Token::LBrace, "`{` starting recipe")?;
+    let mut name: Option<String> = None;
+    let mut about = String::new();
+    let mut human_view = HumanView::Logs;
+    let mut variants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cwds: Vec<String> = Vec::new();
+
+    while !p.eat(Token::RBrace) {
+        if p.at_end() {
+            return Err("unterminated `{` in recipe".to_owned());
+        }
+        let field = p.expect_atom("recipe field name")?;
+        match field.as_str() {
+            "name" => name = Some(p.expect_atom("recipe name")?),
+            "about" => about = p.expect_atom("recipe about")?,
+            "human_view" => {
+                let tag = p.expect_atom("human_view (@Terminal or @Logs)")?;
+                human_view = match tag.as_str() {
+                    "@Terminal" | "Terminal" | "terminal" => HumanView::Terminal,
+                    "@Logs" | "Logs" | "logs" => HumanView::Logs,
+                    other => {
+                        return Err(format!(
+                            "unknown human_view {other:?}; expected `@Terminal` or `@Logs`"
+                        ));
+                    }
+                };
+            }
+            "variants" => {
+                p.expect(Token::LBrace, "`{` after `variants`")?;
+                while !p.eat(Token::RBrace) {
+                    if p.at_end() {
+                        return Err("unterminated `variants {` block".to_owned());
+                    }
+                    let key = p.expect_atom("variant name")?;
+                    let argv = parse_string_list(p, "variant argv")?;
+                    if argv.is_empty() {
+                        return Err(format!("variant {key:?} has an empty argv"));
+                    }
+                    if variants.insert(key.clone(), argv).is_some() {
+                        return Err(format!("duplicate variant {key:?}"));
+                    }
+                }
+            }
+            "cwds" => {
+                cwds = parse_string_list(p, "cwds")?;
+            }
+            other => return Err(format!("unknown recipe field {other:?}")),
+        }
+    }
+
+    let name = name
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "recipe is missing `name`".to_owned())?;
+    if variants.is_empty() {
+        return Err(format!("recipe {name:?} must declare at least one variant"));
+    }
+    if cwds.is_empty() {
+        return Err(format!("recipe {name:?} must declare at least one cwd"));
+    }
+
+    Ok(ChoiceRecipe {
+        name,
+        about,
+        human_view,
+        variants,
+        cwds,
+    })
+}
+
+fn parse_string_list(p: &mut Parser<'_>, what: &str) -> Result<Vec<String>, String> {
+    p.expect(Token::LParen, &format!("`(` starting {what}"))?;
+    let mut items = Vec::new();
+    while !p.eat(Token::RParen) {
+        if p.at_end() {
+            return Err(format!("unterminated `(` in {what}"));
+        }
+        items.push(p.expect_atom(what)?);
+    }
+    Ok(items)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Atom(String),
+}
+
+fn tokenize(input: &str) -> Result<Vec<Token>, String> {
+    let mut tokens = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b',' {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' => {
+                tokens.push(Token::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(Token::RParen);
+                i += 1;
+            }
+            b'{' => {
+                tokens.push(Token::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                tokens.push(Token::RBrace);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let mut out = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    let ch = input[i..].chars().next().ok_or("unexpected EOF in string")?;
+                    i += ch.len_utf8();
+                    if ch == '"' {
+                        closed = true;
+                        break;
+                    }
+                    if ch == '\\' {
+                        let esc = input[i..]
+                            .chars()
+                            .next()
+                            .ok_or("unterminated escape in string")?;
+                        i += esc.len_utf8();
+                        match esc {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            other => return Err(format!("unknown string escape `\\{other}`")),
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err("unterminated quoted string".to_owned());
+                }
+                tokens.push(Token::Atom(out));
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'{' | b'}' | b',' | b'"') {
+                        break;
+                    }
+                    i += 1;
+                }
+                tokens.push(Token::Atom(input[start..i].to_owned()));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+struct Parser<'a> {
+    tokens: &'a [Token],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(tokens: &'a [Token]) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.tokens.len()
+    }
+
+    fn eat(&mut self, expected: Token) -> bool {
+        if self.tokens.get(self.pos) == Some(&expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, expected: Token, what: &str) -> Result<(), String> {
+        if self.eat(expected) {
+            Ok(())
+        } else {
+            Err(format!("expected {what}, got {:?}", self.tokens.get(self.pos)))
+        }
+    }
+
+    fn expect_atom(&mut self, what: &str) -> Result<String, String> {
+        match self.tokens.get(self.pos) {
+            Some(Token::Atom(s)) => {
+                self.pos += 1;
+                Ok(s.clone())
+            }
+            other => Err(format!("expected {what}, got {other:?}")),
+        }
+    }
+}
+
+/// Offers choice recipes (`<MOCO_DIR>/puppets.styx`) over the hub.
+pub struct PuppetsConnector {
+    id: String,
+    registry: Arc<JobRegistry>,
+}
+
+impl PuppetsConnector {
+    pub fn new(id: impl Into<String>, registry: Arc<JobRegistry>) -> Self {
+        Self {
+            id: id.into(),
+            registry,
+        }
+    }
+
+    /// List choice recipes currently declared in `<MOCO_DIR>/puppets.styx`.
+    pub fn list(&self) -> Result<ChoiceRecipesReply, String> {
+        let recipes = load_file(&self.registry.dir())?;
+        Ok(ChoiceRecipesReply {
+            recipes: recipes.iter().map(ChoiceRecipe::summary).collect(),
+        })
+    }
+
+    /// Validate choices, expand `(argv, cwd)`, and start through the normal
+    /// governed `JobRegistry::start` gate.
+    pub fn start(&self, req: StartChoiceRequest) -> Result<StartChoiceReply, String> {
+        let recipes = load_file(&self.registry.dir())?;
+        let Some(recipe) = recipes.iter().find(|r| r.name == req.name) else {
+            let names: Vec<&str> = recipes.iter().map(|r| r.name.as_str()).collect();
+            return Err(if names.is_empty() {
+                format!(
+                    "unknown choice recipe {:?} (no choice recipes declared in {})",
+                    req.name,
+                    self.registry.dir().join(PUPPETS_FILE).display()
+                )
+            } else {
+                format!(
+                    "unknown choice recipe {:?}; declared: {}",
+                    req.name,
+                    names.join(", ")
+                )
+            });
+        };
+        let (argv, cwd) = recipe.expand(req.variant.as_deref(), req.cwd.as_deref())?;
+        let scope = if req.caller_cwd.is_empty() {
+            Scope::resolve(&cwd)
+        } else {
+            Scope::resolve(Path::new(&req.caller_cwd))
+        };
+        let job = JobRequest::new(argv, cwd)
+            .with_human_view(recipe.human_view)
+            .in_scope(scope);
+        let id = self.registry.start(job).map_err(|e| e.to_string())?;
+        Ok(StartChoiceReply { id: id.0 })
+    }
+}
+
+impl Connector for PuppetsConnector {
+    fn descriptor(&self) -> ConnectorDescriptor {
+        ConnectorDescriptor {
+            id: self.id.clone(),
+            kind: ConnectorKind::Other("choice-recipes".to_owned()),
+        }
+    }
+
+    fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        match method {
+            "list" => {
+                let reply = self.list().map_err(NodeError::Rejected)?;
+                serde_json::to_vec(&reply)
+                    .map_err(|e| NodeError::Rejected(format!("cannot encode recipes reply: {e}")))
+            }
+            "start" => {
+                let req: StartChoiceRequest = serde_json::from_slice(payload)
+                    .map_err(|e| NodeError::Rejected(format!("invalid start request: {e}")))?;
+                let reply = self.start(req).map_err(NodeError::Rejected)?;
+                serde_json::to_vec(&reply)
+                    .map_err(|e| NodeError::Rejected(format!("cannot encode start reply: {e}")))
+            }
+            other => Err(NodeError::Rejected(format!(
+                "unknown choice-recipes method {other:?}"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+    use super::*;
+    use moco_job::{JobStatus, NodePolicy, RuleSet, SeedConfig};
+
+    const SAMPLE: &str = r#"
+// Puppet choice recipes
+recipes (
+  {
+    name puppet
+    about "spawn a yolo puppet session"
+    human_view @Terminal
+    variants {
+      deepseek (claude-deepseek --dangerously-skip-permissions /kudo-puppet-enter)
+      kimi (claude-kimi --dangerously-skip-permissions /kudo-puppet-enter)
+      codex (codex --dangerously-bypass-approvals-and-sandbox "$kudo-puppet-enter")
+    }
+    cwds (
+      "/tmp"
+      "/var/tmp"
+    )
+  }
+)
+"#;
+
+    #[test]
+    fn parses_choice_recipes_styx() {
+        let parsed = parse_styx(SAMPLE).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let r = &parsed[0];
+        assert_eq!(r.name, "puppet");
+        assert_eq!(r.about, "spawn a yolo puppet session");
+        assert_eq!(r.human_view, HumanView::Terminal);
+        assert_eq!(
+            r.variants["codex"],
+            vec![
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "$kudo-puppet-enter",
+            ]
+        );
+        assert_eq!(r.cwds, vec!["/tmp", "/var/tmp"]);
+    }
+
+    #[test]
+    fn expand_rejects_missing_or_unlisted_choices_and_names_allowed_values() {
+        let r = &parse_styx(SAMPLE).unwrap()[0];
+
+        let err = r.expand(None, Some("/tmp")).unwrap_err();
+        assert!(err.contains("deepseek") && err.contains("kimi") && err.contains("codex"), "{err}");
+
+        let err = r.expand(Some("bash -c evil"), Some("/tmp")).unwrap_err();
+        assert!(err.contains("unknown variant") && err.contains("deepseek"), "{err}");
+
+        let err = r.expand(Some("deepseek"), None).unwrap_err();
+        assert!(err.contains("/tmp") && err.contains("/var/tmp"), "{err}");
+
+        let err = r.expand(Some("deepseek"), Some("/etc")).unwrap_err();
+        assert!(err.contains("not in its allowed list") && err.contains("/tmp"), "{err}");
+
+        let (argv, cwd) = r.expand(Some("deepseek"), Some("/tmp")).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "claude-deepseek",
+                "--dangerously-skip-permissions",
+                "/kudo-puppet-enter"
+            ]
+        );
+        assert_eq!(cwd, PathBuf::from("/tmp"));
+    }
+
+    #[test]
+    fn missing_file_is_empty_and_malformed_file_is_rejected() {
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+        );
+        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone());
+        assert!(connector.list().unwrap().recipes.is_empty());
+
+        std::fs::write(registry.dir().join(PUPPETS_FILE), "recipes ( { bad").unwrap();
+        assert!(connector.list().is_err());
+    }
+
+    #[test]
+    fn choice_start_goes_through_exact_argv_gate_and_uses_terminal_view() {
+        let seed = RuleSet::from_seed(SeedConfig {
+            allow: vec![vec!["echo".into(), "seeded".into()]],
+            deny: vec![vec!["echo".into(), "barred".into()]],
+        });
+        let registry = Arc::new(JobRegistry::with_policy(NodePolicy::new(seed, "/")).unwrap());
+        std::fs::write(
+            registry.dir().join(PUPPETS_FILE),
+            r#"recipes (
+  {
+    name test-choice
+    about "test"
+    human_view @Terminal
+    variants {
+      ok (echo seeded)
+      pending (echo needs-verdict)
+      barred (echo barred)
+    }
+    cwds ("/tmp")
+  }
+)
+"#,
+        )
+        .unwrap();
+
+        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone());
+
+        let pending = connector
+            .start(StartChoiceRequest {
+                name: "test-choice".into(),
+                variant: Some("pending".into()),
+                cwd: Some("/tmp".into()),
+                caller_cwd: "/tmp".into(),
+            })
+            .unwrap();
+        let tail = registry.tail(&moco_job::JobId(pending.id), u64::MAX).unwrap();
+        assert_eq!(tail.status, JobStatus::PendingApproval);
+
+        let denied = connector
+            .start(StartChoiceRequest {
+                name: "test-choice".into(),
+                variant: Some("barred".into()),
+                cwd: Some("/tmp".into()),
+                caller_cwd: "/tmp".into(),
+            })
+            .unwrap();
+        let tail = registry.tail(&moco_job::JobId(denied.id), u64::MAX).unwrap();
+        assert!(matches!(tail.status, JobStatus::Denied { .. }));
+
+        let allowed = connector
+            .start(StartChoiceRequest {
+                name: "test-choice".into(),
+                variant: Some("ok".into()),
+                cwd: Some("/tmp".into()),
+                caller_cwd: "/tmp".into(),
+            })
+            .unwrap();
+        let tail = registry.tail(&moco_job::JobId(allowed.id), u64::MAX).unwrap();
+        assert!(!matches!(
+            tail.status,
+            JobStatus::PendingApproval | JobStatus::Denied { .. }
+        ));
+    }
+}

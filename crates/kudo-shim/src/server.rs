@@ -26,6 +26,7 @@ use serde::Deserialize;
 use crate::hub::HubClient;
 use crate::jobs::{self, DEFAULT_JOB_CONNECTOR};
 use crate::mesh::render_mesh;
+use crate::puppets::{self, DEFAULT_PUPPETS_CONNECTOR};
 use crate::route::Target;
 use crate::rules::{self, DEFAULT_RULES_CONNECTOR};
 use crate::worker_tools;
@@ -85,6 +86,14 @@ pub struct StartNamedArgs {
     /// list them with `recipes`. Omit for this workspace's manifest.
     #[serde(default)]
     pub node_recipe: bool,
+    /// For a node choice recipe (`puppets.styx`): the named variant to run
+    /// (must be one of the recipe's listed variants; never free text).
+    #[serde(default)]
+    pub variant: Option<String>,
+    /// For a node choice recipe (`puppets.styx`): the working directory to run
+    /// in (must be one of the recipe's listed cwds; never free text).
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 /// Restart a declared job.
@@ -1081,22 +1090,31 @@ impl ShimServer {
             Ok(hub) => hub,
             Err(no_hub) => return Ok(no_hub),
         };
-        reply(
-            jobs::recipes(
-                &hub,
-                target(&args.node, &args.link),
-                &connector_id(&args.connector),
-            )
-            .await
-            .map(|r| jobs::render_recipes(&r)),
-        )
+        let target = target(&args.node, &args.link);
+        let plain = jobs::recipes(&hub, target.clone(), &connector_id(&args.connector)).await;
+        let choices = puppets::list_best_effort(&hub, target, DEFAULT_PUPPETS_CONNECTOR).await;
+        reply(plain.and_then(|plain_reply| {
+            let choices_reply = choices?;
+            if plain_reply.recipes.is_empty() && choices_reply.recipes.is_empty() {
+                return Ok(jobs::render_recipes(&plain_reply));
+            }
+            let mut parts = Vec::new();
+            if !plain_reply.recipes.is_empty() {
+                parts.push(jobs::render_recipes(&plain_reply));
+            }
+            if !choices_reply.recipes.is_empty() {
+                parts.push(puppets::render_choice_recipes(&choices_reply));
+            }
+            Ok(parts.join("\n\n"))
+        }))
     }
 
     #[tool(
         name = "job_start",
         description = "Start a job this workspace declares in its manifest, by name — or, \
                        with node_recipe, one of the node's own recipes (see `recipes`), from \
-                       any host. Prefer this over job_start_adhoc: a declaration is \
+                       any host. For a choice recipe, pass `variant` and `cwd` from its listed \
+                       choices. Prefer this over job_start_adhoc: a declaration is \
                        reproducible, is reviewed in version control, and carries its own \
                        lifetime, restart policy and port. The manifest is re-read on every \
                        start, so an edit takes effect immediately. Either way the node's gate \
@@ -1110,26 +1128,60 @@ impl ShimServer {
             Ok(hub) => hub,
             Err(no_hub) => return Ok(no_hub),
         };
-        let started = jobs::start_named_gated(
-            &hub,
-            target(&args.node, &args.link),
-            &connector_id(&args.connector),
-            StartNamedRequest {
-                node_recipe: args.node_recipe,
-                name: args.name,
-                caller: jobs::session_caller(),
-            },
-        )
-        .await;
-        self.finish_gated_start(
-            &hub,
-            target(&args.node, &args.link),
-            &connector_id(&args.connector),
-            &args.node,
-            started,
-            String::new(),
-        )
-        .await
+        let has_choice_args = args.variant.is_some() || args.cwd.is_some();
+        if has_choice_args && !args.node_recipe {
+            return reply(Err(crate::error::ShimError::Hub(
+                "`variant` and `cwd` are only valid with `node_recipe: true`".to_owned(),
+            )));
+        }
+        let tgt = target(&args.node, &args.link);
+        let job_conn = connector_id(&args.connector);
+
+        let use_choice = if has_choice_args {
+            true
+        } else if args.node_recipe {
+            puppets::list_best_effort(&hub, tgt.clone(), DEFAULT_PUPPETS_CONNECTOR)
+                .await
+                .is_ok_and(|r| r.recipes.iter().any(|entry| entry.name == args.name))
+        } else {
+            false
+        };
+
+        let started = if use_choice {
+            let caller_cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            match puppets::start(
+                &hub,
+                tgt.clone(),
+                DEFAULT_PUPPETS_CONNECTOR,
+                &puppets::StartChoiceRequest {
+                    name: args.name,
+                    variant: args.variant,
+                    cwd: args.cwd,
+                    caller_cwd,
+                },
+            )
+            .await
+            {
+                Ok(r) => jobs::probe_started(&hub, tgt.clone(), &job_conn, r.id).await,
+                Err(e) => Err(e),
+            }
+        } else {
+            jobs::start_named_gated(
+                &hub,
+                tgt.clone(),
+                &job_conn,
+                StartNamedRequest {
+                    node_recipe: args.node_recipe,
+                    name: args.name,
+                    caller: jobs::session_caller(),
+                },
+            )
+            .await
+        };
+        self.finish_gated_start(&hub, tgt, &job_conn, &args.node, started, String::new())
+            .await
     }
 
     #[tool(

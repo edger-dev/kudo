@@ -83,6 +83,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             id: rules_id.clone(),
             kind: ConnectorKind::Other("job-rules".into()),
         },
+        ConnectorDescriptor {
+            id: kudo_node::puppets::PUPPETS_CONNECTOR.to_string(),
+            kind: ConnectorKind::Other("choice-recipes".into()),
+        },
         files.descriptor(),
     ];
     if intake.is_some() {
@@ -188,6 +192,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         registry.clone(),
         node.clone(),
         seed_path,
+    )));
+    connectors.register(Box::new(kudo_node::puppets::PuppetsConnector::new(
+        kudo_node::puppets::PUPPETS_CONNECTOR,
+        registry.clone(),
     )));
     // Worker panes: composed by this node, beside which kudo-shim is installed.
     let shim = std::env::current_exe()
