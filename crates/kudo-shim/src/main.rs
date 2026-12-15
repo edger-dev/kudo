@@ -43,8 +43,8 @@ usage:
                                  with it (a Stop hook's asyncRewake)
   kudo-shim puppet <enable|disable|status|state|release> [--session <id>]
                                  enter, leave or inspect puppet mode
-  kudo-shim puppet state --target <id> [--code <code>] [--seq <n>]
-                                 record a driven target's code and prompt seq
+  kudo-shim puppet state --target <id> [--code <code>] [--seq <n>] [--job <id>] [--node <node>]
+                                 record a driven target's code, prompt seq, and optional spawned job
   kudo-shim puppet release [--target <id>] [--session <id>]
                                  release one target; disable when none remain
   kudo-shim puppet hook [--session <id>] [--settings <file>] [--remove]
@@ -600,12 +600,19 @@ async fn run_puppet(args: &[String]) -> i32 {
                 println!("started_seq={}", state.started_seq);
                 println!("nonce={}", state.nonce.as_deref().unwrap_or(""));
                 for peer in &state.peers {
-                    println!(
+                    let mut line = format!(
                         "peer={} code={} seq={}",
                         peer.id,
                         peer.code.as_deref().unwrap_or(""),
                         peer.seq
                     );
+                    if let Some(job) = &peer.job {
+                        line.push_str(&format!(" job={job}"));
+                    }
+                    if let Some(node) = &peer.node {
+                        line.push_str(&format!(" node={node}"));
+                    }
+                    println!("{line}");
                 }
                 0
             }
@@ -658,6 +665,22 @@ async fn run_puppet(args: &[String]) -> i32 {
                 }
                 None => None,
             };
+            let mut job = None;
+            if args.iter().any(|arg| arg == "--job") {
+                let Some(value) = arg_value(args, "--job").filter(|v| !v.trim().is_empty()) else {
+                    eprintln!("--job needs a job id");
+                    return 2;
+                };
+                job = Some(value.to_owned());
+            }
+            let mut node = None;
+            if args.iter().any(|arg| arg == "--node") {
+                let Some(value) = arg_value(args, "--node").filter(|v| !v.trim().is_empty()) else {
+                    eprintln!("--node needs a node name");
+                    return 2;
+                };
+                node = Some(value.to_owned());
+            }
             if args.iter().any(|arg| arg == "--target") {
                 let Some(target) = arg_value(args, "--target").filter(|id| !id.trim().is_empty())
                 else {
@@ -666,6 +689,9 @@ async fn run_puppet(args: &[String]) -> i32 {
                 };
                 if state.role == Some(kudo_shim::puppet::Role::Drive) {
                     state.record_peer(target, code, seq);
+                    if job.is_some() || node.is_some() {
+                        state.set_peer_spawn(target, job, node);
+                    }
                 } else {
                     state.target = Some(target.to_owned());
                     if let Some(code) = code {

@@ -53,14 +53,16 @@ impl Role {
     }
 }
 
-/// One target a controller drives: its session id, pass code, and last sent
-/// prompt number.
+/// One target a controller drives: its session id, pass code, last sent
+/// prompt number, and optional spawned job id + node.
 // implements: ed27586339a56999472940bf08ae8e202b6bcdee1f1af9eeb2ad9e3db72abb9c
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub id: String,
     pub code: Option<String>,
     pub seq: u64,
+    pub job: Option<String>,
+    pub node: Option<String>,
 }
 
 /// The state one session keeps while in puppet mode.
@@ -117,10 +119,19 @@ impl State {
                 (code.or(fallback), seq.unwrap_or(0))
             }
         };
+        let (job, node) = match existing {
+            Some(index) => (
+                self.peers[index].job.clone(),
+                self.peers[index].node.clone(),
+            ),
+            None => (None, None),
+        };
         let peer = Peer {
             id: id.to_owned(),
             code: code.clone(),
             seq,
+            job,
+            node,
         };
         if let Some(index) = existing {
             self.peers[index] = peer;
@@ -130,6 +141,18 @@ impl State {
         self.target = Some(id.to_owned());
         self.code = code;
         self.seq = seq;
+    }
+
+    /// Record the spawned job id and/or node for an already-recorded target.
+    pub fn set_peer_spawn(&mut self, id: &str, job: Option<String>, node: Option<String>) {
+        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
+            if let Some(job) = job {
+                peer.job = Some(job);
+            }
+            if let Some(node) = node {
+                peer.node = Some(node);
+            }
+        }
     }
 
     /// Remove one target and re-mirror the last remaining one, or clear the
@@ -217,11 +240,15 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
                 else {
                     continue;
                 };
+                let job = fields.next();
+                let node = fields.next();
                 if !id.is_empty() && fields.next().is_none() {
                     state.peers.push(Peer {
                         id: id.to_owned(),
                         code: (!code.is_empty()).then(|| code.to_owned()),
                         seq: seq.parse().unwrap_or(0),
+                        job: job.filter(|s| !s.is_empty()).map(str::to_owned),
+                        node: node.filter(|s| !s.is_empty()).map(str::to_owned),
                     });
                 }
             }
@@ -239,6 +266,8 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
             id,
             code: state.code.clone(),
             seq: state.seq,
+            job: None,
+            node: None,
         });
     }
     Some(state)
@@ -274,12 +303,23 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
         one_line(state.nonce.as_deref().unwrap_or(""))
     );
     for peer in &state.peers {
-        text.push_str(&format!(
-            "peer={}\t{}\t{}\n",
-            one_line(&peer.id),
-            one_line(peer.code.as_deref().unwrap_or("")),
-            peer.seq
-        ));
+        if peer.job.is_some() || peer.node.is_some() {
+            text.push_str(&format!(
+                "peer={}\t{}\t{}\t{}\t{}\n",
+                one_line(&peer.id),
+                one_line(peer.code.as_deref().unwrap_or("")),
+                peer.seq,
+                one_line(peer.job.as_deref().unwrap_or("")),
+                one_line(peer.node.as_deref().unwrap_or(""))
+            ));
+        } else {
+            text.push_str(&format!(
+                "peer={}\t{}\t{}\n",
+                one_line(&peer.id),
+                one_line(peer.code.as_deref().unwrap_or("")),
+                peer.seq
+            ));
+        }
     }
     let tmp = dir.join(format!(
         ".{}.{}.tmp",

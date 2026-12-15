@@ -1307,3 +1307,100 @@ fn wait_message_help_prints_usage_without_blocking() {
         "expected usage on stdout, got: {stdout:?}"
     );
 }
+
+#[test]
+fn puppet_state_records_and_preserves_spawned_job_and_node_per_peer() {
+    let store = store();
+    enable(&store, "driver", "drive", None);
+
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "driver",
+            "--target",
+            "edger::t1",
+            "--code",
+            "111111",
+            "--seq",
+            "0",
+            "--job",
+            "1797-1-1",
+            "--node",
+            "yolo",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    // Advancing seq without --job/--node preserves them; a second unspawned peer has neither.
+    assert!(
+        shim(
+            &store,
+            &[
+                "puppet",
+                "state",
+                "--session",
+                "driver",
+                "--target",
+                "edger::t1",
+                "--seq",
+                "1",
+            ],
+        )
+        .status
+        .success()
+    );
+    assert!(
+        shim(
+            &store,
+            &[
+                "puppet",
+                "state",
+                "--session",
+                "driver",
+                "--target",
+                "edger::t2",
+                "--code",
+                "222222",
+                "--seq",
+                "0",
+            ],
+        )
+        .status
+        .success()
+    );
+
+    let status = shim(&store, &["puppet", "status", "--session", "driver"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        text.contains("peer=edger::t1 code=111111 seq=1 job=1797-1-1 node=yolo"),
+        "expected job and node on spawned peer: {text}"
+    );
+    assert!(
+        text.contains("peer=edger::t2 code=222222 seq=0\n"),
+        "unspawned peer must keep original format: {text}"
+    );
+
+    // Releasing t1 drops its job/node and leaves t2 intact.
+    assert!(
+        shim(
+            &store,
+            &[
+                "puppet",
+                "release",
+                "--session",
+                "driver",
+                "--target",
+                "edger::t1",
+            ],
+        )
+        .status
+        .success()
+    );
+    let status = shim(&store, &["puppet", "status", "--session", "driver"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(!text.contains("edger::t1"), "{text}");
+    assert!(text.contains("peer=edger::t2 code=222222 seq=0"), "{text}");
+}
