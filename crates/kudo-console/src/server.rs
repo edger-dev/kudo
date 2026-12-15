@@ -521,26 +521,16 @@ fn follow_events() {
     });
 }
 
-/// Follow one subscription until it ends; whether it was ever live.
+/// Follow one authenticated subscription until it ends; whether it was ever live.
 async fn follow_once(addr: &str) -> bool {
-    use hub_protocol::HubEvent;
-    use hub_protocol::service::ConsumerApiClient;
-    let Ok(socket) = tokio::net::TcpStream::connect(addr).await else {
+    let Ok(client) = kudo_shim::HubClient::dial_consumer(addr).await else {
         return false;
     };
-    let Ok(connection) = vox::initiator_on(vox::transport::tcp::StreamLink::tcp(socket))
-        .establish_connection()
-        .await
-    else {
-        return false;
-    };
-    let Ok(consumer): Result<ConsumerApiClient, _> = connection.open_lane().await else {
-        return false;
-    };
-    let (tx, mut rx) = vox::channel::<HubEvent>();
-    let subscription = tokio::spawn(async move {
-        let _ = consumer.subscribe_events("kudo/".to_owned(), tx).await;
-    });
+    follow_client(&client).await
+}
+
+async fn follow_client(client: &kudo_shim::HubClient) -> bool {
+    let (mut rx, subscription) = client.subscribe_events("kudo/".to_owned()).await;
     // The hub's first event says the subscription is live.
     let live = matches!(
         tokio::time::timeout(Duration::from_secs(5), rx.recv()).await,
@@ -612,4 +602,139 @@ pub(crate) async fn start_implementation(note_id: String, node: String) -> Resul
     let at = now();
     bump();
     crate::intake::apply_implementation(&store, &note, &node, at)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use hub::ServedHub;
+
+    use super::{follow_client, follow_once};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follow_once_closes_connections_when_hub_refuses_unauthenticated() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address").to_string();
+        let live = Arc::new(AtomicUsize::new(0));
+        let counting = live.clone();
+        let _accept = tokio::spawn(async move {
+            let hub = ServedHub::new().with_auth_token("secret");
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let live = counting.clone();
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    let _ = hub::serve::serve_connection_with(
+                        hub,
+                        vox::transport::tcp::StreamLink::tcp(socket),
+                        move |handle| {
+                            live.fetch_add(1, Ordering::SeqCst);
+                            tokio::spawn(async move {
+                                handle.closed().await;
+                                live.fetch_sub(1, Ordering::SeqCst);
+                            });
+                        },
+                    )
+                    .await;
+                });
+            }
+        });
+
+        for _ in 0..4 {
+            assert!(
+                !follow_once(&addr).await,
+                "unauthenticated follow_once must not report live"
+            );
+        }
+        for _ in 0..100 {
+            if live.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "follow_once leaked connections"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn follow_client_authenticates_receives_events_and_closes_on_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address").to_string();
+        let live = Arc::new(AtomicUsize::new(0));
+        let counting = live.clone();
+        let hub = ServedHub::new().with_auth_token("secret");
+        let hub_for_server = hub.clone();
+        let _accept = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let live = counting.clone();
+                let hub = hub_for_server.clone();
+                tokio::spawn(async move {
+                    let _ = hub::serve::serve_connection_with(
+                        hub,
+                        vox::transport::tcp::StreamLink::tcp(socket),
+                        move |handle| {
+                            live.fetch_add(1, Ordering::SeqCst);
+                            tokio::spawn(async move {
+                                handle.closed().await;
+                                live.fetch_sub(1, Ordering::SeqCst);
+                            });
+                        },
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let before = super::VERSION.load(Ordering::Relaxed);
+        let client = kudo_shim::HubClient::dial_consumer_with_token(&addr, "secret")
+            .await
+            .expect("authenticated dial");
+        let follower = tokio::spawn(async move { follow_client(&client).await });
+
+        // Wait until the authenticated connection is live, then publish an event
+        // and confirm the console version bumps.
+        let mut bumped = false;
+        for _ in 0..50 {
+            let _ = hub
+                .publish(hub_protocol::HubEvent {
+                    topic: "kudo/test".to_owned(),
+                    payload: Vec::new(),
+                })
+                .await;
+            if super::VERSION.load(Ordering::Relaxed) > before {
+                bumped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(bumped, "authenticated follow_client should bump VERSION on kudo/ event");
+
+        // Cancelling the follower drops HubClient and closes its socket.
+        follower.abort();
+        let _ = follower.await;
+        for _ in 0..100 {
+            if live.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(live.load(Ordering::SeqCst), 0, "dropped follower leaked connection");
+    }
 }

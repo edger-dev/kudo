@@ -30,6 +30,7 @@ js-sys = "0.3"
 
 [dev-dependencies]
 dioxus-ssr = "=0.7.4"
+hub = { workspace = true }
 kudo-context = { path = "../kudo-context" }
 kudo-worker = { path = "../kudo-worker" }
 

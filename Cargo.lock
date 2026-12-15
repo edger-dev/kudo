@@ -4165,6 +4165,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "gloo-timers",
+ "hub",
  "hub-protocol",
  "jiff",
  "js-sys",

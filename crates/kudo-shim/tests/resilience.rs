@@ -142,6 +142,57 @@ async fn dropped_hub_clients_close_their_connections() {
     assert_eq!(live.load(Ordering::SeqCst), 0, "connections leaked");
 }
 
+/// A dial that fails during lane setup/authentication still closes its socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_auth_dial_closes_its_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("address").to_string();
+    let live = Arc::new(AtomicUsize::new(0));
+    let counting = live.clone();
+    let _accept = tokio::spawn(async move {
+        let hub = ServedHub::new().with_auth_token("secret");
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let live = counting.clone();
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                let _ = hub::serve::serve_connection_with(
+                    hub,
+                    vox::transport::tcp::StreamLink::tcp(socket),
+                    move |handle| {
+                        live.fetch_add(1, Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            handle.closed().await;
+                            live.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    },
+                )
+                .await;
+            });
+        }
+    });
+
+    for _ in 0..4 {
+        let err = HubClient::dial_with_token(&addr, "wrong").await;
+        assert!(err.is_err(), "wrong token must be refused");
+    }
+    for _ in 0..100 {
+        if live.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        live.load(Ordering::SeqCst),
+        0,
+        "failed auth dials leaked connections"
+    );
+}
+
 /// **A hub restart is not a session restart.** The shim re-dials and keeps
 /// working, without the agent having to notice or restart anything.
 #[tokio::test(flavor = "multi_thread")]

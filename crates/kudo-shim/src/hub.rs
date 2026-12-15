@@ -155,6 +155,26 @@ async fn dial_lane(
             detail: e.to_string(),
         })?
     };
+    match open_authenticated_lane(&connection, addr, token, session, signing_key).await {
+        Ok((client, diagnostics)) => Ok(ClientLane {
+            connection,
+            client,
+            diagnostics,
+        }),
+        Err(error) => {
+            let _ = connection.shutdown();
+            Err(error)
+        }
+    }
+}
+
+async fn open_authenticated_lane(
+    connection: &vox::ConnectionHandle,
+    addr: &str,
+    token: Option<String>,
+    session: Option<&SessionEndpoint>,
+    signing_key: Option<Arc<SigningKey>>,
+) -> Result<(ConsumerApiClient, Option<DiagnosticsApiClient>), ShimError> {
     let client: ConsumerApiClient =
         connection
             .open_lane()
@@ -259,11 +279,7 @@ async fn dial_lane(
                 })?;
         }
     }
-    Ok(ClientLane {
-        connection,
-        client,
-        diagnostics,
-    })
+    Ok((client, diagnostics))
 }
 
 /// Open a WebSocket Vox connection, including optional Cloudflare Access credentials.
@@ -394,6 +410,11 @@ impl HubClient {
             None,
         )
         .await
+    }
+
+    /// Dial as a consumer with an explicit auth token.
+    pub async fn dial_consumer_with_token(addr: &str, token: &str) -> Result<Self, ShimError> {
+        Self::dial_with_endpoint(addr, Some(token.to_owned()), None, None, None).await
     }
 
     /// Dial a short-lived session with explicit identity and credentials, so a
@@ -633,6 +654,21 @@ impl HubClient {
             }
             Err(error) => Err(ShimError::Hub(format!("{error:?}"))),
         }
+    }
+
+    /// Subscribe to hub events matching `prefix` on this authenticated consumer
+    /// lane, returning the event stream and the task driving the subscription
+    /// RPC (which the caller should abort when done).
+    pub async fn subscribe_events(
+        &self,
+        prefix: String,
+    ) -> (vox::Rx<hub_protocol::HubEvent>, tokio::task::JoinHandle<()>) {
+        let lane = self.lane().await;
+        let (tx, rx) = vox::channel::<hub_protocol::HubEvent>();
+        let task = tokio::spawn(async move {
+            let _ = lane.client.subscribe_events(prefix, tx).await;
+        });
+        (rx, task)
     }
 
     /// Drain this registered session's local mailbox.
