@@ -135,6 +135,14 @@ pub struct TailArgs {
     /// Resume from this byte offset; use the `next_offset` from the previous
     /// read to get only what is new. Omit to read from the beginning.
     pub offset: Option<u64>,
+    /// Maximum rendered output bytes to return (default 4096, keeping the tail).
+    /// Pass `0` for uncapped output.
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    /// Preserve ANSI/terminal escape sequences verbatim (default `false`:
+    /// stripped so TUI scrollback stays readable).
+    #[serde(default)]
+    pub raw: bool,
 }
 
 /// Wait for a job to end.
@@ -1479,7 +1487,15 @@ impl ShimServer {
                 )
                 .await;
         }
-        reply(tailed.map(|r| format!("{}{cite}", jobs::render_tail(&r))))
+        let opts = jobs::TailRenderOptions {
+            max_bytes: match args.max_bytes {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => Some(jobs::DEFAULT_TAIL_MAX_BYTES),
+            },
+            raw: args.raw,
+        };
+        reply(tailed.map(|r| format!("{}{cite}", jobs::render_tail_with(&r, opts))))
     }
 
     #[tool(

@@ -492,7 +492,102 @@ pub fn render_jobs(reply: &ListReply) -> String {
 ///
 /// The bytes are shown lossily **at this last step only** — the engine carried
 /// them verbatim, and this is the point where they become something to read.
+/// Default byte cap for `job_tail` replies so TUI scrollback cannot flood a caller.
+pub const DEFAULT_TAIL_MAX_BYTES: usize = 4096;
+
+/// Display options for [`render_tail_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailRenderOptions {
+    /// Keep at most the last `n` bytes of rendered output; `None` is uncapped.
+    pub max_bytes: Option<usize>,
+    /// When `true`, preserve ANSI/terminal escape sequences verbatim.
+    pub raw: bool,
+}
+
+impl Default for TailRenderOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: Some(DEFAULT_TAIL_MAX_BYTES),
+            raw: false,
+        }
+    }
+}
+
+/// Strip ANSI/VT terminal escape sequences (CSI, OSC, 2-byte ESC) and
+/// non-printable C0 controls (keeping `\n` and `\t`).
+pub fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: ESC [ <params/intermediates> <final 0x40..=0x7E>
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL or ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // 2-byte escape sequence
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'\n' || b == b'\t' {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b < 0x20 || b == 0x7f {
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next();
+        if let Some(ch) = ch {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Render a tail reply with default safety caps (ANSI stripped, last 4 KiB).
 pub fn render_tail(reply: &TailReply) -> String {
+    render_tail_with(reply, TailRenderOptions::default())
+}
+
+/// Render a tail reply with explicit cap and raw-escape options, always
+/// preserving `reply.next_offset` verbatim.
+pub fn render_tail_with(reply: &TailReply, opts: TailRenderOptions) -> String {
     // A gap is surfaced, never swallowed. Scrollback is bounded, so a reader
     // that fell behind has genuinely lost output — and one that is told can go
     // and look at the machine view instead, while one that is not will simply
@@ -506,12 +601,35 @@ pub fn render_tail(reply: &TailReply) -> String {
     } else {
         String::new()
     };
+    let decoded = String::from_utf8_lossy(&reply.bytes);
+    let cleaned = if opts.raw {
+        decoded.into_owned()
+    } else {
+        strip_ansi(&decoded)
+    };
+    let (trunc_note, body) = match opts.max_bytes {
+        Some(limit) if limit > 0 && cleaned.len() > limit => {
+            let mut start = cleaned.len() - limit;
+            while start < cleaned.len() && !cleaned.is_char_boundary(start) {
+                start += 1;
+            }
+            let slice = &cleaned[start..];
+            (
+                format!(
+                    "\n(output capped to last {} of {} bytes — pass max_bytes: 0 for uncapped or raw: true for raw escapes)",
+                    slice.len(),
+                    cleaned.len()
+                ),
+                slice,
+            )
+        }
+        _ => (String::new(), cleaned.as_str()),
+    };
     format!(
-        "status: {:?}{}\nnext_offset: {}{gap}\n---\n{}",
+        "status: {:?}{}\nnext_offset: {}{gap}{trunc_note}\n---\n{body}",
         reply.status,
         end_note(&reply.status),
         reply.next_offset,
-        String::from_utf8_lossy(&reply.bytes)
     )
 }
 
@@ -695,4 +813,61 @@ pub fn verdict_word(verdict: moco_job::Verdict) -> String {
         Verdict::Vouched => "vouched",
     }
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tail_reply(bytes: Vec<u8>, next_offset: u64) -> TailReply {
+        TailReply {
+            status: moco_job::JobStatus::Running,
+            bytes,
+            next_offset,
+            skipped: 0,
+        }
+    }
+
+    #[test]
+    fn render_tail_strips_ansi_by_default_and_preserves_when_raw() {
+        let input = b"\x1b[31mred\x1b[0m \x1b]0;title\x07ok\r\n".to_vec();
+        let reply = tail_reply(input, 999);
+
+        let default = render_tail(&reply);
+        assert!(default.contains("next_offset: 999"), "{default}");
+        assert!(default.ends_with("\n---\nred ok\n"), "{default:?}");
+
+        let raw = render_tail_with(
+            &reply,
+            TailRenderOptions {
+                max_bytes: None,
+                raw: true,
+            },
+        );
+        assert!(raw.contains("\x1b[31mred\x1b[0m"), "{raw:?}");
+        assert!(raw.contains("next_offset: 999"), "{raw:?}");
+    }
+
+    #[test]
+    fn render_tail_caps_to_last_4k_by_default_and_keeps_next_offset() {
+        let mut payload = vec![b'a'; 6000];
+        payload.extend_from_slice(b"TAIL_MARKER");
+        let reply = tail_reply(payload, 12345);
+
+        let capped = render_tail(&reply);
+        assert!(capped.contains("next_offset: 12345"), "{capped}");
+        assert!(capped.contains("output capped to last 4096"), "{capped}");
+        assert!(capped.ends_with("TAIL_MARKER"), "{capped}");
+
+        let uncapped = render_tail_with(
+            &reply,
+            TailRenderOptions {
+                max_bytes: None,
+                raw: false,
+            },
+        );
+        assert!(!uncapped.contains("output capped"), "{uncapped}");
+        assert!(uncapped.contains(&"a".repeat(6000)));
+        assert!(uncapped.ends_with("TAIL_MARKER"));
+    }
 }
