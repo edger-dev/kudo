@@ -525,6 +525,32 @@ pub struct Started {
     pub status: moco_job::JobStatus,
 }
 
+/// Inspect a newly-started job to see whether it is waiting for a verdict or
+/// already terminal.
+pub async fn probe_started(
+    hub: &HubClient,
+    target: Target,
+    connector: &str,
+    id: String,
+) -> Result<Started, ShimError> {
+    let status = tail(
+        hub,
+        target,
+        connector,
+        TailRequest {
+            id: id.clone(),
+            offset: u64::MAX,
+        },
+    )
+    .await?
+    .status;
+    Ok(Started {
+        id,
+        waiting: status == moco_job::JobStatus::PendingApproval,
+        status,
+    })
+}
+
 /// Start a job on a governed node, and say whether it waits for the author's
 /// verdict (no rule allowed its exact argv) rather than running.
 // implements: kudo:daf63591a53811da5e761c847a528776758b90ee07fc55f8c16ce14789be1f44
@@ -535,22 +561,19 @@ pub async fn start_gated(
     request: StartRequest,
 ) -> Result<Started, ShimError> {
     let started = start(hub, target.clone(), connector, request).await?;
-    let status = tail(
-        hub,
-        target,
-        connector,
-        TailRequest {
-            id: started.id.clone(),
-            offset: u64::MAX,
-        },
-    )
-    .await?
-    .status;
-    Ok(Started {
-        id: started.id,
-        waiting: status == moco_job::JobStatus::PendingApproval,
-        status,
-    })
+    probe_started(hub, target, connector, started.id).await
+}
+
+/// Start a declared job or node recipe on a governed node, and say whether it
+/// waits for the author's verdict or was denied rather than running.
+pub async fn start_named_gated(
+    hub: &HubClient,
+    target: Target,
+    connector: &str,
+    request: StartNamedRequest,
+) -> Result<Started, ShimError> {
+    let started = start_named(hub, target.clone(), connector, request).await?;
+    probe_started(hub, target, connector, started.id).await
 }
 
 /// The jobs on a node waiting for a verdict, oldest first.

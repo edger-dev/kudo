@@ -16,7 +16,7 @@ use hub::{HubListener, ServedHub};
 use hub_protocol::identity::{LinkLabel, NodeId};
 use hub_protocol::{Connector, ConnectorKind};
 use kudo_context::{ContextStore, TraceEvent};
-use moco_job::wire::{DecideRequest, StartRequest, WireCaller, WireVerdict};
+use moco_job::wire::{DecideRequest, StartNamedRequest, StartRequest, WireCaller, WireVerdict};
 use moco_job::{JobRegistry, JobStatus, NodePolicy, RuleSet, SeedConfig, Verdict};
 use node::Connectors;
 use node::reconnect::{Backoff, DialOutcome};
@@ -434,5 +434,74 @@ fn job_output_is_kept_as_plain_text() {
     assert!(
         text.starts_with("[4096 earlier bytes were dropped by the node]"),
         "{text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_recipe_start_reports_pending_and_denied_truthfully() {
+    let (addr, registry) = mesh().await;
+    let client = connected(&addr).await;
+
+    std::fs::write(
+        registry.dir().join(moco_job::MANIFEST_FILE),
+        r#"proc (
+  {name allowed, argv (echo seeded), cwd "/tmp"}
+  {name unseeded, argv (echo needs-verdict), cwd "/tmp"}
+  {name barred, argv (echo barred), cwd "/tmp"}
+)
+"#,
+    )
+    .expect("write node manifest");
+
+    let pending = jobs::start_named_gated(
+        &client,
+        alpha(),
+        DEFAULT_JOB_CONNECTOR,
+        StartNamedRequest {
+            node_recipe: true,
+            name: "unseeded".into(),
+            caller: WireCaller::Session { cwd: "/tmp".into() },
+        },
+    )
+    .await
+    .expect("unseeded recipe");
+    assert!(pending.waiting, "unseeded recipe must report waiting");
+    assert_eq!(pending.status, JobStatus::PendingApproval);
+
+    let denied = jobs::start_named_gated(
+        &client,
+        alpha(),
+        DEFAULT_JOB_CONNECTOR,
+        StartNamedRequest {
+            node_recipe: true,
+            name: "barred".into(),
+            caller: WireCaller::Session { cwd: "/tmp".into() },
+        },
+    )
+    .await
+    .expect("barred recipe");
+    assert!(!denied.waiting);
+    assert!(
+        matches!(denied.status, JobStatus::Denied { .. }),
+        "barred recipe must report Denied, got {:?}",
+        denied.status
+    );
+
+    let allowed = jobs::start_named_gated(
+        &client,
+        alpha(),
+        DEFAULT_JOB_CONNECTOR,
+        StartNamedRequest {
+            node_recipe: true,
+            name: "allowed".into(),
+            caller: WireCaller::Session { cwd: "/tmp".into() },
+        },
+    )
+    .await
+    .expect("allowed recipe");
+    assert!(!allowed.waiting, "seeded recipe must not report waiting");
+    assert!(
+        !matches!(allowed.status, JobStatus::Denied { .. }),
+        "seeded recipe must not be denied"
     );
 }

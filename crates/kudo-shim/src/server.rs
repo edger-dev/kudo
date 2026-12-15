@@ -1110,20 +1110,26 @@ impl ShimServer {
             Ok(hub) => hub,
             Err(no_hub) => return Ok(no_hub),
         };
-        reply(
-            jobs::start_named(
-                &hub,
-                target(&args.node, &args.link),
-                &connector_id(&args.connector),
-                StartNamedRequest {
-                    node_recipe: args.node_recipe,
-                    name: args.name,
-                    caller: jobs::session_caller(),
-                },
-            )
-            .await
-            .map(|r| format!("started job {}", r.id)),
+        let started = jobs::start_named_gated(
+            &hub,
+            target(&args.node, &args.link),
+            &connector_id(&args.connector),
+            StartNamedRequest {
+                node_recipe: args.node_recipe,
+                name: args.name,
+                caller: jobs::session_caller(),
+            },
         )
+        .await;
+        self.finish_gated_start(
+            &hub,
+            target(&args.node, &args.link),
+            &connector_id(&args.connector),
+            &args.node,
+            started,
+            String::new(),
+        )
+        .await
     }
 
     #[tool(
@@ -1273,13 +1279,33 @@ impl ShimServer {
                 Err(e) => eprintln!("kudo: could not trace job {}: {e}", s.id),
             }
         }
+        self.finish_gated_start(
+            &hub,
+            target(&args.node, &args.link),
+            &connector_id(&args.connector),
+            &args.node,
+            started,
+            cite,
+        )
+        .await
+    }
+
+    async fn finish_gated_start(
+        &self,
+        hub: &HubClient,
+        target: Target,
+        connector: &str,
+        node: &str,
+        started: Result<jobs::Started, crate::error::ShimError>,
+        cite: String,
+    ) -> Result<CallToolResult, ErrorData> {
         // Refused at the start (a deny rule), or done already: say how it
         // ended and under which authority, not that it started.
         let ended = match &started {
             Ok(s) if s.status.is_terminal() => jobs::wait_for(
-                &hub,
-                target(&args.node, &args.link),
-                &connector_id(&args.connector),
+                hub,
+                target.clone(),
+                connector,
                 &s.id,
                 std::time::Duration::ZERO,
                 std::time::Duration::ZERO,
@@ -1292,14 +1318,7 @@ impl ShimServer {
         let mut cite_end = String::new();
         if let (Ok(s), Some(end)) = (&started, &ended) {
             cite_end = self
-                .trace_end(
-                    &hub,
-                    target(&args.node, &args.link),
-                    &connector_id(&args.connector),
-                    &args.node,
-                    &s.id,
-                    end,
-                )
+                .trace_end(hub, target, connector, node, &s.id, end)
                 .await;
         }
         reply(started.map(|s| {
@@ -1313,11 +1332,11 @@ impl ShimServer {
                 )
             } else if s.waiting {
                 format!(
-                    "job {} is waiting for the author's verdict on node {}{cite}: no rule \
+                    "job {} is waiting for the author's verdict on node {node}{cite}: no rule \
                      allows this exact argv there. job_wait it — it runs once approved, or \
                      comes back denied (an unanswered request is denied after the node's \
                      timeout, 30 minutes by default).",
-                    s.id, args.node
+                    s.id
                 )
             } else {
                 format!("started job {}{cite}", s.id)
