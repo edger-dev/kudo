@@ -1449,3 +1449,113 @@ fn notify_suppresses_idle_waiting_after_reply_is_recorded() {
         None
     );
 }
+
+#[test]
+fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let store = store();
+    let bin_dir = store.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let log_file = store.join("zellij.log");
+    let fake_zellij = bin_dir.join("zellij");
+    std::fs::write(
+        &fake_zellij,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit ${{FAKE_ZELLIJ_EXIT:-0}}\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_zellij).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_zellij, perms).unwrap();
+
+    let session = "edger::f9ffe14ea69538d4";
+    enable(&store, session, "target", Some("123456"));
+
+    // Without ZELLIJ env: fake zellij must NOT be called.
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::5da9edfc-fc26",
+            "--seq",
+            "0",
+        ])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("PATH", &bin_dir)
+        .env_remove("ZELLIJ")
+        .env_remove("ZELLIJ_SESSION_NAME")
+        .env_remove("KUDO_PUPPET_LABEL")
+        .env_remove("KUDO_PUPPET_DIR")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !log_file.exists(),
+        "zellij must not be called when ZELLIJ env is absent"
+    );
+
+    // With ZELLIJ + puppet.* + KUDO_PUPPET_LABEL/DIR: renames session.
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::5da9edfc-fc26",
+            "--seq",
+            "0",
+        ])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("PATH", &bin_dir)
+        .env("ZELLIJ", "0")
+        .env("ZELLIJ_SESSION_NAME", "puppet.claude-deepseek.kudo.ab12")
+        .env("KUDO_PUPPET_LABEL", "claude-deepseek")
+        .env("KUDO_PUPPET_DIR", "kudo")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    // Re-pair with a new controller while zellij fails: still exits 0 and logs to stderr.
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::11223344-9999",
+            "--seq",
+            "0",
+        ])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("PATH", &bin_dir)
+        .env("ZELLIJ", "0")
+        .env("ZELLIJ_SESSION_NAME", "puppet.claude-deepseek.kudo.ab12")
+        .env("KUDO_PUPPET_LABEL", "claude-deepseek")
+        .env("KUDO_PUPPET_DIR", "kudo")
+        .env("FAKE_ZELLIJ_EXIT", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "zellij failure must not fail state: {out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("zellij rename-session"),
+        "expected stderr warning on zellij failure"
+    );
+
+    let logged = std::fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "action rename-session puppet.5da9edfc.f9ffe14e.claude-deepseek.kudo",
+            "action rename-session puppet.11223344.f9ffe14e.claude-deepseek.kudo",
+        ]
+    );
+}

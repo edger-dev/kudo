@@ -626,6 +626,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                 eprintln!("puppet off. id={session}");
                 return 1;
             };
+            let mut recorded_controller = None;
             if args.iter().any(|arg| arg == "--controller") {
                 let Some(value) = arg_value(args, "--controller") else {
                     eprintln!("--controller needs a session id");
@@ -635,6 +636,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                     state.started_seq = 0;
                 }
                 state.controller = Some(value.to_owned());
+                recorded_controller = Some(value.to_owned());
             }
             let mut seq = None;
             if args.iter().any(|arg| arg == "--seq") {
@@ -710,7 +712,14 @@ async fn run_puppet(args: &[String]) -> i32 {
                 }
             }
             match kudo_shim::puppet::save(&parent, &session, &state) {
-                Ok(()) => 0,
+                Ok(()) => {
+                    if state.role == Some(kudo_shim::puppet::Role::Target)
+                        && let Some(controller) = recorded_controller.as_deref()
+                    {
+                        kudo_shim::puppet::rename_zellij_session_best_effort(controller, &session);
+                    }
+                    0
+                }
                 Err(error) => {
                     eprintln!("cannot write puppet state: {error}");
                     1

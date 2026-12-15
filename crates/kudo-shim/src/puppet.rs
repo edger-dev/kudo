@@ -1106,3 +1106,176 @@ fn drop_puppet_hooks(root: &mut Value) -> std::io::Result<usize> {
     }
     Ok(removed)
 }
+
+/// Maximum zellij session name length (keeps socket paths under Unix limits).
+pub const ZELLIJ_NAME_MAX: usize = 60;
+
+fn sanitize_zellij_part(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn short_id_part(id: &str) -> String {
+    let bare = id.rsplit_once("::").map_or(id, |(_, rest)| rest);
+    sanitize_zellij_part(bare).chars().take(8).collect()
+}
+
+/// Compute the target zellij session name when a target puppet pairs with
+/// `controller`. Returns `None` when not inside a `puppet.*` zellij session,
+/// when `KUDO_PUPPET_LABEL` is unset, or when the name is already unchanged.
+pub fn zellij_session_name(
+    controller: &str,
+    self_id: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    env("ZELLIJ").filter(|v| !v.is_empty())?;
+    let current = env("ZELLIJ_SESSION_NAME")?;
+    if !current.starts_with("puppet.") {
+        return None;
+    }
+    let label = env("KUDO_PUPPET_LABEL").filter(|v| !v.is_empty())?;
+    let label = sanitize_zellij_part(&label);
+    let driver8 = short_id_part(controller);
+    let self8 = short_id_part(self_id);
+    if driver8.is_empty() || self8.is_empty() {
+        return None;
+    }
+    let dir = env("KUDO_PUPPET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|v| sanitize_zellij_part(&v));
+    let mut name = match dir {
+        Some(dir) => format!("puppet.{driver8}.{self8}.{label}.{dir}"),
+        None => format!("puppet.{driver8}.{self8}.{label}"),
+    };
+    if name.len() > ZELLIJ_NAME_MAX {
+        name.truncate(ZELLIJ_NAME_MAX);
+    }
+    if name == current {
+        return None;
+    }
+    Some(name)
+}
+
+/// Best-effort rename of the enclosing `puppet.*` zellij session when a target
+/// records its controller. Never fails the caller; logs one line to stderr on
+/// error.
+pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
+    let Some(name) = zellij_session_name(controller, self_id, |k| std::env::var(k).ok()) else {
+        return;
+    };
+    match std::process::Command::new("zellij")
+        .args(["action", "rename-session", &name])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            eprintln!("kudo-shim puppet state: zellij rename-session exited with {status}");
+        }
+        Err(error) => {
+            eprintln!("kudo-shim puppet state: zellij rename-session failed: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+    use super::*;
+
+    fn env_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    #[test]
+    fn zellij_name_strips_peer_prefixes_sanitizes_and_caps_at_60() {
+        let name = zellij_session_name(
+            "hub::5da9edfc-fc26-46fb-8108-415d2bad62dc",
+            "edger::f9ffe14ea69538d482c32a5d05d87727",
+            env_from(&[
+                ("ZELLIJ", "0"),
+                ("ZELLIJ_SESSION_NAME", "puppet.claude-deepseek.kudo.1a2b"),
+                ("KUDO_PUPPET_LABEL", "claude/deepseek.v4"),
+                ("KUDO_PUPPET_DIR", "my repo.1"),
+            ]),
+        );
+        assert_eq!(
+            name.as_deref(),
+            Some("puppet.5da9edfc.f9ffe14e.claude-deepseek-v4.my-repo-1")
+        );
+
+        let long_name = zellij_session_name(
+            "5da9edfc-1111",
+            "f9ffe14e-2222",
+            env_from(&[
+                ("ZELLIJ", "0"),
+                ("ZELLIJ_SESSION_NAME", "puppet.initial"),
+                ("KUDO_PUPPET_LABEL", "very-long-harness-variant-name"),
+                ("KUDO_PUPPET_DIR", "very-long-workspace-directory-name"),
+            ]),
+        )
+        .expect("should produce a capped name");
+        assert_eq!(long_name.len(), ZELLIJ_NAME_MAX);
+        assert!(long_name.starts_with("puppet.5da9edfc.f9ffe14e."));
+    }
+
+    #[test]
+    fn zellij_name_skips_when_env_missing_non_puppet_or_unchanged() {
+        assert_eq!(
+            zellij_session_name(
+                "driver1234",
+                "self1234",
+                env_from(&[
+                    ("ZELLIJ_SESSION_NAME", "puppet.x"),
+                    ("KUDO_PUPPET_LABEL", "claude"),
+                ]),
+            ),
+            None
+        );
+        assert_eq!(
+            zellij_session_name(
+                "driver1234",
+                "self1234",
+                env_from(&[
+                    ("ZELLIJ", "0"),
+                    ("ZELLIJ_SESSION_NAME", "main"),
+                    ("KUDO_PUPPET_LABEL", "claude"),
+                ]),
+            ),
+            None
+        );
+        assert_eq!(
+            zellij_session_name(
+                "driver1234",
+                "self1234",
+                env_from(&[("ZELLIJ", "0"), ("ZELLIJ_SESSION_NAME", "puppet.x")]),
+            ),
+            None
+        );
+        assert_eq!(
+            zellij_session_name(
+                "driver1234",
+                "self1234",
+                env_from(&[
+                    ("ZELLIJ", "0"),
+                    ("ZELLIJ_SESSION_NAME", "puppet.driver12.self1234.claude.kudo"),
+                    ("KUDO_PUPPET_LABEL", "claude"),
+                    ("KUDO_PUPPET_DIR", "kudo"),
+                ]),
+            ),
+            None
+        );
+    }
+}
