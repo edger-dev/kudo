@@ -149,3 +149,65 @@ pub fn render_combined_recipes(
         }
     }
 }
+
+/// Start a `node_recipe`: takes the choice path only when `variant` or `cwd` is
+/// supplied (zero extra round-trips for plain recipes). If a plain recipe start
+/// fails and the name is a declared choice recipe, returns an error listing the
+/// required `variant` and `cwd` choices.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_node_recipe(
+    hub: &HubClient,
+    target: Target,
+    job_connector: &str,
+    puppets_connector: &str,
+    name: String,
+    variant: Option<String>,
+    cwd: Option<String>,
+    caller: moco_job::wire::WireCaller,
+    caller_cwd: String,
+) -> Result<crate::jobs::Started, ShimError> {
+    if variant.is_some() || cwd.is_some() {
+        let reply = start(
+            hub,
+            target.clone(),
+            puppets_connector,
+            &StartChoiceRequest {
+                name,
+                variant,
+                cwd,
+                caller_cwd,
+            },
+        )
+        .await?;
+        return crate::jobs::probe_started(hub, target, job_connector, reply.id).await;
+    }
+
+    match crate::jobs::start_named_gated(
+        hub,
+        target.clone(),
+        job_connector,
+        moco_job::wire::StartNamedRequest {
+            node_recipe: true,
+            name: name.clone(),
+            caller,
+        },
+    )
+    .await
+    {
+        Ok(started) => Ok(started),
+        Err(orig) => {
+            if let Ok(choices) = list_best_effort(hub, target, puppets_connector).await
+                && let Some(recipe) = choices.recipes.iter().find(|r| r.name == name)
+            {
+                let variants: Vec<&str> = recipe.variants.keys().map(String::as_str).collect();
+                return Err(ShimError::Hub(format!(
+                    "recipe '{name}' is a choice recipe and requires `variant` and `cwd`; \
+                     allowed variants: {}; allowed cwds: {}",
+                    variants.join(", "),
+                    recipe.cwds.join(", ")
+                )));
+            }
+            Err(orig)
+        }
+    }
+}

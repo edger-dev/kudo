@@ -652,3 +652,50 @@ async fn malformed_puppets_styx_still_lists_plain_recipes_with_warning() {
         "warning line must be appended: {rendered}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_node_recipe_start_of_choice_recipe_explains_required_variant_and_cwd() {
+    let (addr, registry) = mesh().await;
+    let client = connected(&addr).await;
+
+    std::fs::write(
+        registry.dir().join(PUPPETS_FILE),
+        r#"recipes (
+  {
+    name puppet
+    about "spawn a yolo puppet"
+    human_view @Terminal
+    variants {
+      deepseek (echo seeded)
+      kimi (echo needs-verdict)
+    }
+    cwds ("/tmp" "/var/tmp")
+  }
+)
+"#,
+    )
+    .expect("write puppets.styx");
+
+    let err = puppets::start_node_recipe(
+        &client,
+        alpha(),
+        DEFAULT_JOB_CONNECTOR,
+        DEFAULT_PUPPETS_CONNECTOR,
+        "puppet".into(),
+        None,
+        None,
+        WireCaller::Session { cwd: "/tmp".into() },
+        "/tmp".into(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("requires `variant` and `cwd`")
+            && err.contains("deepseek")
+            && err.contains("kimi")
+            && err.contains("/tmp")
+            && err.contains("/var/tmp"),
+        "{err}"
+    );
+}

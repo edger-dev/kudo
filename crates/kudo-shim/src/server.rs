@@ -1126,43 +1126,29 @@ impl ShimServer {
         let tgt = target(&args.node, &args.link);
         let job_conn = connector_id(&args.connector);
 
-        let use_choice = if has_choice_args {
-            true
-        } else if args.node_recipe {
-            puppets::list_best_effort(&hub, tgt.clone(), DEFAULT_PUPPETS_CONNECTOR)
-                .await
-                .is_ok_and(|r| r.recipes.iter().any(|entry| entry.name == args.name))
-        } else {
-            false
-        };
-
-        let started = if use_choice {
+        let started = if args.node_recipe {
             let caller_cwd = std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            match puppets::start(
+            puppets::start_node_recipe(
                 &hub,
                 tgt.clone(),
+                &job_conn,
                 DEFAULT_PUPPETS_CONNECTOR,
-                &puppets::StartChoiceRequest {
-                    name: args.name,
-                    variant: args.variant,
-                    cwd: args.cwd,
-                    caller_cwd,
-                },
+                args.name,
+                args.variant,
+                args.cwd,
+                jobs::session_caller(),
+                caller_cwd,
             )
             .await
-            {
-                Ok(r) => jobs::probe_started(&hub, tgt.clone(), &job_conn, r.id).await,
-                Err(e) => Err(e),
-            }
         } else {
             jobs::start_named_gated(
                 &hub,
                 tgt.clone(),
                 &job_conn,
                 StartNamedRequest {
-                    node_recipe: args.node_recipe,
+                    node_recipe: false,
                     name: args.name,
                     caller: jobs::session_caller(),
                 },

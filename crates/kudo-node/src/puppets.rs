@@ -443,6 +443,18 @@ impl PuppetsConnector {
                 )
             });
         };
+        if self
+            .registry
+            .recipes()
+            .is_ok_and(|plain| plain.iter().any(|p| p.name == req.name))
+        {
+            return Err(format!(
+                "recipe '{}' is declared in both {} and {}; remove the duplicate name",
+                req.name,
+                moco_job::MANIFEST_FILE,
+                PUPPETS_FILE
+            ));
+        }
         let (argv, raw_cwd) = recipe.expand(req.variant.as_deref(), req.cwd.as_deref())?;
         let cwd = std::fs::canonicalize(&raw_cwd)
             .map_err(|e| format!("cannot canonicalize cwd {}: {e}", raw_cwd.display()))?;
@@ -860,5 +872,45 @@ recipes (
         )
         .unwrap();
         assert!(check_trust("codex", &canonical, &home).is_ok());
+    }
+
+    #[test]
+    fn choice_start_refuses_name_declared_in_both_manifests() {
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+        );
+        std::fs::write(
+            registry.dir().join(moco_job::MANIFEST_FILE),
+            r#"proc (
+  {name clash, argv (echo plain), cwd "/tmp"}
+)
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            registry.dir().join(PUPPETS_FILE),
+            r#"recipes (
+  {
+    name clash
+    about "choice"
+    human_view @Terminal
+    variants { a (echo choice) }
+    cwds ("/tmp")
+  }
+)
+"#,
+        )
+        .unwrap();
+
+        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry);
+        let err = connector
+            .start(StartChoiceRequest {
+                name: "clash".into(),
+                variant: Some("a".into()),
+                cwd: Some("/tmp".into()),
+                caller_cwd: "/tmp".into(),
+            })
+            .unwrap_err();
+        assert!(err.contains("declared in both"), "{err}");
     }
 }
