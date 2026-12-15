@@ -47,13 +47,13 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    `node=<node>`, kill that job now and confirm it ended:
 
    - Call `job_kill(node="<node>", id="<job-id>")`.
-   - Confirm it reached a terminal state with `job_list(node="<node>")` (or
-     `job_tail(node="<node>", id="<job-id>")`; retry once after a few seconds if
-     still stopping, and report to YJ if it did not end).
+   - Confirm it reached a terminal state with `job_list(node="<node>")` (retry
+     once after a few seconds if still stopping, and report to YJ if it did not
+     end). Do not call `job_tail` on a puppet job.
    - Why: `PUPPET QUIT` alone only leaves puppet mode and leaves the spawned
-     agent process — and for `z*` variants, its zellij session — running.
-     `job_kill` stops the job and triggers the `zellij-puppet` wrapper's trap
-     to delete its zellij session.
+     agent process — and for a puppet launched through the `zellij-puppet`
+     wrapper, its zellij session — running. `job_kill` stops the job and
+     triggers the `zellij-puppet` wrapper's trap to delete its zellij session.
    - If no `job=` was recorded (a puppet YJ started manually), skip this step:
      release behaves exactly as before.
 
