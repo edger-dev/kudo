@@ -142,8 +142,25 @@ pub fn load_file(dir: &Path) -> Result<Vec<ChoiceRecipe>, String> {
     parse_styx(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Parse the `puppets.styx` subset:
-/// `recipes ( { name …, about …, human_view @Terminal|@Logs, variants { k (argv…) }, cwds (path…) } )`.
+/// Parse the `puppets.styx` config file.
+///
+/// This is a **deliberate Styx subset**, not a full `facet-styx` parser:
+/// `kudo-node` sits on `hub`'s `facet` 0.50 line while `moco-job` and `kinora`
+/// carry older `facet` majors (see `Cargo.toml` and RFC-0006), so pulling
+/// `facet-styx` directly into `kudo-node` would introduce another facet
+/// version boundary for a single small config file.
+///
+/// Supported syntax:
+/// - `//` line comments, optional commas, bare tokens, and `"..."` strings
+///   with `\"`, `\\`, `\n`, `\t` escapes
+/// - Top-level `recipes ( { name …, about …, human_view @Terminal|@Logs,
+///   variants { <key> (argv…) }, cwds (path…) } )`
+///
+/// Explicitly **not** supported:
+/// - Arbitrary nested objects/lists outside `recipes` / `variants` / `cwds`
+/// - Styx `@tag(...)` payloads (only bare `@Terminal` / `@Logs` enum tags)
+/// - Raw strings, heredocs, multiline strings, or unicode/hex escapes
+/// - `=` key-value separators or block comments
 pub fn parse_styx(input: &str) -> Result<Vec<ChoiceRecipe>, String> {
     let tokens = tokenize(input)?;
     let mut parser = Parser::new(&tokens);
