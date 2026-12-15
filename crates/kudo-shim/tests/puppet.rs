@@ -1500,7 +1500,10 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
         "zellij must not be called when ZELLIJ env is absent"
     );
 
-    // With ZELLIJ + puppet.* + KUDO_PUPPET_LABEL/DIR: renames session.
+    // With ZELLIJ + puppet.* + KUDO_PUPPET_LABEL/DIR + KUDO_PUPPET_NAME_FILE:
+    // renames session and atomically writes the new name to the name file.
+    let name_file = store.join("zellij-session-name");
+    std::fs::write(&name_file, "puppet.claude-deepseek.kudo.ab12").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
         .args([
             "puppet",
@@ -1518,11 +1521,17 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
         .env("ZELLIJ_SESSION_NAME", "puppet.claude-deepseek.kudo.ab12")
         .env("KUDO_PUPPET_LABEL", "claude-deepseek")
         .env("KUDO_PUPPET_DIR", "kudo")
+        .env("KUDO_PUPPET_NAME_FILE", &name_file)
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&name_file).unwrap(),
+        "puppet.5da9edfc.f9ffe14e.claude-deepseek.kudo"
+    );
 
-    // Re-pair with a new controller while zellij fails: still exits 0 and logs to stderr.
+    // Re-pair with a new controller while zellij fails: still exits 0, logs to
+    // stderr, and leaves KUDO_PUPPET_NAME_FILE untouched.
     let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
         .args([
             "puppet",
@@ -1540,6 +1549,7 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
         .env("ZELLIJ_SESSION_NAME", "puppet.claude-deepseek.kudo.ab12")
         .env("KUDO_PUPPET_LABEL", "claude-deepseek")
         .env("KUDO_PUPPET_DIR", "kudo")
+        .env("KUDO_PUPPET_NAME_FILE", &name_file)
         .env("FAKE_ZELLIJ_EXIT", "1")
         .output()
         .unwrap();
@@ -1547,6 +1557,11 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("zellij rename-session"),
         "expected stderr warning on zellij failure"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&name_file).unwrap(),
+        "puppet.5da9edfc.f9ffe14e.claude-deepseek.kudo",
+        "failed rename must leave KUDO_PUPPET_NAME_FILE untouched"
     );
 
     let logged = std::fs::read_to_string(&log_file).unwrap();

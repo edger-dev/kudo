@@ -1165,7 +1165,8 @@ pub fn zellij_session_name(
 
 /// Best-effort rename of the enclosing `puppet.*` zellij session when a target
 /// records its controller. Never fails the caller; logs one line to stderr on
-/// error.
+/// error. On success, if `KUDO_PUPPET_NAME_FILE` is set, atomically writes the
+/// new session name there so the wrapper's cleanup trap can delete it by name.
 pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
     let Some(name) = zellij_session_name(controller, self_id, |k| std::env::var(k).ok()) else {
         return;
@@ -1174,7 +1175,16 @@ pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
         .args(["action", "rename-session", &name])
         .status()
     {
-        Ok(status) if status.success() => {}
+        Ok(status) if status.success() => {
+            if let Ok(path) = std::env::var("KUDO_PUPPET_NAME_FILE")
+                && !path.is_empty()
+                && let Err(error) = write_name_file_atomic(Path::new(&path), &name)
+            {
+                eprintln!(
+                    "kudo-shim puppet state: failed to update KUDO_PUPPET_NAME_FILE {path}: {error}"
+                );
+            }
+        }
         Ok(status) => {
             eprintln!("kudo-shim puppet state: zellij rename-session exited with {status}");
         }
@@ -1182,6 +1192,18 @@ pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
             eprintln!("kudo-shim puppet state: zellij rename-session failed: {error}");
         }
     }
+}
+
+fn write_name_file_atomic(path: &Path, name: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("puppet-name");
+    let nonce = kudo_worker::new_lease_id()?;
+    let tmp = dir.join(format!(".{file_name}.{nonce}.tmp"));
+    std::fs::write(&tmp, name)?;
+    std::fs::rename(tmp, path)
 }
 
 #[cfg(test)]
