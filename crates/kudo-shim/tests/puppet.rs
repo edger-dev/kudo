@@ -1287,3 +1287,23 @@ async fn puppet_notify_budget_bounds_dial_and_send_together() {
         started.elapsed()
     );
 }
+
+#[test]
+fn wait_message_help_prints_usage_without_blocking() {
+    let store = store();
+    enable(&store, "help-sess", "target", Some("123456"));
+
+    let started = Instant::now();
+    let out = shim(&store, &["wait-message", "--session", "help-sess", "--help"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "wait-message --help blocked for {:?}",
+        started.elapsed()
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("usage: kudo-shim wait-message"),
+        "expected usage on stdout, got: {stdout:?}"
+    );
+}

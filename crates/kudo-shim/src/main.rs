@@ -259,6 +259,14 @@ fn puppet_target(args: &[String]) -> Result<(String, std::path::PathBuf), String
 
 /// A hook's wait: exit 0 quietly when inert, 2 with the mail when it lands.
 async fn run_wait_message(args: &[String]) -> i32 {
+    if args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+        println!(
+            "usage: kudo-shim wait-message [--session <id>] [--window <secs>]\n\n\
+             Block until the session has mail, then exit 2 with the rendered message on stderr.\n\
+             Exits 0 immediately when the session is not in puppet mode or is superseded."
+        );
+        return 0;
+    }
     let Ok((session, parent)) = puppet_target(args) else {
         return 0; // a hook with no session is inert, not an error
     };
