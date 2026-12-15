@@ -54,15 +54,17 @@ kinora render       # optional: rebuild the mdbook from committed state
 Skipping `git commit` is the most common mistake. If a render looks stale, you
 forgot it.
 
-### Concurrent worktrees: append-only root streams
+### Concurrent worktrees: commit anywhere, the next commit folds
 
-`kinora commit` is **no longer main-only** (see RFC-0003). Both staged events
-(`.kinora/staged/<ab>/<event-hash>.jsonl`) and root versions
-(`.kinora/roots/<name>/<ts>-<hash>.styxl`) are append-only files, so concurrent
-commits on feature branches or separate machines never conflict in git. Readers
-fold multiple root heads on read (`fold_heads`), and the next `kinora commit`
-merges them into a multi-parent root version. A staged id is content-derived
-and stable, so it is valid for a `kino://`/`// implements:` ref immediately.
+`store`/`assign` write only additive, hash-named files under `.kinora/staged/`
+and `.kinora/store/`, and `commit` adds a new write-once version under
+`roots/<name>/` instead of rewriting a pointer — so nothing in `.kinora/`
+conflicts in git. `kinora commit` works on any branch: two branches that both
+commit leave two heads of a root after the merge, and the next `kinora commit`
+folds them into one version naming both as parents. A staged id is
+content-derived and stable, so it is valid for a `kino://`/`// implements:` ref
+immediately. If a fold refuses, naming missing versions, a branch's history
+did not come along — fetch it, then commit again.
 
 ### Bracket every code change with spec + task maintenance — before *and* after
 
