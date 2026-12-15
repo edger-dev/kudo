@@ -1093,19 +1093,8 @@ impl ShimServer {
         let target = target(&args.node, &args.link);
         let plain = jobs::recipes(&hub, target.clone(), &connector_id(&args.connector)).await;
         let choices = puppets::list_best_effort(&hub, target, DEFAULT_PUPPETS_CONNECTOR).await;
-        reply(plain.and_then(|plain_reply| {
-            let choices_reply = choices?;
-            if plain_reply.recipes.is_empty() && choices_reply.recipes.is_empty() {
-                return Ok(jobs::render_recipes(&plain_reply));
-            }
-            let mut parts = Vec::new();
-            if !plain_reply.recipes.is_empty() {
-                parts.push(jobs::render_recipes(&plain_reply));
-            }
-            if !choices_reply.recipes.is_empty() {
-                parts.push(puppets::render_choice_recipes(&choices_reply));
-            }
-            Ok(parts.join("\n\n"))
+        reply(plain.map(|plain_reply| {
+            puppets::render_combined_recipes(&plain_reply, choices.as_ref())
         }))
     }
 

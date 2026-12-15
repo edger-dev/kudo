@@ -619,3 +619,36 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
         .expect("probe denied");
     assert!(matches!(denied.status, JobStatus::Denied { .. }));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_puppets_styx_still_lists_plain_recipes_with_warning() {
+    let (addr, registry) = mesh().await;
+    let client = connected(&addr).await;
+
+    std::fs::write(
+        registry.dir().join(moco_job::MANIFEST_FILE),
+        r#"proc (
+  {name host-diag, argv (echo seeded), cwd "/tmp", about "plain recipe"}
+)
+"#,
+    )
+    .expect("write plain manifest");
+    std::fs::write(registry.dir().join(PUPPETS_FILE), "recipes ( { broken")
+        .expect("write broken puppets.styx");
+
+    let plain = jobs::recipes(&client, alpha(), DEFAULT_JOB_CONNECTOR)
+        .await
+        .expect("plain recipes must still succeed");
+    let choices = puppets::list_best_effort(&client, alpha(), DEFAULT_PUPPETS_CONNECTOR).await;
+    assert!(choices.is_err(), "malformed puppets.styx must error");
+
+    let rendered = puppets::render_combined_recipes(&plain, choices.as_ref());
+    assert!(
+        rendered.contains("host-diag"),
+        "plain recipe must still be listed: {rendered}"
+    );
+    assert!(
+        rendered.contains("choice recipes unavailable:"),
+        "warning line must be appended: {rendered}"
+    );
+}

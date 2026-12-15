@@ -122,3 +122,30 @@ pub fn render_choice_recipes(reply: &ChoiceRecipesReply) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+/// Render plain node recipes together with choice recipes; a broken
+/// `puppets.styx` appends a warning line instead of hiding plain recipes.
+pub fn render_combined_recipes(
+    plain: &moco_job::wire::RecipesReply,
+    choices: Result<&ChoiceRecipesReply, &ShimError>,
+) -> String {
+    match choices {
+        Ok(choices_reply) => {
+            if plain.recipes.is_empty() && choices_reply.recipes.is_empty() {
+                return crate::jobs::render_recipes(plain);
+            }
+            let mut parts = Vec::new();
+            if !plain.recipes.is_empty() {
+                parts.push(crate::jobs::render_recipes(plain));
+            }
+            if !choices_reply.recipes.is_empty() {
+                parts.push(render_choice_recipes(choices_reply));
+            }
+            parts.join("\n\n")
+        }
+        Err(error) => {
+            let base = crate::jobs::render_recipes(plain);
+            format!("{base}\n\nchoice recipes unavailable: {error}")
+        }
+    }
+}
