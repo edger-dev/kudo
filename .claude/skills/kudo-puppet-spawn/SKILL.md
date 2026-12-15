@@ -16,6 +16,8 @@ poll, sleep, or run `enable`/`hook`/`state` by hand.
   that stays alive until released; `job_wait` will just hang until timeout.
 - **NEVER call `job_tail` on a puppet job**: TUI scrollback is noisy terminal
   output; use `job_screen` only (current 120x40 frame).
+- **Select puppets by session id, never by node label**: a session's reported
+  node is whatever its shim advertises and need not match the spawning node.
 - **Ownership**: the spawned job belongs to **this driver's workspace** (the
   shim's caller `cwd`), so only this driver (or the kudo console) can `job_kill`
   it.
@@ -26,8 +28,11 @@ poll, sleep, or run `enable`/`hook`/`state` by hand.
    (`choice-recipes`), use it; otherwise ask YJ which node to spawn on.
 2. Call **`recipes(node)`** and **`job_rules(node)`** before calling `job_start`:
    - If `variant` or `cwd` is missing or not in the `puppet` choice recipe's
-     listed `variants` / `cwds`, show the listed choices and ask YJ to pick
-     (never guess or pass free text).
+     listed `variants` / `cwds`, list the choices as **plain text** and stop,
+     asking YJ to rerun with them (do not rely on an interactive question tool
+     that may be unavailable or denied in `dontAsk` mode). Never pick a default,
+     never guess or pass free text, and never spawn multiple puppets to cover
+     an ambiguous choice.
    - Expand the chosen `variant` to its exact argv from `recipes(node)` and
      check whether `job_rules(node)` has a matching `allow` rule (seed or
      standing) for that exact argv (and no `deny` rule).
@@ -65,10 +70,12 @@ job_start {
    blocking prompt on screen, show the screen to YJ, run
    `job_kill(node="<node>", id="<job-id>")` if still running, and stop.
 
-2. Call `session_list` and find the live entry matching `<raw-id>`. Always use
-   the **exact session id as `session_list` shows it** — when `<node>` is behind
-   a peer hub, `session_list` carries the peer prefix (e.g. `edger::<raw-id>` or
-   `hub::<raw-id>`), and a bare id fails with `UnknownSession`.
+2. Call `session_list` and find the live entry matching `<raw-id>` **by session
+   id** (never match by node label — a session's reported node need not match
+   the spawning node). Always use the **exact session id as `session_list`
+   shows it** — when `<node>` is behind a peer hub, `session_list` carries the
+   peer prefix (e.g. `edger::<raw-id>` or `hub::<raw-id>`), and a bare id fails
+   with `UnknownSession`.
 
 ## 4. Connect as controller and record `target <-> job <-> node`
 
@@ -111,5 +118,30 @@ Perform all of these automatically (never ask YJ to run them):
    <session-id> code <code>, connected
    ```
 
-Drive it normally as in `/kudo-puppet-drive`, and end it cleanly with
-`/kudo-puppet-release <session-id>`.
+## 5. Driving and releasing
+
+After `PUPPET OK`, send prompts to `<session-id>` exactly as `/kudo-puppet-drive`
+does — always numbered from `1`, incrementing by `1` each time, and persisted
+before sending (without `#<n>` the target's `seq` stays at `0` and prompts are
+refused):
+
+1. Take `n = seq + 1` for that target and persist it:
+
+   ```
+   kudo-shim puppet state --target <session-id> --seq <n>
+   ```
+
+2. Send the prompt:
+
+   ```
+   session_send {
+     "target": "<session-id>",
+     "id": "drive-<nonce>-<target-short>-<n>",
+     "body": "PUPPET <code> #<n>: <verbatim prompt>"
+   }
+   ```
+
+3. Arm the wake (agy) and end the turn.
+
+When finished, end it cleanly with `/kudo-puppet-release <session-id>` (select
+by session id, never by node label).

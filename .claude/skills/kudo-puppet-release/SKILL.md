@@ -7,7 +7,9 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
 
 1. `kudo-shim puppet status` prints this session's `code`, `target`, `nonce`,
    and one `peer=<id> code=<code> seq=<n>` line per target (with `job=<job-id>
-   node=<node>` appended for targets started via `/kudo-puppet-spawn`):
+   node=<node>` appended for targets started via `/kudo-puppet-spawn`). Always
+   select the target by **session id**, never by node label (a session's
+   reported node need not match the spawning node):
    - Use the `<session>` argument when YJ gave one.
    - Otherwise use the top-level `target=` (the most recently recorded target).
    - If that is empty and there is no `peer=` line, ask YJ which session to
@@ -28,8 +30,10 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    The target answers `PUPPET BYE`. If it does, end the turn once to let the
    wake deliver the BYE and show it to YJ (agy: make sure the background
    waiter is running first; if it returns the BYE inline, that is the wake).
-   On that wake, continue with step 3. If no BYE arrives after a turn, say
-   so and continue.
+   On that wake, continue with step 3. If no BYE has arrived after **one**
+   turn, do **not** wait any longer: note that no BYE arrived and proceed
+   immediately to steps 3 and 4 (release the peer, `job_kill` the recorded job,
+   and confirm with `job_list`).
 
 3. Release that target's state (remembering any `job=` and `node=` read in
    step 1):
