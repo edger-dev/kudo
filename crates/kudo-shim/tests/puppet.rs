@@ -1275,6 +1275,10 @@ async fn puppet_notify_budget_bounds_dial_and_send_together() {
         .unwrap();
 
     let started = std::time::Instant::now();
+    // Put a prompt in flight so `notification` attempts the hub send.
+    let mut st = kudo_shim::puppet::load(&parent(&store), "slow").unwrap();
+    st.started_seq = 1;
+    kudo_shim::puppet::save(&parent(&store), "slow", &st).unwrap();
     let out = shim_stdin(
         &store,
         &["puppet", "notify", "notification", "--session", "slow"],
@@ -1403,4 +1407,45 @@ fn puppet_state_records_and_preserves_spawned_job_and_node_per_peer() {
     let text = String::from_utf8_lossy(&status.stdout);
     assert!(!text.contains("edger::t1"), "{text}");
     assert!(text.contains("peer=edger::t2 code=222222 seq=0"), "{text}");
+}
+
+#[test]
+fn notify_suppresses_idle_waiting_after_reply_is_recorded() {
+    use kudo_shim::puppet::{NotifyStatus, Role, State, classify_notify};
+
+    // Prompt #3 in flight (started_seq=3 > seq=2): real waiting prompt is sent.
+    let in_flight = State {
+        role: Some(Role::Target),
+        code: Some("123456".into()),
+        controller: Some("driver".into()),
+        seq: 2,
+        started_seq: 3,
+        ..State::default()
+    };
+    assert_eq!(
+        classify_notify(
+            &in_flight,
+            "notification",
+            &serde_json::json!({"message": "Claude needs your permission"})
+        ),
+        Some(NotifyStatus::Waiting {
+            seq: 3,
+            message: "Claude needs your permission".into(),
+        })
+    );
+
+    // Reply for #3 already recorded (seq=3 >= started_seq=3): idle notification is suppressed.
+    let idle = State {
+        seq: 3,
+        started_seq: 3,
+        ..in_flight
+    };
+    assert_eq!(
+        classify_notify(
+            &idle,
+            "notification",
+            &serde_json::json!({"message": "Claude is waiting for your input"})
+        ),
+        None
+    );
 }

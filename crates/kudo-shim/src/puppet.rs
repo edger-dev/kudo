@@ -611,6 +611,12 @@ pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<Noti
             }
         }
         "notification" => {
+            // Only report `waiting` while a driven prompt is in flight
+            // (`started_seq > seq`). Once the target records `--seq n` after
+            // replying, Claude's normal idle notification is not a blocker.
+            if state.started_seq <= state.seq {
+                return None;
+            }
             let raw = input.get("message")?.as_str()?;
             let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
             if collapsed.is_empty() {
@@ -618,7 +624,7 @@ pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<Noti
             }
             let message: String = collapsed.chars().take(200).collect();
             Some(NotifyStatus::Waiting {
-                seq: state.seq.max(state.started_seq),
+                seq: state.started_seq,
                 message,
             })
         }
