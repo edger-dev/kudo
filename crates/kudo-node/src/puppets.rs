@@ -390,6 +390,7 @@ impl<'a> Parser<'a> {
 pub struct PuppetsConnector {
     id: String,
     registry: Arc<JobRegistry>,
+    home_override: Option<PathBuf>,
 }
 
 impl PuppetsConnector {
@@ -397,7 +398,21 @@ impl PuppetsConnector {
         Self {
             id: id.into(),
             registry,
+            home_override: None,
         }
+    }
+
+    #[cfg(test)]
+    fn with_home(mut self, home: PathBuf) -> Self {
+        self.home_override = Some(home);
+        self
+    }
+
+    fn home_dir(&self) -> Result<PathBuf, String> {
+        self.home_override
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .ok_or_else(|| "cannot resolve HOME for harness trust preflight".to_owned())
     }
 
     /// List choice recipes currently declared in `<MOCO_DIR>/puppets.styx`.
@@ -408,8 +423,8 @@ impl PuppetsConnector {
         })
     }
 
-    /// Validate choices, expand `(argv, cwd)`, and start through the normal
-    /// governed `JobRegistry::start` gate.
+    /// Validate choices, canonicalize `cwd`, check harness trust preflight, and
+    /// start through the normal governed `JobRegistry::start` gate.
     pub fn start(&self, req: StartChoiceRequest) -> Result<StartChoiceReply, String> {
         let recipes = load_file(&self.registry.dir())?;
         let Some(recipe) = recipes.iter().find(|r| r.name == req.name) else {
@@ -428,7 +443,13 @@ impl PuppetsConnector {
                 )
             });
         };
-        let (argv, cwd) = recipe.expand(req.variant.as_deref(), req.cwd.as_deref())?;
+        let (argv, raw_cwd) = recipe.expand(req.variant.as_deref(), req.cwd.as_deref())?;
+        let cwd = std::fs::canonicalize(&raw_cwd)
+            .map_err(|e| format!("cannot canonicalize cwd {}: {e}", raw_cwd.display()))?;
+        if let Some(program) = argv.first() {
+            let home = self.home_dir()?;
+            check_trust(program, &cwd, &home)?;
+        }
         let scope = if req.caller_cwd.is_empty() {
             Scope::resolve(&cwd)
         } else {
@@ -440,6 +461,112 @@ impl PuppetsConnector {
         let id = self.registry.start(job).map_err(|e| e.to_string())?;
         Ok(StartChoiceReply { id: id.0 })
     }
+}
+
+/// Fail closed before spawning if `program` is a known interactive harness
+/// (`claude*` or `codex*`) whose trust store does not trust `canonical_cwd`.
+pub fn check_trust(program: &str, canonical_cwd: &Path, home: &Path) -> Result<(), String> {
+    let bin = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    let cwd_str = canonical_cwd
+        .to_str()
+        .ok_or_else(|| format!("cwd {} is not valid UTF-8", canonical_cwd.display()))?;
+
+    if bin == "claude" || bin.starts_with("claude-") {
+        let claude_json = home.join(".claude.json");
+        let trusted = std::fs::read_to_string(&claude_json)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|v| {
+                v.get("projects")?
+                    .get(cwd_str)?
+                    .get("hasTrustDialogAccepted")?
+                    .as_bool()
+            })
+            .unwrap_or(false);
+        if !trusted {
+            return Err(format!(
+                "cwd {cwd_str} is not trusted by Claude Code ({} hasTrustDialogAccepted != true); \
+                 open claude in {cwd_str} once to trust it before spawning a puppet",
+                claude_json.display()
+            ));
+        }
+    } else if bin == "codex" || bin.starts_with("codex-") {
+        let codex_toml = home.join(".codex").join("config.toml");
+        let trusted = std::fs::read_to_string(&codex_toml)
+            .ok()
+            .is_some_and(|text| codex_config_trusts(&text, cwd_str));
+        if !trusted {
+            return Err(format!(
+                "cwd {cwd_str} is not trusted by Codex ({} needs [projects.\"{cwd_str}\"] with \
+                 trust_level = \"trusted\"); trust it before spawning a puppet",
+                codex_toml.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True if a Codex `config.toml` declares `[projects."<cwd>"]` (or single-quoted)
+/// with `trust_level = "trusted"`.
+fn codex_config_trusts(toml: &str, cwd: &str) -> bool {
+    let target_double = format!("[projects.\"{cwd}\"]");
+    let target_single = format!("[projects.'{cwd}']");
+    let mut in_section = false;
+
+    for raw_line in toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == target_double || line == target_single;
+            continue;
+        }
+        if in_section
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "trust_level"
+        {
+            let v = val.trim();
+            if v == "\"trusted\"" || v == "'trusted'" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
 }
 
 impl Connector for PuppetsConnector {
@@ -620,5 +747,118 @@ recipes (
             tail.status,
             JobStatus::PendingApproval | JobStatus::Denied { .. }
         ));
+    }
+
+    #[test]
+    fn claude_trust_preflight_canonicalizes_symlinks_and_refuses_untrusted_before_spawn() {
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+        );
+        let root = registry.dir();
+        let home = root.join("home");
+        let real_repo = root.join("real-repo");
+        let link_repo = root.join("link-repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&real_repo).unwrap();
+        std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+        let canonical = std::fs::canonicalize(&real_repo).unwrap();
+
+        std::fs::write(
+            root.join(PUPPETS_FILE),
+            format!(
+                r#"recipes (
+  {{
+    name puppet
+    about "test"
+    human_view @Terminal
+    variants {{
+      deepseek (claude-deepseek --dangerously-skip-permissions /kudo-puppet-enter)
+    }}
+    cwds ("{}")
+  }}
+)
+"#,
+                link_repo.display()
+            ),
+        )
+        .unwrap();
+
+        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone())
+            .with_home(home.clone());
+
+        // Untrusted: refused BEFORE spawning (no job created in registry).
+        let err = connector
+            .start(StartChoiceRequest {
+                name: "puppet".into(),
+                variant: Some("deepseek".into()),
+                cwd: Some(link_repo.display().to_string()),
+                caller_cwd: String::new(),
+            })
+            .unwrap_err();
+        assert!(
+            err.contains("not trusted by Claude Code")
+                && err.contains(&canonical.display().to_string()),
+            "{err}"
+        );
+        assert!(registry.list().is_empty(), "untrusted start must not create a job");
+
+        // Trusted under the canonical path: symlink cwd passes preflight and enters gate.
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "projects": {
+                    canonical.to_str().unwrap(): { "hasTrustDialogAccepted": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let started = connector
+            .start(StartChoiceRequest {
+                name: "puppet".into(),
+                variant: Some("deepseek".into()),
+                cwd: Some(link_repo.display().to_string()),
+                caller_cwd: String::new(),
+            })
+            .unwrap();
+        let tail = registry.tail(&moco_job::JobId(started.id), u64::MAX).unwrap();
+        assert_eq!(tail.status, JobStatus::PendingApproval);
+    }
+
+    #[test]
+    fn codex_trust_preflight_checks_config_toml_section() {
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+        );
+        let root = registry.dir();
+        let home = root.join("home");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let canonical = std::fs::canonicalize(&repo).unwrap();
+
+        // Missing config.toml -> refused.
+        let err = check_trust("codex", &canonical, &home).unwrap_err();
+        assert!(err.contains("not trusted by Codex"), "{err}");
+
+        // Untrusted level -> refused.
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            format!("[projects.\"{}\"]\ntrust_level = \"untrusted\"\n", canonical.display()),
+        )
+        .unwrap();
+        assert!(check_trust("codex", &canonical, &home).is_err());
+
+        // Trusted level (with comment) -> allowed.
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            format!(
+                "[projects.\"{}\"]\ntrust_level = \"trusted\" # ok\n",
+                canonical.display()
+            ),
+        )
+        .unwrap();
+        assert!(check_trust("codex", &canonical, &home).is_ok());
     }
 }
