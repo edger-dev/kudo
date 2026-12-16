@@ -55,7 +55,8 @@ async fn mesh() -> (String, Arc<JobRegistry>) {
             )
             .with_approval_timeout(Duration::from_secs(20)),
         )
-        .expect("registry"),
+        .expect("registry")
+        .with_allowed_node_env([kudo_node::puppet_gc::CONTROLLER_FILE_ENV]),
     );
     let mut connectors = Connectors::new();
     connectors.register(Box::new(JobConnector::new(

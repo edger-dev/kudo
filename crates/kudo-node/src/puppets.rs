@@ -525,52 +525,42 @@ impl PuppetsConnector {
             .as_ref()
             .map(|wt| wt.worktree_path.clone())
             .unwrap_or(source_cwd);
-        let allowed =
-            self.registry.preflight(&argv, &job_cwd).disposition == moco_job::Disposition::Allow;
-        let controller_file = if allowed {
-            match self.gc.allocate_controller_file() {
-                Ok(path) => Some(path),
-                Err(e) => {
-                    if let Some(wt) = &created {
-                        self.worktrees.rollback_unstarted(wt);
-                    }
-                    return Err(e);
+        let controller_file = match self.gc.allocate_controller_file() {
+            Ok(path) => path,
+            Err(e) => {
+                if let Some(wt) = &created {
+                    self.worktrees.rollback_unstarted(wt);
                 }
+                return Err(e);
             }
-        } else {
-            None
         };
-        let mut job = JobRequest::new(argv, job_cwd)
+        // Every choice start goes through the normal governed `registry.start`
+        // gate (never vouched). `KUDO_PUPPET_CONTROLLER_FILE` is passed via
+        // in-process `with_node_env` (allowlisted on `JobRegistry` by `kudo-node`).
+        let job = JobRequest::new(argv, job_cwd)
             .with_human_view(recipe.human_view)
-            .in_scope(scope);
-        // Governed `registry.start` refuses any job environment (`EnvUnderGovernance`).
-        // Once the exact argv has passed `Disposition::Allow`, attach the node-composed
-        // `KUDO_PUPPET_CONTROLLER_FILE` and start vouched (still cwd-confined).
-        // Denied and NeedsApproval argvs still go through `registry.start` without env.
-        let start_res = if let Some(ref ctrl_file) = controller_file {
-            job = job.with_env(vec![(
+            .with_node_env(vec![(
                 CONTROLLER_FILE_ENV.to_owned(),
-                ctrl_file.display().to_string(),
-            )]);
-            self.registry.start_vouched(job)
-        } else {
-            self.registry.start(job)
-        };
-        let id = match start_res {
+                controller_file.display().to_string(),
+            )])
+            .in_scope(scope);
+        let id = match self.registry.start(job) {
             Ok(id) => id,
             Err(e) => {
-                if let Some(ref ctrl_file) = controller_file {
-                    let _ = std::fs::remove_file(ctrl_file);
-                }
+                let _ = std::fs::remove_file(&controller_file);
                 if let Some(wt) = &created {
                     self.worktrees.rollback_unstarted(wt);
                 }
                 return Err(e.to_string());
             }
         };
-        if let Some(ctrl_file) = controller_file
-            && let Err(e) = self.gc.register(id.0.clone(), ctrl_file)
-        {
+        let is_denied = matches!(
+            self.registry.status_of(&id),
+            Some(moco_job::JobStatus::Denied { .. })
+        );
+        if is_denied {
+            let _ = std::fs::remove_file(&controller_file);
+        } else if let Err(e) = self.gc.register(id.0.clone(), controller_file) {
             eprintln!("puppet-gc: failed to record job {}: {e}", id.0);
         }
         let (worktree, branch) = match created {
@@ -835,7 +825,9 @@ recipes (
     #[test]
     fn missing_file_is_empty_and_malformed_file_is_rejected() {
         let registry = Arc::new(
-            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/"))
+                .unwrap()
+                .with_allowed_node_env([CONTROLLER_FILE_ENV]),
         );
         let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone());
         assert!(connector.list().unwrap().recipes.is_empty());
@@ -850,7 +842,11 @@ recipes (
             allow: vec![vec!["echo".into(), "seeded".into()]],
             deny: vec![vec!["echo".into(), "barred".into()]],
         });
-        let registry = Arc::new(JobRegistry::with_policy(NodePolicy::new(seed, "/")).unwrap());
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(seed, "/"))
+                .unwrap()
+                .with_allowed_node_env([CONTROLLER_FILE_ENV]),
+        );
         std::fs::write(
             registry.dir().join(PUPPETS_FILE),
             r#"recipes (
@@ -915,7 +911,9 @@ recipes (
     #[test]
     fn claude_trust_preflight_canonicalizes_symlinks_and_refuses_untrusted_before_spawn() {
         let registry = Arc::new(
-            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/"))
+                .unwrap()
+                .with_allowed_node_env([CONTROLLER_FILE_ENV]),
         );
         let root = registry.dir();
         let home = root.join("home");
@@ -994,7 +992,9 @@ recipes (
     #[test]
     fn codex_trust_preflight_checks_config_toml_section() {
         let registry = Arc::new(
-            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/"))
+                .unwrap()
+                .with_allowed_node_env([CONTROLLER_FILE_ENV]),
         );
         let root = registry.dir();
         let home = root.join("home");
@@ -1030,7 +1030,9 @@ recipes (
     #[test]
     fn choice_start_refuses_name_declared_in_both_manifests() {
         let registry = Arc::new(
-            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/"))
+                .unwrap()
+                .with_allowed_node_env([CONTROLLER_FILE_ENV]),
         );
         std::fs::write(
             registry.dir().join(moco_job::MANIFEST_FILE),
@@ -1074,7 +1076,11 @@ recipes (
             allow: vec![vec!["true".into()]],
             deny: vec![],
         });
-        let registry = Arc::new(JobRegistry::with_policy(NodePolicy::new(seed, "/")).unwrap());
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(seed, "/"))
+                .unwrap()
+                .with_allowed_node_env([CONTROLLER_FILE_ENV]),
+        );
         let base = registry.dir();
         let repo = base.join("sample-repo");
         let wt_root = base.join("wt-root");
@@ -1153,7 +1159,11 @@ recipes (
             ]],
             deny: vec![],
         });
-        let registry = Arc::new(JobRegistry::with_policy(NodePolicy::new(seed, "/")).unwrap());
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(seed, "/"))
+                .unwrap()
+                .with_allowed_node_env([CONTROLLER_FILE_ENV]),
+        );
         let base = registry.dir();
         std::fs::write(
             base.join(PUPPETS_FILE),

@@ -1207,7 +1207,7 @@ pub fn zellij_session_name(
 
 /// Env var set by `kudo-node` when spawning a puppet so `puppet state --controller`
 /// can atomically record the authenticated controller id for node-side GC.
-// implements: b8d444e65d9c4437c5daf25d3fb0af669c87423744a4cea6aea416371964d56a@b8d444e65d9c4437c5daf25d3fb0af669c87423744a4cea6aea416371964d56a
+// implements: b8d444e65d9c4437c5daf25d3fb0af669c87423744a4cea6aea416371964d56a@3871035e6bae0f0ba1cb08e0245397211f8695ed6c9a1ad555546d82a3533416
 pub const CONTROLLER_FILE_ENV: &str = "KUDO_PUPPET_CONTROLLER_FILE";
 
 /// Best-effort atomic write of the authenticated controller id to

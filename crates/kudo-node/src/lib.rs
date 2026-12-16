@@ -41,6 +41,7 @@ pub fn open_registry(
     node: &str,
 ) -> Result<moco_job::JobRegistry, moco_job::JobError> {
     Ok(moco_job::JobRegistry::with_policy(policy)?
+        .with_allowed_node_env([puppet_gc::CONTROLLER_FILE_ENV])
         .with_audit(std::sync::Arc::new(moco_job::FileAuditLog::new(
             state.join("audit.styxl"),
         )))
