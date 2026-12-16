@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, NodeError};
+use kudo_worker::puppet_progress::{ProgressRecord, ProgressReply, ProgressRequest, session_token};
 use moco_job::lens::HumanView;
 use moco_job::{JobRegistry, JobRequest, Scope};
 use node::connector::Connector;
@@ -419,7 +420,35 @@ pub struct PuppetsConnector {
     registry: Arc<JobRegistry>,
     worktrees: Arc<WorktreeManager>,
     gc: Arc<PuppetGc>,
+    puppet_state_dir: PathBuf,
     home_override: Option<PathBuf>,
+}
+
+/// Resolve the local puppet state directory where `kudo-shim` writes `.progress` files.
+pub fn default_puppet_state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("KUDO_PUPPET_STATE_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    let store = std::env::var(kudo_worker::env::STORE_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var("XDG_STATE_HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::var("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| std::env::temp_dir())
+                        .join(".local/state")
+                })
+                .join("kudo/sessions")
+        });
+    store.join("leases").join("puppet")
 }
 
 impl PuppetsConnector {
@@ -435,6 +464,7 @@ impl PuppetsConnector {
             registry,
             worktrees,
             gc,
+            puppet_state_dir: default_puppet_state_dir(),
             home_override: None,
         }
     }
@@ -446,6 +476,11 @@ impl PuppetsConnector {
 
     pub fn with_gc(mut self, gc: Arc<PuppetGc>) -> Self {
         self.gc = gc;
+        self
+    }
+
+    pub fn with_puppet_state_dir(mut self, dir: PathBuf) -> Self {
+        self.puppet_state_dir = dir;
         self
     }
 
@@ -601,6 +636,26 @@ impl PuppetsConnector {
     pub fn gc_status(&self) -> GcStatusReply {
         self.gc.status()
     }
+
+    /// Read-only lookup of per-session `.progress` records on this node.
+    // implements: f76706a200a392110a71340d6abe811d172472703b8709a9d22d88ddf75e860b@f76706a200a392110a71340d6abe811d172472703b8709a9d22d88ddf75e860b
+    pub fn progress(&self, req: ProgressRequest) -> ProgressReply {
+        let mut records = BTreeMap::new();
+        for session in req.sessions {
+            let tok = session_token(&session);
+            if tok.is_empty() {
+                continue;
+            }
+            let path = self.puppet_state_dir.join(format!("{tok}.progress"));
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Ok(record) = serde_json::from_str::<ProgressRecord>(&text) {
+                records.insert(session, record);
+            }
+        }
+        ProgressReply { records }
+    }
 }
 
 /// Fail closed before spawning if `program` is a known interactive harness
@@ -740,6 +795,13 @@ impl Connector for PuppetsConnector {
                 let reply = self.gc_status();
                 serde_json::to_vec(&reply)
                     .map_err(|e| NodeError::Rejected(format!("cannot encode gc reply: {e}")))
+            }
+            "progress" => {
+                let req: ProgressRequest = serde_json::from_slice(payload)
+                    .map_err(|e| NodeError::Rejected(format!("invalid progress request: {e}")))?;
+                let reply = self.progress(req);
+                serde_json::to_vec(&reply)
+                    .map_err(|e| NodeError::Rejected(format!("cannot encode progress reply: {e}")))
             }
             other => Err(NodeError::Rejected(format!(
                 "unknown choice-recipes method {other:?}"
@@ -1217,5 +1279,45 @@ recipes (
         assert!(saw_env, "spawned puppet did not receive KUDO_PUPPET_CONTROLLER_FILE");
 
         let _ = registry.kill(&moco_job::JobId(started.id), &moco_job::Caller::Console);
+    }
+
+    #[test]
+    fn progress_method_reads_session_files_and_handles_peer_qualified_ids() {
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+        );
+        let state_dir = registry.dir().join("puppet-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let rec = ProgressRecord {
+            version: kudo_worker::puppet_progress::PROGRESS_VERSION,
+            session: "sess-abc".into(),
+            seq: 4,
+            in_flight: true,
+            started_at: 1000,
+            last_tool_at: Some(1120),
+            last_tool: Some("Bash".into()),
+            last_target: Some("cargo test".into()),
+            diff_hash: Some("0123456789abcdef".into()),
+            diff_changed_at: 1050,
+            calls: Vec::new(),
+        };
+        std::fs::write(
+            state_dir.join("sess-abc.progress"),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .unwrap();
+
+        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry)
+            .with_puppet_state_dir(state_dir);
+        let payload = serde_json::to_vec(&ProgressRequest {
+            sessions: vec!["hub::sess-abc".into(), "hub::missing".into()],
+        })
+        .unwrap();
+        let bytes = connector.call("progress", &payload).unwrap();
+        let reply: ProgressReply = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply.records.len(), 1);
+        assert_eq!(reply.records.get("hub::sess-abc"), Some(&rec));
+        assert!(!reply.records.contains_key("hub::missing"));
     }
 }
