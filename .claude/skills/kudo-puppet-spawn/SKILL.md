@@ -48,11 +48,16 @@ job_start {
   "name": "puppet",
   "node_recipe": true,
   "variant": "<variant>",
-  "cwd": "<cwd>"
+  "cwd": "<cwd>",
+  "worktree": true   // omit or false for read-only puppets sharing the checkout
 }
 ```
 
-- Keep `<job-id>`.
+- Pass `"worktree": true` for writing puppets so each puppet gets its own
+  node-derived git worktree and `puppet/<hex>` branch (read-only puppets can
+  keep sharing `<cwd>`).
+- Keep `<job-id>` and, when `worktree: true`, the returned `worktree` path and
+  `branch` name.
 - If the reply says the job is waiting for the author's verdict (`PendingApproval`)
   or was denied (`Denied`), report the job id and reply to YJ (reminding them to
   approve in the console if pending) and stop.
@@ -89,15 +94,17 @@ Perform all of these automatically (never ask YJ to run them):
    - `role=drive`: reuse the existing `nonce`; do **not** run `enable` again.
    - `role=target`: this session is a target, not a controller; tell YJ and stop.
 
-2. Record the target, code, initial seq `0`, and the spawned job + node so
-   `/kudo-puppet-release` kills the exact right job:
+2. Record the target, code, initial seq `0`, the spawned job + node, and (when
+   spawned with `worktree: true`) the worktree path + branch so
+   `/kudo-puppet-release` kills the exact right job and status shows where it
+   works:
 
    ```
-   kudo-shim puppet state --target <session-id> --code <code> --seq 0 --job <job-id> --node <node>
+   kudo-shim puppet state --target <session-id> --code <code> --seq 0 --job <job-id> --node <node> [--worktree <worktree> --branch <branch>]
    ```
 
-   `job=` and `node=` persist on that peer's record across `--seq` updates until
-   `/kudo-puppet-release` removes the peer.
+   `job=`, `node=`, `worktree=`, and `branch=` persist on that peer's record
+   across `--seq` updates until `/kudo-puppet-release` removes the peer.
 
 3. On the first connect only, drain old mail once (`session_messages`) and drop it.
 
@@ -117,6 +124,9 @@ Perform all of these automatically (never ask YJ to run them):
    ```
    <session-id> code <code>, connected
    ```
+
+   (If spawned with `worktree: true`, include the worktree path and branch when
+   reporting to YJ and note them in the first prompt to the puppet.)
 
 ## 5. Driving and releasing
 

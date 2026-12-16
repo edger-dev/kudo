@@ -43,7 +43,7 @@ usage:
                                  with it (a Stop hook's asyncRewake)
   kudo-shim puppet <enable|disable|status|state|release> [--session <id>]
                                  enter, leave or inspect puppet mode
-  kudo-shim puppet state --target <id> [--code <code>] [--seq <n>] [--job <id>] [--node <node>]
+  kudo-shim puppet state --target <id> [--code <code>] [--seq <n>] [--job <id>] [--node <node>] [--worktree <path>] [--branch <branch>]
                                  record a driven target's code, prompt seq, and optional spawned job
   kudo-shim puppet release [--target <id>] [--session <id>]
                                  release one target; disable when none remain
@@ -612,6 +612,12 @@ async fn run_puppet(args: &[String]) -> i32 {
                     if let Some(node) = &peer.node {
                         line.push_str(&format!(" node={node}"));
                     }
+                    if let Some(worktree) = &peer.worktree {
+                        line.push_str(&format!(" worktree={worktree}"));
+                    }
+                    if let Some(branch) = &peer.branch {
+                        line.push_str(&format!(" branch={branch}"));
+                    }
                     println!("{line}");
                 }
                 0
@@ -683,6 +689,24 @@ async fn run_puppet(args: &[String]) -> i32 {
                 };
                 node = Some(value.to_owned());
             }
+            let mut worktree = None;
+            if args.iter().any(|arg| arg == "--worktree") {
+                let Some(value) = arg_value(args, "--worktree").filter(|v| !v.trim().is_empty())
+                else {
+                    eprintln!("--worktree needs a path");
+                    return 2;
+                };
+                worktree = Some(value.to_owned());
+            }
+            let mut branch = None;
+            if args.iter().any(|arg| arg == "--branch") {
+                let Some(value) = arg_value(args, "--branch").filter(|v| !v.trim().is_empty())
+                else {
+                    eprintln!("--branch needs a branch name");
+                    return 2;
+                };
+                branch = Some(value.to_owned());
+            }
             if args.iter().any(|arg| arg == "--target") {
                 let Some(target) = arg_value(args, "--target").filter(|id| !id.trim().is_empty())
                 else {
@@ -693,6 +717,9 @@ async fn run_puppet(args: &[String]) -> i32 {
                     state.record_peer(target, code, seq);
                     if job.is_some() || node.is_some() {
                         state.set_peer_spawn(target, job, node);
+                    }
+                    if worktree.is_some() || branch.is_some() {
+                        state.set_peer_worktree(target, worktree, branch);
                     }
                 } else {
                     state.target = Some(target.to_owned());

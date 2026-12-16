@@ -54,8 +54,10 @@ impl Role {
 }
 
 /// One target a controller drives: its session id, pass code, last sent
-/// prompt number, and optional spawned job id + node.
+/// prompt number, optional spawned job id + node, and optional isolated
+/// worktree path + branch.
 // implements: ed27586339a56999472940bf08ae8e202b6bcdee1f1af9eeb2ad9e3db72abb9c
+// implements: 94a4b7f8a22776ff21d2f4bae775a83953e57f8f0576c8b1ba75d629d48b333e@94a4b7f8a22776ff21d2f4bae775a83953e57f8f0576c8b1ba75d629d48b333e
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub id: String,
@@ -63,6 +65,8 @@ pub struct Peer {
     pub seq: u64,
     pub job: Option<String>,
     pub node: Option<String>,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
 }
 
 /// The state one session keeps while in puppet mode.
@@ -119,12 +123,14 @@ impl State {
                 (code.or(fallback), seq.unwrap_or(0))
             }
         };
-        let (job, node) = match existing {
+        let (job, node, worktree, branch) = match existing {
             Some(index) => (
                 self.peers[index].job.clone(),
                 self.peers[index].node.clone(),
+                self.peers[index].worktree.clone(),
+                self.peers[index].branch.clone(),
             ),
-            None => (None, None),
+            None => (None, None, None, None),
         };
         let peer = Peer {
             id: id.to_owned(),
@@ -132,6 +138,8 @@ impl State {
             seq,
             job,
             node,
+            worktree,
+            branch,
         };
         if let Some(index) = existing {
             self.peers[index] = peer;
@@ -151,6 +159,23 @@ impl State {
             }
             if let Some(node) = node {
                 peer.node = Some(node);
+            }
+        }
+    }
+
+    /// Record the isolated worktree path and/or branch for an already-recorded target.
+    pub fn set_peer_worktree(
+        &mut self,
+        id: &str,
+        worktree: Option<String>,
+        branch: Option<String>,
+    ) {
+        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
+            if let Some(worktree) = worktree {
+                peer.worktree = Some(worktree);
+            }
+            if let Some(branch) = branch {
+                peer.branch = Some(branch);
             }
         }
     }
@@ -242,6 +267,8 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
                 };
                 let job = fields.next();
                 let node = fields.next();
+                let worktree = fields.next();
+                let branch = fields.next();
                 if !id.is_empty() && fields.next().is_none() {
                     state.peers.push(Peer {
                         id: id.to_owned(),
@@ -249,6 +276,8 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
                         seq: seq.parse().unwrap_or(0),
                         job: job.filter(|s| !s.is_empty()).map(str::to_owned),
                         node: node.filter(|s| !s.is_empty()).map(str::to_owned),
+                        worktree: worktree.filter(|s| !s.is_empty()).map(str::to_owned),
+                        branch: branch.filter(|s| !s.is_empty()).map(str::to_owned),
                     });
                 }
             }
@@ -268,6 +297,8 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
             seq: state.seq,
             job: None,
             node: None,
+            worktree: None,
+            branch: None,
         });
     }
     Some(state)
@@ -303,7 +334,18 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
         one_line(state.nonce.as_deref().unwrap_or(""))
     );
     for peer in &state.peers {
-        if peer.job.is_some() || peer.node.is_some() {
+        if peer.worktree.is_some() || peer.branch.is_some() {
+            text.push_str(&format!(
+                "peer={}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                one_line(&peer.id),
+                one_line(peer.code.as_deref().unwrap_or("")),
+                peer.seq,
+                one_line(peer.job.as_deref().unwrap_or("")),
+                one_line(peer.node.as_deref().unwrap_or("")),
+                one_line(peer.worktree.as_deref().unwrap_or("")),
+                one_line(peer.branch.as_deref().unwrap_or(""))
+            ));
+        } else if peer.job.is_some() || peer.node.is_some() {
             text.push_str(&format!(
                 "peer={}\t{}\t{}\t{}\t{}\n",
                 one_line(&peer.id),
@@ -1299,5 +1341,40 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn peer_worktree_and_branch_persist_across_save_and_seq_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "kudo-puppet-wt-state-{}",
+            kudo_worker::new_lease_id().unwrap()
+        ));
+        let mut state = enable(&dir, "driver-1", Role::Drive, None).unwrap();
+        state.record_peer("target-a", Some("123456".into()), Some(0));
+        state.set_peer_spawn("target-a", Some("job-1".into()), Some("yolo".into()));
+        state.set_peer_worktree(
+            "target-a",
+            Some("/home/yj/agents/_wt/kudo-claude-abcdef12".into()),
+            Some("puppet/abcdef12".into()),
+        );
+        save(&dir, "driver-1", &state).unwrap();
+
+        let mut loaded = load(&dir, "driver-1").unwrap();
+        loaded.record_peer("target-a", None, Some(3));
+        save(&dir, "driver-1", &loaded).unwrap();
+
+        let reloaded = load(&dir, "driver-1").unwrap();
+        assert_eq!(reloaded.peers.len(), 1);
+        let peer = &reloaded.peers[0];
+        assert_eq!(peer.seq, 3);
+        assert_eq!(peer.job.as_deref(), Some("job-1"));
+        assert_eq!(peer.node.as_deref(), Some("yolo"));
+        assert_eq!(
+            peer.worktree.as_deref(),
+            Some("/home/yj/agents/_wt/kudo-claude-abcdef12")
+        );
+        assert_eq!(peer.branch.as_deref(), Some("puppet/abcdef12"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
