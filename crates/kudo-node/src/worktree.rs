@@ -778,7 +778,7 @@ mod tests {
         assert!(!git(&repo, &["branch", "--list", &committed_wt.branch]).is_empty());
 
         // Orphan report lists both kept/exited worktrees without deleting them.
-        let report = mgr.orphans(&reg, &[repo.clone()]).unwrap();
+        let report = mgr.orphans(&reg, std::slice::from_ref(&repo)).unwrap();
         assert_eq!(report.orphans.len(), 2);
         assert_eq!(report.kept.len(), 2);
         assert!(dirty_wt.worktree_path.exists());
