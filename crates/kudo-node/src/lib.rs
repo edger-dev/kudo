@@ -26,6 +26,7 @@ pub mod job;
 pub mod puppets;
 pub mod rules;
 pub mod worker;
+pub mod worktree;
 
 pub use job::JobConnector;
 pub use puppets::PuppetsConnector;
