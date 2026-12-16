@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 kudo-context = { path = "../kudo-context" }
 hub-protocol = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 facet = { workspace = true }
 facet-json = { workspace = true }

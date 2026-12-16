@@ -19,6 +19,7 @@ pub mod harness;
 pub mod launch;
 pub mod lease;
 pub mod pane;
+pub mod puppet_progress;
 pub mod session;
 pub mod worker;
 
