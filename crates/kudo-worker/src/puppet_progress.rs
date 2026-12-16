@@ -3,7 +3,7 @@
 //! Shared by `kudo-shim` (writer + status line), `kudo-node` (`puppets-0`
 //! read-only `progress` RPC), and future `kudo-console` views.
 //!
-//! implements: 129e270bb39c4f994aa18f54a34fe77a32cb311616b479a848818ec2e500f55c@129e270bb39c4f994aa18f54a34fe77a32cb311616b479a848818ec2e500f55c
+//! implements: 129e270bb39c4f994aa18f54a34fe77a32cb311616b479a848818ec2e500f55c@3dcd3a0c2bdc99eb292af231ad1747826661f3d4d3122a61f2c0c5b0e3e55686
 //! implements: f76706a200a392110a71340d6abe811d172472703b8709a9d22d88ddf75e860b@f76706a200a392110a71340d6abe811d172472703b8709a9d22d88ddf75e860b
 
 use std::collections::BTreeMap;
@@ -171,28 +171,49 @@ pub fn session_token(session: &str) -> String {
 pub fn is_mutating_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
+        // Claude Code
         "Edit"
             | "Write"
             | "MultiEdit"
             | "NotebookEdit"
             | "Bash"
+            // Codex
             | "apply_patch"
             | "shell"
             | "exec_command"
             | "write_stdin"
+            // Antigravity (agy)
+            | "edit_file"
+            | "write_file"
+            | "run_command"
     )
 }
 
 /// Extract a short human-readable target (<= 60 chars) from a tool input JSON object.
 pub fn extract_target(_tool_name: &str, tool_input: &Value) -> Option<String> {
+    if let Some(obj) = tool_input.as_object()
+        && let (Some(server), Some(tool)) = (
+            obj.get("ServerName").and_then(Value::as_str),
+            obj.get("ToolName").and_then(Value::as_str),
+        )
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        let combined = format!("{server}/{tool}");
+        return Some(combined.chars().take(MAX_TARGET_CHARS).collect());
+    }
     let raw = if let Some(obj) = tool_input.as_object() {
         [
             "file_path",
             "path",
+            "Path",
             "target_file",
             "filename",
             "command",
+            "CommandLine",
             "cmd",
+            "ToolName",
+            "Target",
             "pattern",
             "query",
             "patch",
@@ -459,10 +480,23 @@ mod tests {
             extract_target("Edit", &json!({"file_path": "crates/kudo-node/src/puppets.rs"})),
             Some("crates/kudo-node/src/puppets.rs".into())
         );
+        assert_eq!(
+            extract_target("edit_file", &json!({"Path": "/home/yj/edger/kudo/Cargo.toml"})),
+            Some("/home/yj/edger/kudo/Cargo.toml".into())
+        );
+        assert_eq!(
+            extract_target(
+                "call_mcp_tool",
+                &json!({"ServerName": "kudo", "ToolName": "session_send"})
+            ),
+            Some("kudo/session_send".into())
+        );
         let long_cmd = "cargo test -p kudo-node -- --nocapture some-very-long-test-name-exceeding-sixty-chars";
         let target = extract_target("Bash", &json!({"command": long_cmd})).unwrap();
         assert!(target.chars().count() <= MAX_TARGET_CHARS);
         assert!(target.starts_with("cargo test -p kudo-node"));
+        let agy_target = extract_target("run_command", &json!({"CommandLine": long_cmd})).unwrap();
+        assert_eq!(agy_target, target);
     }
 
     #[test]
@@ -477,10 +511,21 @@ mod tests {
             "shell",
             "exec_command",
             "write_stdin",
+            "edit_file",
+            "write_file",
+            "run_command",
         ] {
             assert!(is_mutating_tool(name), "{name} should be mutating");
         }
-        for name in ["Read", "Grep", "Glob", "WebSearch", "mcp__kudo__job_read"] {
+        for name in [
+            "Read",
+            "Grep",
+            "Glob",
+            "WebSearch",
+            "mcp__kudo__job_read",
+            "read_file",
+            "call_mcp_tool",
+        ] {
             assert!(!is_mutating_tool(name), "{name} should not be mutating");
         }
     }
