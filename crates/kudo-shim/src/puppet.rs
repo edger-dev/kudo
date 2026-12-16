@@ -1205,6 +1205,28 @@ pub fn zellij_session_name(
     Some(name)
 }
 
+/// Env var set by `kudo-node` when spawning a puppet so `puppet state --controller`
+/// can atomically record the authenticated controller id for node-side GC.
+// implements: b8d444e65d9c4437c5daf25d3fb0af669c87423744a4cea6aea416371964d56a@b8d444e65d9c4437c5daf25d3fb0af669c87423744a4cea6aea416371964d56a
+pub const CONTROLLER_FILE_ENV: &str = "KUDO_PUPPET_CONTROLLER_FILE";
+
+/// Best-effort atomic write of the authenticated controller id to
+/// `KUDO_PUPPET_CONTROLLER_FILE` when set. Never fails the caller; logs one
+/// line to stderr on error.
+pub fn write_controller_file_best_effort(controller: &str) {
+    let Ok(path) = std::env::var(CONTROLLER_FILE_ENV) else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Err(error) = write_file_atomic(Path::new(&path), controller) {
+        eprintln!(
+            "kudo-shim puppet state: failed to update {CONTROLLER_FILE_ENV} {path}: {error}"
+        );
+    }
+}
+
 /// Best-effort rename of the enclosing `puppet.*` zellij session when a target
 /// records its controller. Never fails the caller; logs one line to stderr on
 /// error. On success, if `KUDO_PUPPET_NAME_FILE` is set, atomically writes the
@@ -1220,7 +1242,7 @@ pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
         Ok(status) if status.success() => {
             if let Ok(path) = std::env::var("KUDO_PUPPET_NAME_FILE")
                 && !path.is_empty()
-                && let Err(error) = write_name_file_atomic(Path::new(&path), &name)
+                && let Err(error) = write_file_atomic(Path::new(&path), &name)
             {
                 eprintln!(
                     "kudo-shim puppet state: failed to update KUDO_PUPPET_NAME_FILE {path}: {error}"
@@ -1236,15 +1258,15 @@ pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
     }
 }
 
-fn write_name_file_atomic(path: &Path, name: &str) -> std::io::Result<()> {
+fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("puppet-name");
+        .unwrap_or("puppet-file");
     let nonce = kudo_worker::new_lease_id()?;
     let tmp = dir.join(format!(".{file_name}.{nonce}.tmp"));
-    std::fs::write(&tmp, name)?;
+    std::fs::write(&tmp, content)?;
     std::fs::rename(tmp, path)
 }
 

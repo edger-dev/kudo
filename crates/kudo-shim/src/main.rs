@@ -743,6 +743,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                     if state.role == Some(kudo_shim::puppet::Role::Target)
                         && let Some(controller) = recorded_controller.as_deref()
                     {
+                        kudo_shim::puppet::write_controller_file_best_effort(controller);
                         kudo_shim::puppet::rename_zellij_session_best_effort(controller, &session);
                     }
                     0

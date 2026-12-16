@@ -65,11 +65,22 @@ pub struct OrphanWorktree {
     pub reason: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct GcEntry {
+    pub job_id: String,
+    pub controller_file: String,
+    pub controller: Option<String>,
+    pub spawned_at: u64,
+    pub missing_since: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct OrphansReply {
     pub root: Option<String>,
     pub orphans: Vec<OrphanWorktree>,
     pub kept: Vec<KeptWorktree>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gc: Vec<GcEntry>,
 }
 
 async fn route(
