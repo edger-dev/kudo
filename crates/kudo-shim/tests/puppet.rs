@@ -1975,3 +1975,238 @@ async fn puppet_line_fetches_progress_caches_and_handles_errors_without_failing(
     assert!(out_err.status.success());
     assert_eq!(String::from_utf8_lossy(&out_err.stdout).trim(), "puppets: ?");
 }
+
+#[test]
+fn wait_message_records_started_seq_and_progress_idempotently_for_authenticated_prompt() {
+    let store = store();
+    let session = "target-agy-wait";
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "enable",
+            "--role",
+            "target",
+            "--code",
+            "654321",
+            "--session",
+            session,
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::ctrl-agy",
+            "--seq",
+            "1",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    let mailbox = SessionMailbox::new(&parent(&store), session);
+
+    // Wrong sender does not advance started_seq or create .progress.
+    mailbox
+        .deliver(&message("m-stranger", "hub::stranger", "PUPPET 654321 #2: spoofed"))
+        .unwrap();
+    let out = shim(&store, &["wait-message", "--session", session, "--window", "2"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        kudo_shim::puppet::load(&parent(&store), session)
+            .unwrap()
+            .started_seq,
+        0
+    );
+    assert!(kudo_shim::puppet::load_progress(&parent(&store), session).is_none());
+
+    // Authenticated controller prompt #2 advances started_seq=2 and initializes .progress.
+    mailbox
+        .deliver(&message("m-auth-2", "hub::ctrl-agy", "PUPPET 654321 #2: do work"))
+        .unwrap();
+    let out = shim(&store, &["wait-message", "--session", session, "--window", "2"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        kudo_shim::puppet::load(&parent(&store), session)
+            .unwrap()
+            .started_seq,
+        2
+    );
+    let rec = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert_eq!(rec.seq, 2);
+    assert!(rec.in_flight);
+}
+
+#[test]
+fn puppet_notify_post_tool_use_handles_agy_camel_case_payload_and_prints_empty_json() {
+    let store = store();
+    let repo = store.join("agy-repo");
+    let hooks_dir = store.join("hooks-dir");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "t@t"]);
+    run_git(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let session = "target-agy-hook";
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "enable",
+            "--role",
+            "target",
+            "--code",
+            "111222",
+            "--session",
+            session,
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::ctrl-1",
+            "--seq",
+            "0",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    // Write session_info hub hint so workspace fallback resolves `session` without --session.
+    let info = SessionInfo {
+        id: session.to_owned(),
+        node: "yolo".into(),
+        harness: "agy".into(),
+        workspace: repo.display().to_string(),
+        context: None,
+    };
+    let hub_hint = kudo_shim::puppet::state_dir(&parent(&store)).join(format!("{session}.hub"));
+    std::fs::write(
+        &hub_hint,
+        format!("session_info={}\n", facet_json::to_string(&info).unwrap()),
+    )
+    .unwrap();
+
+    // Deliver prompt #1 via wait-message to mark prompt in flight.
+    let mailbox = SessionMailbox::new(&parent(&store), session);
+    mailbox
+        .deliver(&message("m-agy-1", "hub::ctrl-1", "PUPPET 111222 #1: edit file"))
+        .unwrap();
+    let out = shim(&store, &["wait-message", "--session", session, "--window", "2"]);
+    assert_eq!(out.status.code(), Some(2));
+
+    let run_agy_hook = |tool_name: &str, args: serde_json::Value| -> Output {
+        let payload = serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-unrelated-to-kudo-session",
+            "workspacePaths": [repo.display().to_string()],
+            "cwd": repo.display().to_string(),
+            "stepIdx": 1,
+            "toolCall": {
+                "id": "tc-1",
+                "name": tool_name,
+                "args": args,
+            }
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+            .args(["puppet", "notify", "post-tool-use"])
+            .current_dir(&hooks_dir) // agy runs hooks from hooks.json's dir, NOT workspace
+            .env("KUDO_CONTEXT_STORE", &store)
+            .env("XDG_STATE_HOME", &store)
+            .env_remove("KUDO_SESSION_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Read tool: prints `{}`, records read_file, no git diff hash.
+    let out = run_agy_hook("read_file", serde_json::json!({"Path": "a.txt"}));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    let rec1 = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert_eq!(rec1.last_tool.as_deref(), Some("read_file"));
+    assert_eq!(rec1.last_target.as_deref(), Some("a.txt"));
+    assert!(rec1.diff_hash.is_none());
+
+    // Mutate file and fire edit_file: prints `{}`, hashes git diff from workspace (not hooks_dir).
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+    let out = run_agy_hook(
+        "edit_file",
+        serde_json::json!({"Path": "a.txt", "Target": "one", "Replacement": "two"}),
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+    let rec2 = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert_eq!(rec2.last_tool.as_deref(), Some("edit_file"));
+    assert!(
+        rec2.diff_hash.is_some(),
+        "edit_file must compute git diff hash from workspacePaths/cwd"
+    );
+
+    // Even when no session matches (different workspace), agy payload still prints `{}`.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args(["puppet", "notify", "post-tool-use"])
+        .current_dir(&hooks_dir)
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env_remove("KUDO_SESSION_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let payload = serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "workspacePaths": ["/nonexistent/workspace"],
+            "toolCall": { "id": "tc-2", "name": "read_file", "args": {} }
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+}

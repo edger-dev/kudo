@@ -645,18 +645,8 @@ pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<Noti
             } else {
                 return None;
             };
-            let rest = candidate.strip_prefix("PUPPET ")?.strip_prefix(code)?;
-            let rest = rest.trim_start().strip_prefix('#')?;
-            let digits: usize = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            if digits == 0 || !rest[digits..].starts_with(':') {
-                return None;
-            }
-            match rest[..digits].parse::<u64>() {
-                Ok(seq) if seq > 0 => Some(NotifyStatus::Started { seq }),
-                _ => None,
-            }
+            let rest = candidate.strip_prefix("PUPPET ")?;
+            parse_puppet_prompt_seq_after_prefix(rest, code).map(|seq| NotifyStatus::Started { seq })
         }
         "notification" => {
             // Only report `waiting` while a driven prompt is in flight
@@ -1286,7 +1276,7 @@ fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 }
 
 /// Path to the per-session `.progress` JSON file next to `.state` and `.notify`.
-// implements: 129e270bb39c4f994aa18f54a34fe77a32cb311616b479a848818ec2e500f55c@129e270bb39c4f994aa18f54a34fe77a32cb311616b479a848818ec2e500f55c
+// implements: 129e270bb39c4f994aa18f54a34fe77a32cb311616b479a848818ec2e500f55c@3dcd3a0c2bdc99eb292af231ad1747826661f3d4d3122a61f2c0c5b0e3e55686
 pub fn progress_path(parent: &Path, session: &str) -> PathBuf {
     state_dir(parent).join(format!("{}.progress", token(session)))
 }
@@ -1369,6 +1359,11 @@ pub fn compute_git_diff_hash(cwd: &Path) -> Option<String> {
 
 /// Record one `PostToolUse` hook event locally to `<session token>.progress`.
 ///
+/// Accepts both Claude Code / Codex snake_case (`tool_name`, `tool_input`, `cwd`)
+/// and agy protojson camelCase (`hookEventName`, `toolCall.{name,args}`, `cwd`,
+/// `workspacePaths`). When `hookEventName` is present, never falls back to
+/// process `current_dir()` (agy runs hooks with cwd = dir of `hooks.json`).
+///
 /// Only runs when `state.role == Some(Role::Target)` and a prompt is in flight
 /// (`state.started_seq > state.seq`). Never dials the hub or sends mail.
 pub fn record_post_tool_use(
@@ -1381,16 +1376,47 @@ pub fn record_post_tool_use(
     if state.role != Some(Role::Target) || state.started_seq <= state.seq {
         return;
     }
-    let Some(tool_name) = input.get("tool_name").and_then(Value::as_str) else {
+    let tool_name = input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            input
+                .get("toolCall")
+                .and_then(|tc| tc.get("name"))
+                .and_then(Value::as_str)
+        });
+    let Some(tool_name) = tool_name else {
         return;
     };
-    let tool_input = input.get("tool_input").unwrap_or(&Value::Null);
-    let cwd = input
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok());
+    let tool_input = input
+        .get("tool_input")
+        .or_else(|| input.get("toolCall").and_then(|tc| tc.get("args")))
+        .unwrap_or(&Value::Null);
+
+    let is_agy = input.get("hookEventName").is_some();
+    let cwd = if is_agy {
+        // agy sets process cwd to hooks.json's dir; use workspacePaths or stdin cwd only.
+        input
+            .get("workspacePaths")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                input
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(PathBuf::from)
+    } else {
+        input
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+    };
 
     let mut record = load_progress(parent, session)
         .filter(|rec| rec.seq == state.started_seq)
@@ -1455,6 +1481,108 @@ pub fn read_line_cache(parent: &Path, session: &str, now: u64, ttl_secs: u64) ->
 pub fn write_line_cache(parent: &Path, session: &str, now: u64, line: &str) {
     let payload = format!("{now}\n{line}");
     let _ = write_file_atomic(&line_cache_path(parent, session), &payload);
+}
+
+fn parse_puppet_prompt_seq_after_prefix(after_puppet: &str, code: &str) -> Option<u64> {
+    let rest = after_puppet.strip_prefix(code)?;
+    let rest = rest.trim_start().strip_prefix('#')?;
+    let digits: usize = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits == 0 || !rest[digits..].starts_with(':') {
+        return None;
+    }
+    match rest[..digits].parse::<u64>() {
+        Ok(seq) if seq > 0 => Some(seq),
+        _ => None,
+    }
+}
+
+/// Record prompt-in-flight (`started_seq` + initial `.progress`) when
+/// `kudo-shim wait-message` delivers an authenticated `PUPPET <code> #<n>:`
+/// prompt to a target session. Idempotent per `seq`, so Claude Code's
+/// `UserPromptSubmit` hook will not double-count or reset `started_at`.
+pub fn record_delivered_prompt(
+    parent: &Path,
+    session: &str,
+    messages: &[SessionMessage],
+    now: u64,
+) {
+    let Some(mut state) = load(parent, session) else {
+        return;
+    };
+    if state.role != Some(Role::Target) {
+        return;
+    }
+    let (Some(controller), Some(code)) = (state.controller.as_deref(), state.code.as_deref())
+    else {
+        return;
+    };
+    for msg in messages {
+        if msg.from.id != controller {
+            continue;
+        }
+        let Some(after_puppet) = msg.body.trim_start().strip_prefix("PUPPET ") else {
+            continue;
+        };
+        let Some(seq) = parse_puppet_prompt_seq_after_prefix(after_puppet, code) else {
+            continue;
+        };
+        if seq > state.started_seq {
+            state.started_seq = seq;
+            let _ = save(parent, session, &state);
+            start_progress(parent, session, seq, now);
+        }
+    }
+}
+
+/// Fallback session resolver for hooks (like agy's) whose workspace is reported
+/// in stdin JSON (`workspacePaths` / `cwd`): scans `<puppet state dir>/*.state`
+/// for a unique `Role::Target` session whose recorded `session_info.workspace`
+/// matches one of `workspaces`. Returns `None` if zero or multiple match.
+pub fn resolve_target_by_workspace(parent: &Path, workspaces: &[String]) -> Option<String> {
+    let canonical_wanted: Vec<PathBuf> = workspaces
+        .iter()
+        .filter(|w| !w.trim().is_empty())
+        .map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| PathBuf::from(w)))
+        .collect();
+    if canonical_wanted.is_empty() {
+        return None;
+    }
+    let dir = state_dir(parent);
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut matched: Option<String> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("state") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(state) = load(parent, stem) else {
+            continue;
+        };
+        if state.role != Some(Role::Target) {
+            continue;
+        }
+        let (_, _, Some(info)) = load_hub_hint(parent, stem) else {
+            continue;
+        };
+        if info.workspace.is_empty() {
+            continue;
+        }
+        let info_ws = std::fs::canonicalize(&info.workspace)
+            .unwrap_or_else(|_| PathBuf::from(&info.workspace));
+        if canonical_wanted.iter().any(|w| w == &info_ws) {
+            if matched.is_some() {
+                // Ambiguous: multiple target puppets in the same workspace.
+                return None;
+            }
+            matched = Some(info.id);
+        }
+    }
+    matched
 }
 
 #[cfg(test)]

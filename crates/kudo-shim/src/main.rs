@@ -282,6 +282,8 @@ async fn run_wait_message(args: &[String]) -> i32 {
     };
     match kudo_shim::puppet::wait(&parent, &session, window).await {
         Ok(kudo_shim::puppet::Wait::Woke(messages)) => {
+            let now = u64::try_from(unix_now()).unwrap_or(0);
+            kudo_shim::puppet::record_delivered_prompt(&parent, &session, &messages, now);
             eprintln!("{}", kudo_shim::puppet::render(&messages));
             2
         }
@@ -377,12 +379,6 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
     if arg_value(args, "--session").is_none() && args.iter().any(|arg| arg == "--session") {
         return 0;
     }
-    let Ok((session, parent)) = puppet_target(args) else {
-        return 0;
-    };
-    let Some(state) = kudo_shim::puppet::load(&parent, &session) else {
-        return 0;
-    };
     if event == "post-tool-use" {
         let mut stdin_text = String::new();
         if std::io::Read::read_to_string(&mut std::io::stdin().take(1 << 20), &mut stdin_text)
@@ -393,10 +389,46 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
         let Ok(input) = serde_json::from_str::<serde_json::Value>(&stdin_text) else {
             return 0;
         };
-        let now = u64::try_from(unix_now()).unwrap_or(0);
-        kudo_shim::puppet::record_post_tool_use(&parent, &session, &state, &input, now);
+        let is_agy = input.get("hookEventName").is_some();
+        let resolved = puppet_target(args)
+            .ok()
+            .filter(|(s, p)| kudo_shim::puppet::load(p, s).is_some())
+            .or_else(|| {
+                let mut workspaces = Vec::new();
+                if let Some(arr) = input
+                    .get("workspacePaths")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            workspaces.push(s.to_owned());
+                        }
+                    }
+                }
+                if let Some(cwd) = input.get("cwd").and_then(serde_json::Value::as_str) {
+                    workspaces.push(cwd.to_owned());
+                }
+                let default_parent = kudo_shim::session::mailbox_parent(None);
+                kudo_shim::puppet::resolve_target_by_workspace(&default_parent, &workspaces)
+                    .map(|id| (id, default_parent))
+            });
+        if let Some((session, parent)) = resolved
+            && let Some(state) = kudo_shim::puppet::load(&parent, &session)
+        {
+            let now = u64::try_from(unix_now()).unwrap_or(0);
+            kudo_shim::puppet::record_post_tool_use(&parent, &session, &state, &input, now);
+        }
+        if is_agy {
+            println!("{{}}");
+        }
         return 0;
     }
+    let Ok((session, parent)) = puppet_target(args) else {
+        return 0;
+    };
+    let Some(state) = kudo_shim::puppet::load(&parent, &session) else {
+        return 0;
+    };
     let Some(controller) = state.controller.clone() else {
         return 0;
     };
