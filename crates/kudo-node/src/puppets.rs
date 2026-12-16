@@ -17,6 +17,7 @@ use moco_job::{JobRegistry, JobRequest, Scope};
 use node::connector::Connector;
 use serde::{Deserialize, Serialize};
 
+use crate::puppet_gc::{CONTROLLER_FILE_ENV, GcConfig, GcStatusReply, PuppetGc};
 use crate::worktree::WorktreeManager;
 
 /// The connector id a node offers choice recipes under.
@@ -417,6 +418,7 @@ pub struct PuppetsConnector {
     id: String,
     registry: Arc<JobRegistry>,
     worktrees: Arc<WorktreeManager>,
+    gc: Arc<PuppetGc>,
     home_override: Option<PathBuf>,
 }
 
@@ -427,16 +429,23 @@ impl PuppetsConnector {
             .map(|p| p.allowed_root().to_path_buf())
             .unwrap_or_else(|| PathBuf::from("/"));
         let worktrees = Arc::new(WorktreeManager::new(registry.dir(), None, allowed_root));
+        let gc = Arc::new(PuppetGc::new(registry.dir(), GcConfig::default()));
         Self {
             id: id.into(),
             registry,
             worktrees,
+            gc,
             home_override: None,
         }
     }
 
     pub fn with_worktrees(mut self, worktrees: Arc<WorktreeManager>) -> Self {
         self.worktrees = worktrees;
+        self
+    }
+
+    pub fn with_gc(mut self, gc: Arc<PuppetGc>) -> Self {
+        self.gc = gc;
         self
     }
 
@@ -516,18 +525,54 @@ impl PuppetsConnector {
             .as_ref()
             .map(|wt| wt.worktree_path.clone())
             .unwrap_or(source_cwd);
-        let job = JobRequest::new(argv, job_cwd)
+        let allowed =
+            self.registry.preflight(&argv, &job_cwd).disposition == moco_job::Disposition::Allow;
+        let controller_file = if allowed {
+            match self.gc.allocate_controller_file() {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    if let Some(wt) = &created {
+                        self.worktrees.rollback_unstarted(wt);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        let mut job = JobRequest::new(argv, job_cwd)
             .with_human_view(recipe.human_view)
             .in_scope(scope);
-        let id = match self.registry.start(job) {
+        // Governed `registry.start` refuses any job environment (`EnvUnderGovernance`).
+        // Once the exact argv has passed `Disposition::Allow`, attach the node-composed
+        // `KUDO_PUPPET_CONTROLLER_FILE` and start vouched (still cwd-confined).
+        // Denied and NeedsApproval argvs still go through `registry.start` without env.
+        let start_res = if let Some(ref ctrl_file) = controller_file {
+            job = job.with_env(vec![(
+                CONTROLLER_FILE_ENV.to_owned(),
+                ctrl_file.display().to_string(),
+            )]);
+            self.registry.start_vouched(job)
+        } else {
+            self.registry.start(job)
+        };
+        let id = match start_res {
             Ok(id) => id,
             Err(e) => {
+                if let Some(ref ctrl_file) = controller_file {
+                    let _ = std::fs::remove_file(ctrl_file);
+                }
                 if let Some(wt) = &created {
                     self.worktrees.rollback_unstarted(wt);
                 }
                 return Err(e.to_string());
             }
         };
+        if let Some(ctrl_file) = controller_file
+            && let Err(e) = self.gc.register(id.0.clone(), ctrl_file)
+        {
+            eprintln!("puppet-gc: failed to record job {}: {e}", id.0);
+        }
         let (worktree, branch) = match created {
             Some(wt) => {
                 let wt_str = wt.worktree_path.display().to_string();
@@ -546,8 +591,10 @@ impl PuppetsConnector {
         })
     }
 
-    /// Report-only scan of orphan worktrees under `KUDO_NODE_WORKTREE_ROOT`.
+    /// Report-only scan of orphan worktrees under `KUDO_NODE_WORKTREE_ROOT`
+    /// plus read-only puppet GC tracking state.
     // implements: 7035f2f24f01fba1924bcc7c2fca3b8a865904707a24fa2933086196d9547f97@7035f2f24f01fba1924bcc7c2fca3b8a865904707a24fa2933086196d9547f97
+    // implements: 325bf35d2d3dbb1fe7761a2db6e2fabb9a528d782e3b0277b92a774e2fbecedf@325bf35d2d3dbb1fe7761a2db6e2fabb9a528d782e3b0277b92a774e2fbecedf
     pub fn orphans(&self) -> Result<crate::worktree::OrphansReply, String> {
         let extra_repos: Vec<PathBuf> = load_file(&self.registry.dir())
             .unwrap_or_default()
@@ -555,7 +602,14 @@ impl PuppetsConnector {
             .flat_map(|r| r.cwds)
             .map(PathBuf::from)
             .collect();
-        self.worktrees.orphans(&self.registry, &extra_repos)
+        let mut reply = self.worktrees.orphans(&self.registry, &extra_repos)?;
+        reply.gc = self.gc.tracked();
+        Ok(reply)
+    }
+
+    /// Read-only view of puppet controller GC state.
+    pub fn gc_status(&self) -> GcStatusReply {
+        self.gc.status()
     }
 }
 
@@ -691,6 +745,11 @@ impl Connector for PuppetsConnector {
                 let reply = self.orphans().map_err(NodeError::Rejected)?;
                 serde_json::to_vec(&reply)
                     .map_err(|e| NodeError::Rejected(format!("cannot encode orphans reply: {e}")))
+            }
+            "gc" => {
+                let reply = self.gc_status();
+                serde_json::to_vec(&reply)
+                    .map_err(|e| NodeError::Rejected(format!("cannot encode gc reply: {e}")))
             }
             other => Err(NodeError::Rejected(format!(
                 "unknown choice-recipes method {other:?}"
@@ -1082,5 +1141,71 @@ recipes (
         let reaped = worktrees.reap(&registry);
         assert_eq!(reaped.len(), 1);
         assert!(!wt_path.exists());
+    }
+
+    #[test]
+    fn choice_start_passes_controller_file_env_and_exposes_gc_state_in_orphans() {
+        let seed = RuleSet::from_seed(SeedConfig {
+            allow: vec![vec![
+                "sh".into(),
+                "-c".into(),
+                "printf %s \"$KUDO_PUPPET_CONTROLLER_FILE\" && sleep 60".into(),
+            ]],
+            deny: vec![],
+        });
+        let registry = Arc::new(JobRegistry::with_policy(NodePolicy::new(seed, "/")).unwrap());
+        let base = registry.dir();
+        std::fs::write(
+            base.join(PUPPETS_FILE),
+            r#"recipes (
+  {
+    name puppet
+    about "test"
+    human_view @Logs
+    variants { ok (sh -c "printf %s \"$KUDO_PUPPET_CONTROLLER_FILE\" && sleep 60") }
+    cwds ("/tmp")
+  }
+)
+"#,
+        )
+        .unwrap();
+
+        let gc = Arc::new(PuppetGc::new(base.clone(), GcConfig::default()));
+        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone())
+            .with_gc(gc.clone());
+
+        let started = connector
+            .start(StartChoiceRequest {
+                name: "puppet".into(),
+                variant: Some("ok".into()),
+                cwd: Some("/tmp".into()),
+                caller_cwd: "/tmp".into(),
+                worktree: false,
+            })
+            .unwrap();
+
+        // Exposed read-only in both orphans() and gc_status().
+        let orphans = connector.orphans().unwrap();
+        assert_eq!(orphans.gc.len(), 1);
+        assert_eq!(orphans.gc[0].job_id, started.id);
+        assert!(orphans.gc[0].controller_file.starts_with(base.join("puppet-controllers")));
+        assert!(orphans.gc[0].controller_file.exists());
+        assert_eq!(connector.gc_status().tracked.len(), 1);
+
+        // Verify the spawned process actually received KUDO_PUPPET_CONTROLLER_FILE.
+        let expected_path = orphans.gc[0].controller_file.display().to_string();
+        let mut saw_env = false;
+        for _ in 0..40 {
+            if let Ok(tail) = registry.tail(&moco_job::JobId(started.id.clone()), 0)
+                && String::from_utf8_lossy(&tail.bytes).contains(&expected_path)
+            {
+                saw_env = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(saw_env, "spawned puppet did not receive KUDO_PUPPET_CONTROLLER_FILE");
+
+        let _ = registry.kill(&moco_job::JobId(started.id), &moco_job::Caller::Console);
     }
 }

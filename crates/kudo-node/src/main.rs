@@ -198,12 +198,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state.clone(),
         allowed_root,
     ));
+    let puppet_gc = Arc::new(kudo_node::puppet_gc::PuppetGc::from_env(state.clone()));
+    let liveness_client = Arc::new(kudo_node::puppet_gc::HubLivenessClient::new(
+        config.hub.clone(),
+        std::env::var("HUB_AUTH_TOKEN").ok(),
+    ));
     connectors.register(Box::new(
         kudo_node::puppets::PuppetsConnector::new(
             kudo_node::puppets::PUPPETS_CONNECTOR,
             registry.clone(),
         )
-        .with_worktrees(worktrees.clone()),
+        .with_worktrees(worktrees.clone())
+        .with_gc(puppet_gc.clone()),
     ));
     // Worker panes: composed by this node, beside which kudo-shim is installed.
     let shim = std::env::current_exe()
@@ -241,19 +247,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let supervising = tokio::spawn({
         let registry = registry.clone();
         let worktrees = worktrees.clone();
+        let puppet_gc = puppet_gc.clone();
+        let liveness_client = liveness_client.clone();
         async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            let mut gc_tick_count: u64 = 0;
             loop {
                 ticker.tick().await;
+                gc_tick_count = gc_tick_count.wrapping_add(1);
                 // Blocking work off the async threads: settling a job reads
                 // files and reaps children.
-                let registry = registry.clone();
-                let worktrees = worktrees.clone();
+                let reg_step = registry.clone();
+                let wt_step = worktrees.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    registry.supervise();
-                    worktrees.reap(&registry);
+                    reg_step.supervise();
+                    wt_step.reap(&reg_step);
                 })
                 .await;
+
+                if gc_tick_count.is_multiple_of(kudo_node::puppet_gc::DEFAULT_POLL_INTERVAL_SECS)
+                    && puppet_gc.has_any_tracked()
+                {
+                    // Only dial the hub while at least one tracked puppet is live;
+                    // exited/released entries still drop out of tracking without a hub call.
+                    let snapshot = if puppet_gc.has_live_tracked(&registry) {
+                        liveness_client.fetch_snapshot().await
+                    } else {
+                        kudo_node::puppet_gc::HubSnapshot::Unavailable
+                    };
+                    let reg_gc = registry.clone();
+                    let gc_step = puppet_gc.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        gc_step.tick(&reg_gc, &snapshot);
+                    })
+                    .await;
+                }
             }
         }
     });

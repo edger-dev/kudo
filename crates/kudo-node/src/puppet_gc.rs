@@ -5,12 +5,15 @@
 //! implements: b8d444e65d9c4437c5daf25d3fb0af669c87423744a4cea6aea416371964d56a@b8d444e65d9c4437c5daf25d3fb0af669c87423744a4cea6aea416371964d56a
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hub_protocol::SessionInfo;
 use hub_protocol::discovery::TopologySnapshot;
-use moco_job::JobRegistry;
+use hub_protocol::service::ConsumerApiClient;
+use moco_job::{Caller, JobId, JobRegistry};
+use node::HubEndpoint;
 use serde::{Deserialize, Serialize};
 
 /// Env var passed to spawned puppets pointing at their per-job controller file.
@@ -37,6 +40,9 @@ pub const DEFAULT_UNPAIRED_GRACE_SECS: u64 = 600;
 /// Polling cadence for puppet GC in the supervisor loop.
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 30;
 
+/// Timeout for hub liveness queries so a wedged hub never stalls the supervisor.
+const HUB_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Observed liveness of a controller session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
@@ -61,14 +67,178 @@ pub enum HubSnapshot {
 }
 
 impl HubSnapshot {
-    pub fn from_hub(_sessions: &[SessionInfo], _topology: &TopologySnapshot) -> Self {
-        Self::Unavailable
+    /// Build a liveness snapshot from one `sessions()` + `topology()` pair.
+    ///
+    /// `hub/src/peers.rs` silently drops peers whose link is down, so we record
+    /// every peer visibly present in either `sessions` or `topology.nodes`.
+    pub fn from_hub(sessions: &[SessionInfo], topology: &TopologySnapshot) -> Self {
+        let mut session_ids = BTreeSet::new();
+        let mut reachable_peers = BTreeSet::new();
+
+        for session in sessions {
+            session_ids.insert(session.id.clone());
+            if let Some((peer, _)) = session.id.split_once("::") {
+                reachable_peers.insert(peer.to_owned());
+            }
+        }
+        for node in &topology.nodes {
+            if let Some((peer, _)) = node.node.0.split_once("::") {
+                reachable_peers.insert(peer.to_owned());
+            }
+        }
+
+        Self::Loaded {
+            sessions: session_ids,
+            reachable_peers,
+        }
     }
 }
 
 impl SessionLiveness for HubSnapshot {
-    fn check(&self, _controller_id: &str) -> Liveness {
-        Liveness::Unknown
+    fn check(&self, controller_id: &str) -> Liveness {
+        let Self::Loaded {
+            sessions,
+            reachable_peers,
+        } = self
+        else {
+            return Liveness::Unknown;
+        };
+
+        if sessions.contains(controller_id) {
+            return Liveness::Live;
+        }
+        if let Some((peer, _)) = controller_id.split_once("::") {
+            if reachable_peers.contains(peer) {
+                Liveness::Absent
+            } else {
+                Liveness::Unknown
+            }
+        } else {
+            Liveness::Absent
+        }
+    }
+}
+
+struct ConsumerLane {
+    connection: vox::ConnectionHandle,
+    client: ConsumerApiClient,
+}
+
+impl Drop for ConsumerLane {
+    fn drop(&mut self) {
+        let _ = self.connection.shutdown();
+    }
+}
+
+/// Lazy hub consumer client for puppet GC liveness polling.
+///
+/// Dials only when [`fetch_snapshot`] is called, caches the lane across polls,
+/// and drops it on any transport or call error so the next poll reconnects.
+pub struct HubLivenessClient {
+    hub: HubEndpoint,
+    auth_token: Option<String>,
+    timeout: Duration,
+    lane: tokio::sync::Mutex<Option<ConsumerLane>>,
+}
+
+impl HubLivenessClient {
+    pub fn new(hub: HubEndpoint, auth_token: Option<String>) -> Self {
+        Self {
+            hub,
+            auth_token,
+            timeout: HUB_QUERY_TIMEOUT,
+            lane: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn dial(&self) -> Result<ConsumerLane, String> {
+        let connection = if matches!(self.hub.0.split_once("://"), Some(("ws" | "wss", _))) {
+            let link = node::websocket::dial(&self.hub)
+                .await
+                .map_err(|e| format!("invalid hub websocket endpoint: {e}"))?
+                .ok_or_else(|| "hub websocket unreachable".to_owned())?;
+            vox::initiator_on(link)
+                .establish_connection()
+                .await
+                .map_err(|e| format!("hub websocket handshake failed: {e}"))?
+        } else {
+            let link = node::tcp::dial(&self.hub)
+                .await
+                .map_err(|e| format!("invalid hub tcp endpoint: {e}"))?
+                .ok_or_else(|| "hub tcp unreachable".to_owned())?;
+            vox::initiator_on(link)
+                .establish_connection()
+                .await
+                .map_err(|e| format!("hub tcp handshake failed: {e}"))?
+        };
+
+        let client: ConsumerApiClient = match connection.open_lane().await {
+            Ok(client) => client,
+            Err(e) => {
+                let _ = connection.shutdown();
+                return Err(format!("open consumer lane failed: {e}"));
+            }
+        };
+
+        if let Some(token) = &self.auth_token
+            && let Err(e) = client.authenticate(token.clone()).await
+        {
+            let _ = connection.shutdown();
+            return Err(format!("consumer auth failed: {e:?}"));
+        }
+
+        Ok(ConsumerLane { connection, client })
+    }
+
+    /// Fetch `sessions()` and `topology()` from the hub. Any error yields
+    /// [`HubSnapshot::Unavailable`] (all controllers `Unknown`).
+    pub async fn fetch_snapshot(&self) -> HubSnapshot {
+        let mut guard = self.lane.lock().await;
+        if guard.is_none() {
+            match tokio::time::timeout(self.timeout, self.dial()).await {
+                Ok(Ok(lane)) => *guard = Some(lane),
+                Ok(Err(e)) => {
+                    eprintln!("puppet-gc: hub dial failed (treating liveness as Unknown): {e}");
+                    return HubSnapshot::Unavailable;
+                }
+                Err(_) => {
+                    eprintln!("puppet-gc: hub dial timed out (treating liveness as Unknown)");
+                    return HubSnapshot::Unavailable;
+                }
+            }
+        }
+
+        let Some(lane) = guard.as_ref() else {
+            return HubSnapshot::Unavailable;
+        };
+
+        let query = async {
+            let sessions = lane
+                .client
+                .sessions()
+                .await
+                .map_err(|e| format!("sessions(): {e:?}"))?;
+            let topology = lane
+                .client
+                .topology()
+                .await
+                .map_err(|e| format!("topology(): {e:?}"))?;
+            Ok::<_, String>((sessions, topology))
+        };
+
+        match tokio::time::timeout(self.timeout, query).await {
+            Ok(Ok((sessions, topology))) => HubSnapshot::from_hub(&sessions, &topology),
+            Ok(Err(e)) => {
+                eprintln!("puppet-gc: hub query failed (treating liveness as Unknown): {e}");
+                *guard = None;
+                HubSnapshot::Unavailable
+            }
+            Err(_) => {
+                eprintln!("puppet-gc: hub query timed out (treating liveness as Unknown)");
+                *guard = None;
+                HubSnapshot::Unavailable
+            }
+        }
     }
 }
 
@@ -90,7 +260,23 @@ impl Default for GcConfig {
 
 impl GcConfig {
     pub fn from_env() -> Self {
-        Self::default()
+        Self {
+            grace_secs: parse_env_u64(GC_GRACE_ENV, DEFAULT_GC_GRACE_SECS),
+            unpaired_grace_secs: parse_env_u64(UNPAIRED_GRACE_ENV, DEFAULT_UNPAIRED_GRACE_SECS),
+        }
+    }
+}
+
+fn parse_env_u64(var: &str, default: u64) -> u64 {
+    match std::env::var(var) {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("puppet-gc: invalid {var}={raw:?}, using default {default}s");
+                default
+            }
+        },
+        Err(_) => default,
     }
 }
 
@@ -120,19 +306,26 @@ pub struct GcKill {
     pub absent_secs: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct PersistedState {
+    #[serde(default)]
+    entries: Vec<GcEntry>,
+}
+
 /// Tracks spawned puppet jobs and kills abandoned ones after grace expires.
 pub struct PuppetGc {
-    _state_dir: PathBuf,
+    state_dir: PathBuf,
     config: GcConfig,
-    _entries: Mutex<Vec<GcEntry>>,
+    entries: Mutex<Vec<GcEntry>>,
 }
 
 impl PuppetGc {
     pub fn new(state_dir: PathBuf, config: GcConfig) -> Self {
+        let initial = load_state(&state_dir).unwrap_or_default();
         Self {
-            _state_dir: state_dir,
+            state_dir,
             config,
-            _entries: Mutex::new(Vec::new()),
+            entries: Mutex::new(initial.entries),
         }
     }
 
@@ -144,27 +337,54 @@ impl PuppetGc {
         self.config
     }
 
+    /// Create an empty per-job controller file under `<MOCO_DIR>/puppet-controllers/<token>`.
     pub fn allocate_controller_file(&self) -> Result<PathBuf, String> {
-        Err("not implemented".to_owned())
+        let dir = self.state_dir.join(CONTROLLERS_DIR);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let token = kudo_worker::new_lease_id()
+            .map_err(|e| format!("cannot generate controller file token: {e}"))?;
+        let path = dir.join(token);
+        std::fs::write(&path, "")
+            .map_err(|e| format!("cannot create controller file {}: {e}", path.display()))?;
+        Ok(path)
     }
 
+    /// Record a newly spawned puppet job and persist atomically.
     pub fn register_at(
         &self,
-        _job_id: String,
-        _controller_file: PathBuf,
-        _now: u64,
+        job_id: String,
+        controller_file: PathBuf,
+        now: u64,
     ) -> Result<(), String> {
-        Err("not implemented".to_owned())
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.push(GcEntry {
+            job_id,
+            controller_file,
+            controller: None,
+            spawned_at: now,
+            missing_since: None,
+        });
+        save_state_atomic(&self.state_dir, &guard)
     }
 
+    /// Record a newly spawned puppet job at the current wall-clock time.
     pub fn register(&self, job_id: String, controller_file: PathBuf) -> Result<(), String> {
-        self.register_at(job_id, controller_file, 0)
+        self.register_at(job_id, controller_file, unix_now())
     }
 
+    /// Snapshot of currently tracked GC entries.
     pub fn tracked(&self) -> Vec<GcEntry> {
-        Vec::new()
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
+    /// Read-only GC status summary.
     pub fn status(&self) -> GcStatusReply {
         GcStatusReply {
             grace_secs: self.config.grace_secs,
@@ -173,22 +393,198 @@ impl PuppetGc {
         }
     }
 
-    pub fn has_live_tracked(&self, _registry: &JobRegistry) -> bool {
-        false
+    /// True if at least one tracked puppet job is still live in `registry`.
+    pub fn has_live_tracked(&self, registry: &JobRegistry) -> bool {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.iter().any(|entry| is_job_live(registry, &entry.job_id))
     }
 
+    /// True if any entries (live or recently exited) are currently tracked.
+    pub fn has_any_tracked(&self) -> bool {
+        !self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
+
+    /// Advance GC state at timestamp `now`, killing any puppet past grace.
     pub fn tick_at(
         &self,
-        _registry: &JobRegistry,
-        _liveness: &dyn SessionLiveness,
-        _now: u64,
+        registry: &JobRegistry,
+        liveness: &dyn SessionLiveness,
+        now: u64,
     ) -> Vec<GcKill> {
-        Vec::new()
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let old_entries = std::mem::take(&mut *guard);
+        let mut remaining = Vec::with_capacity(old_entries.len());
+        let mut kills = Vec::new();
+        let mut changed = false;
+
+        for mut entry in old_entries {
+            // Exited or manually released job drops out of tracking cleanly.
+            if !is_job_live(registry, &entry.job_id) {
+                let _ = std::fs::remove_file(&entry.controller_file);
+                changed = true;
+                continue;
+            }
+
+            // Refresh controller id from the per-job file; a change resets missing_since.
+            if let Some(file_ctrl) = read_controller_file(&entry.controller_file)
+                && entry.controller.as_deref() != Some(file_ctrl.as_str())
+            {
+                entry.controller = Some(file_ctrl);
+                entry.missing_since = None;
+                changed = true;
+            }
+
+            match entry.controller.clone() {
+                None => {
+                    if self.config.unpaired_grace_secs > 0 {
+                        let elapsed = now.saturating_sub(entry.spawned_at);
+                        if elapsed >= self.config.unpaired_grace_secs {
+                            let _ = registry.kill(&JobId(entry.job_id.clone()), &Caller::Console);
+                            eprintln!(
+                                "puppet-gc: killed job {} (controller=<unpaired>, absent={}s)",
+                                entry.job_id, elapsed
+                            );
+                            let _ = std::fs::remove_file(&entry.controller_file);
+                            kills.push(GcKill {
+                                job_id: entry.job_id,
+                                controller: None,
+                                absent_secs: elapsed,
+                            });
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    remaining.push(entry);
+                }
+                Some(ctrl) => {
+                    if self.config.grace_secs == 0 {
+                        remaining.push(entry);
+                        continue;
+                    }
+                    match liveness.check(&ctrl) {
+                        Liveness::Live => {
+                            if entry.missing_since.take().is_some() {
+                                changed = true;
+                            }
+                            remaining.push(entry);
+                        }
+                        Liveness::Unknown => {
+                            // Unknown never advances missing_since and never kills.
+                            remaining.push(entry);
+                        }
+                        Liveness::Absent => {
+                            let since = match entry.missing_since {
+                                Some(t) => t,
+                                None => {
+                                    entry.missing_since = Some(now);
+                                    changed = true;
+                                    now
+                                }
+                            };
+                            let absent_secs = now.saturating_sub(since);
+                            if absent_secs >= self.config.grace_secs {
+                                let _ =
+                                    registry.kill(&JobId(entry.job_id.clone()), &Caller::Console);
+                                eprintln!(
+                                    "puppet-gc: killed job {} (controller={}, absent={}s)",
+                                    entry.job_id, ctrl, absent_secs
+                                );
+                                let _ = std::fs::remove_file(&entry.controller_file);
+                                kills.push(GcKill {
+                                    job_id: entry.job_id,
+                                    controller: Some(ctrl),
+                                    absent_secs,
+                                });
+                                changed = true;
+                                continue;
+                            }
+                            remaining.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        *guard = remaining;
+        if changed && let Err(e) = save_state_atomic(&self.state_dir, &guard) {
+            eprintln!("puppet-gc: failed to persist {GC_STATE_FILE}: {e}");
+        }
+        kills
     }
 
+    /// Advance GC state at the current wall-clock time.
     pub fn tick(&self, registry: &JobRegistry, liveness: &dyn SessionLiveness) -> Vec<GcKill> {
-        self.tick_at(registry, liveness, 0)
+        self.tick_at(registry, liveness, unix_now())
     }
+}
+
+fn is_job_live(registry: &JobRegistry, job_id: &str) -> bool {
+    registry
+        .status_of(&JobId(job_id.to_owned()))
+        .is_some_and(|status| !status.is_terminal())
+}
+
+fn read_controller_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn load_state(state_dir: &Path) -> Option<PersistedState> {
+    let path = state_dir.join(GC_STATE_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(PersistedState::default()),
+        Err(e) => {
+            eprintln!("puppet-gc: cannot read {}: {e}", path.display());
+            return None;
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(state) => Some(state),
+        Err(e) => {
+            eprintln!("puppet-gc: corrupted {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+fn save_state_atomic(state_dir: &Path, entries: &[GcEntry]) -> Result<(), String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|e| format!("cannot create {}: {e}", state_dir.display()))?;
+    let payload = serde_json::to_vec_pretty(&PersistedState {
+        entries: entries.to_vec(),
+    })
+    .map_err(|e| format!("cannot encode {GC_STATE_FILE}: {e}"))?;
+    let nonce = kudo_worker::new_lease_id()
+        .map_err(|e| format!("cannot generate temp file nonce: {e}"))?;
+    let tmp = state_dir.join(format!(".{GC_STATE_FILE}.{nonce}.tmp"));
+    let target = state_dir.join(GC_STATE_FILE);
+    std::fs::write(&tmp, payload)
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &target)
+        .map_err(|e| format!("cannot rename {} -> {}: {e}", tmp.display(), target.display()))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 #[cfg(test)]

@@ -75,6 +75,8 @@ pub struct OrphansReply {
     pub root: Option<PathBuf>,
     pub orphans: Vec<OrphanWorktree>,
     pub kept: Vec<KeptWorktree>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gc: Vec<crate::puppet_gc::GcEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -335,6 +337,7 @@ impl WorktreeManager {
                 root: None,
                 orphans: Vec::new(),
                 kept,
+                gc: Vec::new(),
             });
         };
         if !raw_root.is_dir() {
@@ -342,6 +345,7 @@ impl WorktreeManager {
                 root: Some(raw_root.clone()),
                 orphans: Vec::new(),
                 kept,
+                gc: Vec::new(),
             });
         }
         let canonical_root =
@@ -386,6 +390,7 @@ impl WorktreeManager {
             root: Some(canonical_root),
             orphans,
             kept,
+            gc: Vec::new(),
         })
     }
 }
