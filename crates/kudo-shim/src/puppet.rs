@@ -1267,7 +1267,11 @@ fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let nonce = kudo_worker::new_lease_id()?;
     let tmp = dir.join(format!(".{file_name}.{nonce}.tmp"));
     std::fs::write(&tmp, content)?;
-    std::fs::rename(tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

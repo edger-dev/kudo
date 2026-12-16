@@ -449,18 +449,28 @@ impl PuppetGc {
                     if self.config.unpaired_grace_secs > 0 {
                         let elapsed = now.saturating_sub(entry.spawned_at);
                         if elapsed >= self.config.unpaired_grace_secs {
-                            let _ = registry.kill(&JobId(entry.job_id.clone()), &Caller::Console);
-                            eprintln!(
-                                "puppet-gc: killed job {} (controller=<unpaired>, absent={}s)",
-                                entry.job_id, elapsed
-                            );
-                            let _ = std::fs::remove_file(&entry.controller_file);
-                            kills.push(GcKill {
-                                job_id: entry.job_id,
-                                controller: None,
-                                absent_secs: elapsed,
-                            });
-                            changed = true;
+                            match registry.kill(&JobId(entry.job_id.clone()), &Caller::Console) {
+                                Ok(()) => {
+                                    eprintln!(
+                                        "puppet-gc: killed job {} (controller=<unpaired>, absent={}s)",
+                                        entry.job_id, elapsed
+                                    );
+                                    let _ = std::fs::remove_file(&entry.controller_file);
+                                    kills.push(GcKill {
+                                        job_id: entry.job_id,
+                                        controller: None,
+                                        absent_secs: elapsed,
+                                    });
+                                    changed = true;
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "puppet-gc: failed to kill unpaired job {}: {e}",
+                                        entry.job_id
+                                    );
+                                    remaining.push(entry);
+                                }
+                            }
                             continue;
                         }
                     }
@@ -493,19 +503,29 @@ impl PuppetGc {
                             };
                             let absent_secs = now.saturating_sub(since);
                             if absent_secs >= self.config.grace_secs {
-                                let _ =
-                                    registry.kill(&JobId(entry.job_id.clone()), &Caller::Console);
-                                eprintln!(
-                                    "puppet-gc: killed job {} (controller={}, absent={}s)",
-                                    entry.job_id, ctrl, absent_secs
-                                );
-                                let _ = std::fs::remove_file(&entry.controller_file);
-                                kills.push(GcKill {
-                                    job_id: entry.job_id,
-                                    controller: Some(ctrl),
-                                    absent_secs,
-                                });
-                                changed = true;
+                                match registry.kill(&JobId(entry.job_id.clone()), &Caller::Console)
+                                {
+                                    Ok(()) => {
+                                        eprintln!(
+                                            "puppet-gc: killed job {} (controller={}, absent={}s)",
+                                            entry.job_id, ctrl, absent_secs
+                                        );
+                                        let _ = std::fs::remove_file(&entry.controller_file);
+                                        kills.push(GcKill {
+                                            job_id: entry.job_id,
+                                            controller: Some(ctrl),
+                                            absent_secs,
+                                        });
+                                        changed = true;
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "puppet-gc: failed to kill job {} (controller={}): {e}",
+                                            entry.job_id, ctrl
+                                        );
+                                        remaining.push(entry);
+                                    }
+                                }
                                 continue;
                             }
                             remaining.push(entry);
@@ -576,8 +596,15 @@ fn save_state_atomic(state_dir: &Path, entries: &[GcEntry]) -> Result<(), String
     let target = state_dir.join(GC_STATE_FILE);
     std::fs::write(&tmp, payload)
         .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &target)
-        .map_err(|e| format!("cannot rename {} -> {}: {e}", tmp.display(), target.display()))
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "cannot rename {} -> {}: {e}",
+            tmp.display(),
+            target.display()
+        ));
+    }
+    Ok(())
 }
 
 fn unix_now() -> u64 {
