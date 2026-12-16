@@ -1014,7 +1014,7 @@ impl ContextStore {
         };
         let mut metadata = meta([(KIND, "item"), (CONTEXT, &ctx.0), (SEQ, &seq)]);
         if let Some(due) = due {
-            metadata.insert(DUE.to_owned(), due.to_string());
+            metadata.insert(DUE.to_owned(), format_due(due));
         }
         if !after.is_empty() {
             metadata.insert(
@@ -1965,7 +1965,7 @@ fn kudo_schema_doc() -> SchemaDoc {
             ("attempt".into(), "int".into()),
             ("seq".into(), "int".into()),
             ("check".into(), "bool".into()),
-            ("downgraded".into(), "bool".into()),
+            ("downgraded".into(), "int".into()),
         ]),
     }
 }
@@ -2710,9 +2710,25 @@ fn split_ids(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// An item's due time, if it has one.
+/// Format a due time as canonical RFC 3339 UTC for `kudo::due` (`time` in
+/// `kudo-schema`), falling back to raw epoch seconds only if out of range.
+fn format_due(due: Now) -> String {
+    jiff::Timestamp::from_second(due)
+        .map(|ts| ts.to_string())
+        .unwrap_or_else(|_| due.to_string())
+}
+
+/// An item's due time, if it has one. Accepts canonical RFC 3339 timestamps
+/// as well as legacy Unix-epoch-second strings written before `kudo-schema`.
 fn due_of(event: &IndexedEvent) -> Option<Now> {
-    field(event, DUE).parse().ok()
+    let raw = field(event, DUE);
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<jiff::Timestamp>()
+        .ok()
+        .map(|ts| ts.as_second())
+        .or_else(|| raw.parse().ok())
 }
 
 fn seq_of(event: &IndexedEvent) -> u64 {
@@ -3099,6 +3115,87 @@ mod tests {
         assert_eq!(tips[0].metadata.get(KIND).map(String::as_str), Some("head"));
         assert!(!tips[0].metadata.contains_key("title"));
         assert!(!tips[0].metadata.contains_key(WORKTREE));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn due_and_downgraded_metadata_match_kudo_schema_with_zero_diagnostics() {
+        let dir = std::env::temp_dir().join(format!(
+            "kudo-context-schema-clean-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let store = ContextStore::init(&dir).unwrap();
+        let ctx = store.create_context("schema-clean", "h0\n", T0).unwrap();
+        let due_at = T0 + 60;
+        let item = store
+            .enqueue_with_dependencies(&ctx, "scheduled work", Some(due_at), &[], T0 + 1)
+            .unwrap();
+
+        // `kudo::due` must be written as RFC 3339 and round-trip back to `due_at`.
+        let view = store.view().unwrap();
+        let ev = view.birth_of(&item.0).unwrap();
+        let raw_due = ev.metadata.get(DUE).map(String::as_str).unwrap_or("");
+        assert!(
+            raw_due.parse::<jiff::Timestamp>().is_ok(),
+            "expected RFC 3339 kudo::due, got {raw_due:?}"
+        );
+        assert_eq!(due_of(ev), Some(due_at));
+
+        // Claim and submit the RFC-3339 due item so `kudo::downgraded` and `kudo::evidence`
+        // are written too.
+        let claim = store
+            .pull(&ctx, "lease-clean", T0 + 60, 600)
+            .unwrap()
+            .expect("claimable once due");
+        assert_eq!(claim.item.id, item);
+        let sub = Submission {
+            head: "h1\n".into(),
+            log: "done".into(),
+            established: vec![crate::Established {
+                claim: "unbacked claim to trigger downgrade".into(),
+                evidence: vec![],
+            }],
+            ..Default::default()
+        };
+        let done = store.submit(&claim.id, &sub, T0 + 61).unwrap();
+        assert_eq!(done.downgraded.len(), 1);
+        assert_eq!(
+            store.measures(&ctx).unwrap().downgraded_submissions,
+            Some(1)
+        );
+
+        // Plain Index::load using the persisted `kudo-schema` must have zero diagnostics
+        // on freshly written events (context, RFC-3339 due item, claim, submission).
+        let kin_root = kinora_root(&dir);
+        let plain_idx = Index::load(&kin_root, IndexOptions::default()).unwrap();
+        assert!(
+            plain_idx.diagnostics().is_empty(),
+            "unexpected diagnostics on freshly written kudo-context events: {:#?}",
+            plain_idx.diagnostics()
+        );
+
+        // Legacy Unix-epoch `kudo::due` events must still be readable.
+        let legacy_item = store
+            .put(
+                "markdown",
+                format!("<!-- kudo item {} #2 -->\nlegacy due", ctx.0).into_bytes(),
+                meta([
+                    (KIND, "item"),
+                    (CONTEXT, &ctx.0),
+                    (SEQ, "2"),
+                    (DUE, &(T0 + 120).to_string()),
+                ]),
+                None,
+                T0 + 62,
+            )
+            .unwrap();
+        let view = store.view().unwrap();
+        let legacy_ev = view.birth_of(&legacy_item.id).unwrap();
+        assert_eq!(due_of(legacy_ev), Some(T0 + 120));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
