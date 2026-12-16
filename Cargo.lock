@@ -4271,7 +4271,9 @@ dependencies = [
  "facet-json 0.50.0-rc.5",
  "hub-protocol",
  "kudo-context",
+ "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -4512,7 +4514,7 @@ dependencies = [
 [[package]]
 name = "moco-core"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=d347e27#d347e271091469010a90d2b8081d8f885301ac04"
+source = "git+https://github.com/edger-dev/moco?rev=caa6457#caa6457f42a4547439a8d2699adf28d615e56331"
 dependencies = [
  "facet 0.43.2",
  "moco-internals",
@@ -4522,7 +4524,7 @@ dependencies = [
 [[package]]
 name = "moco-internals"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=d347e27#d347e271091469010a90d2b8081d8f885301ac04"
+source = "git+https://github.com/edger-dev/moco?rev=caa6457#caa6457f42a4547439a8d2699adf28d615e56331"
 dependencies = [
  "facet 0.43.2",
  "facet-styx 1.0.1",
@@ -4532,7 +4534,7 @@ dependencies = [
 [[package]]
 name = "moco-job"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=d347e27#d347e271091469010a90d2b8081d8f885301ac04"
+source = "git+https://github.com/edger-dev/moco?rev=caa6457#caa6457f42a4547439a8d2699adf28d615e56331"
 dependencies = [
  "facet 0.43.2",
  "facet-styx 1.0.1",
@@ -4544,7 +4546,7 @@ dependencies = [
 [[package]]
 name = "moco-macros"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=d347e27#d347e271091469010a90d2b8081d8f885301ac04"
+source = "git+https://github.com/edger-dev/moco?rev=caa6457#caa6457f42a4547439a8d2699adf28d615e56331"
 dependencies = [
  "moco-internals",
 ]
