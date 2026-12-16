@@ -35,11 +35,41 @@ pub struct StartChoiceRequest {
     pub cwd: Option<String>,
     #[serde(default)]
     pub caller_cwd: String,
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct StartChoiceReply {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct KeptWorktree {
+    pub job_id: String,
+    pub source_cwd: String,
+    pub worktree_path: String,
+    pub branch: String,
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct OrphanWorktree {
+    pub path: String,
+    pub branch: Option<String>,
+    pub dirty: bool,
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct OrphansReply {
+    pub root: Option<String>,
+    pub orphans: Vec<OrphanWorktree>,
+    pub kept: Vec<KeptWorktree>,
 }
 
 async fn route(
@@ -93,6 +123,17 @@ pub async fn start(
     let bytes = route(hub, target, connector, "start", payload).await?;
     serde_json::from_slice(&bytes)
         .map_err(|e| ShimError::Hub(format!("could not decode choice start reply: {e}")))
+}
+
+/// Report orphan worktrees under `KUDO_NODE_WORKTREE_ROOT` (read-only).
+pub async fn orphans(
+    hub: &HubClient,
+    target: Target,
+    connector: &str,
+) -> Result<OrphansReply, ShimError> {
+    let bytes = route(hub, target, connector, "orphans", b"{}".to_vec()).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ShimError::Hub(format!("could not decode orphans reply: {e}")))
 }
 
 /// Render choice recipes for `recipes` output.
@@ -163,10 +204,11 @@ pub async fn start_node_recipe(
     name: String,
     variant: Option<String>,
     cwd: Option<String>,
+    worktree: bool,
     caller: moco_job::wire::WireCaller,
     caller_cwd: String,
 ) -> Result<crate::jobs::Started, ShimError> {
-    if variant.is_some() || cwd.is_some() {
+    if variant.is_some() || cwd.is_some() || worktree {
         let reply = start(
             hub,
             target.clone(),
@@ -176,10 +218,14 @@ pub async fn start_node_recipe(
                 variant,
                 cwd,
                 caller_cwd,
+                worktree,
             },
         )
         .await?;
-        return crate::jobs::probe_started(hub, target, job_connector, reply.id).await;
+        let mut started = crate::jobs::probe_started(hub, target, job_connector, reply.id).await?;
+        started.worktree = reply.worktree;
+        started.branch = reply.branch;
+        return Ok(started);
     }
 
     match crate::jobs::start_named_gated(

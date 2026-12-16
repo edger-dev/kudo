@@ -558,6 +558,7 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
             variant: Some("free-text".into()),
             cwd: Some("/tmp".into()),
             caller_cwd: "/tmp".into(),
+            worktree: false,
         },
     )
     .await
@@ -574,6 +575,7 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
             variant: Some("seeded".into()),
             cwd: Some("/etc".into()),
             caller_cwd: "/tmp".into(),
+            worktree: false,
         },
     )
     .await
@@ -591,6 +593,7 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
             variant: Some("unseeded".into()),
             cwd: Some("/tmp".into()),
             caller_cwd: "/tmp".into(),
+            worktree: false,
         },
     )
     .await
@@ -610,6 +613,7 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
             variant: Some("barred".into()),
             cwd: Some("/tmp".into()),
             caller_cwd: "/tmp".into(),
+            worktree: false,
         },
     )
     .await
@@ -684,6 +688,7 @@ async fn plain_node_recipe_start_of_choice_recipe_explains_required_variant_and_
         "puppet".into(),
         None,
         None,
+        false,
         WireCaller::Session { cwd: "/tmp".into() },
         "/tmp".into(),
     )

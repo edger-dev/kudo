@@ -641,6 +641,10 @@ pub struct Started {
     /// The status it was seen in just after the start: already terminal when
     /// a deny rule refused it (or it finished at once).
     pub status: moco_job::JobStatus,
+    /// Isolated git worktree path when started with `worktree: true`.
+    pub worktree: Option<String>,
+    /// Isolated git branch name when started with `worktree: true`.
+    pub branch: Option<String>,
 }
 
 /// Inspect a newly-started job to see whether it is waiting for a verdict or
@@ -666,6 +670,8 @@ pub async fn probe_started(
         id,
         waiting: status == moco_job::JobStatus::PendingApproval,
         status,
+        worktree: None,
+        branch: None,
     })
 }
 

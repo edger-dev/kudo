@@ -94,6 +94,11 @@ pub struct StartNamedArgs {
     /// in (must be one of the recipe's listed cwds; never free text).
     #[serde(default)]
     pub cwd: Option<String>,
+    /// For a node choice recipe (`puppets.styx`): isolate the spawned puppet in
+    /// a fresh git worktree and branch derived node-side under
+    /// `KUDO_NODE_WORKTREE_ROOT` from `cwd`'s `HEAD`.
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 /// Restart a declared job.
@@ -1125,10 +1130,11 @@ impl ShimServer {
             Ok(hub) => hub,
             Err(no_hub) => return Ok(no_hub),
         };
-        let has_choice_args = args.variant.is_some() || args.cwd.is_some();
+        let has_choice_args = args.variant.is_some() || args.cwd.is_some() || args.worktree;
         if has_choice_args && !args.node_recipe {
             return reply(Err(crate::error::ShimError::Hub(
-                "`variant` and `cwd` are only valid with `node_recipe: true`".to_owned(),
+                "`variant`, `cwd`, and `worktree` are only valid with `node_recipe: true`"
+                    .to_owned(),
             )));
         }
         let tgt = target(&args.node, &args.link);
@@ -1146,6 +1152,7 @@ impl ShimServer {
                 args.name,
                 args.variant,
                 args.cwd,
+                args.worktree,
                 jobs::session_caller(),
                 caller_cwd,
             )
@@ -1357,9 +1364,14 @@ impl ShimServer {
                 .await;
         }
         reply(started.map(|s| {
+            let wt_note = match (&s.worktree, &s.branch) {
+                (Some(wt), Some(br)) => format!(" (worktree: {wt}, branch: {br})"),
+                (Some(wt), None) => format!(" (worktree: {wt})"),
+                _ => String::new(),
+            };
             if let Some(end) = &ended {
                 format!(
-                    "job {} ended {}{} under {}{cite_end}",
+                    "job {} ended {}{} under {}{wt_note}{cite_end}",
                     s.id,
                     jobs::status_word(&end.status),
                     jobs::end_note(&end.status),
@@ -1367,14 +1379,14 @@ impl ShimServer {
                 )
             } else if s.waiting {
                 format!(
-                    "job {} is waiting for the author's verdict on node {node}{cite}: no rule \
+                    "job {} is waiting for the author's verdict on node {node}{wt_note}{cite}: no rule \
                      allows this exact argv there. job_wait it — it runs once approved, or \
                      comes back denied (an unanswered request is denied after the node's \
                      timeout, 30 minutes by default).",
                     s.id
                 )
             } else {
-                format!("started job {}{cite}", s.id)
+                format!("started job {}{wt_note}{cite}", s.id)
             }
         }))
     }
