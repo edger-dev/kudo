@@ -17,6 +17,8 @@ use moco_job::{JobRegistry, JobRequest, Scope};
 use node::connector::Connector;
 use serde::{Deserialize, Serialize};
 
+use crate::worktree::WorktreeManager;
+
 /// The connector id a node offers choice recipes under.
 pub const PUPPETS_CONNECTOR: &str = "puppets-0";
 
@@ -50,6 +52,7 @@ pub struct ChoiceRecipesReply {
 }
 
 /// Wire request for `puppets-0` `start`.
+// implements: 94a4b7f8a22776ff21d2f4bae775a83953e57f8f0576c8b1ba75d629d48b333e@94a4b7f8a22776ff21d2f4bae775a83953e57f8f0576c8b1ba75d629d48b333e
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct StartChoiceRequest {
     pub name: String,
@@ -59,12 +62,18 @@ pub struct StartChoiceRequest {
     pub cwd: Option<String>,
     #[serde(default)]
     pub caller_cwd: String,
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 /// Wire reply for `puppets-0` `start`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct StartChoiceReply {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 impl ChoiceRecipe {
@@ -407,16 +416,28 @@ impl<'a> Parser<'a> {
 pub struct PuppetsConnector {
     id: String,
     registry: Arc<JobRegistry>,
+    worktrees: Arc<WorktreeManager>,
     home_override: Option<PathBuf>,
 }
 
 impl PuppetsConnector {
     pub fn new(id: impl Into<String>, registry: Arc<JobRegistry>) -> Self {
+        let allowed_root = registry
+            .policy()
+            .map(|p| p.allowed_root().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let worktrees = Arc::new(WorktreeManager::new(registry.dir(), None, allowed_root));
         Self {
             id: id.into(),
             registry,
+            worktrees,
             home_override: None,
         }
+    }
+
+    pub fn with_worktrees(mut self, worktrees: Arc<WorktreeManager>) -> Self {
+        self.worktrees = worktrees;
+        self
     }
 
     #[cfg(test)]
@@ -473,22 +494,68 @@ impl PuppetsConnector {
             ));
         }
         let (argv, raw_cwd) = recipe.expand(req.variant.as_deref(), req.cwd.as_deref())?;
-        let cwd = std::fs::canonicalize(&raw_cwd)
+        let source_cwd = std::fs::canonicalize(&raw_cwd)
             .map_err(|e| format!("cannot canonicalize cwd {}: {e}", raw_cwd.display()))?;
         if let Some(program) = argv.first() {
             let home = self.home_dir()?;
-            check_trust(program, &cwd, &home)?;
+            check_trust(program, &source_cwd, &home)?;
         }
         let scope = if req.caller_cwd.is_empty() {
-            Scope::resolve(&cwd)
+            Scope::resolve(&source_cwd)
         } else {
             Scope::resolve(Path::new(&req.caller_cwd))
         };
-        let job = JobRequest::new(argv, cwd)
+
+        let created = if req.worktree {
+            let variant = req.variant.as_deref().unwrap_or("puppet");
+            Some(self.worktrees.create(&source_cwd, variant)?)
+        } else {
+            None
+        };
+        let job_cwd = created
+            .as_ref()
+            .map(|wt| wt.worktree_path.clone())
+            .unwrap_or(source_cwd);
+        let job = JobRequest::new(argv, job_cwd)
             .with_human_view(recipe.human_view)
             .in_scope(scope);
-        let id = self.registry.start(job).map_err(|e| e.to_string())?;
-        Ok(StartChoiceReply { id: id.0 })
+        let id = match self.registry.start(job) {
+            Ok(id) => id,
+            Err(e) => {
+                if let Some(wt) = &created {
+                    self.worktrees.rollback_unstarted(wt);
+                }
+                return Err(e.to_string());
+            }
+        };
+        let (worktree, branch) = match created {
+            Some(wt) => {
+                let wt_str = wt.worktree_path.display().to_string();
+                let br_str = wt.branch.clone();
+                if let Err(e) = self.worktrees.register(id.0.clone(), wt) {
+                    eprintln!("puppet-worktree: failed to record job {}: {e}", id.0);
+                }
+                (Some(wt_str), Some(br_str))
+            }
+            None => (None, None),
+        };
+        Ok(StartChoiceReply {
+            id: id.0,
+            worktree,
+            branch,
+        })
+    }
+
+    /// Report-only scan of orphan worktrees under `KUDO_NODE_WORKTREE_ROOT`.
+    // implements: 7035f2f24f01fba1924bcc7c2fca3b8a865904707a24fa2933086196d9547f97@7035f2f24f01fba1924bcc7c2fca3b8a865904707a24fa2933086196d9547f97
+    pub fn orphans(&self) -> Result<crate::worktree::OrphansReply, String> {
+        let extra_repos: Vec<PathBuf> = load_file(&self.registry.dir())
+            .unwrap_or_default()
+            .into_iter()
+            .flat_map(|r| r.cwds)
+            .map(PathBuf::from)
+            .collect();
+        self.worktrees.orphans(&self.registry, &extra_repos)
     }
 }
 
@@ -620,6 +687,11 @@ impl Connector for PuppetsConnector {
                 serde_json::to_vec(&reply)
                     .map_err(|e| NodeError::Rejected(format!("cannot encode start reply: {e}")))
             }
+            "orphans" => {
+                let reply = self.orphans().map_err(NodeError::Rejected)?;
+                serde_json::to_vec(&reply)
+                    .map_err(|e| NodeError::Rejected(format!("cannot encode orphans reply: {e}")))
+            }
             other => Err(NodeError::Rejected(format!(
                 "unknown choice-recipes method {other:?}"
             ))),
@@ -747,6 +819,7 @@ recipes (
                 variant: Some("pending".into()),
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
+                worktree: false,
             })
             .unwrap();
         let tail = registry.tail(&moco_job::JobId(pending.id), u64::MAX).unwrap();
@@ -758,6 +831,7 @@ recipes (
                 variant: Some("barred".into()),
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
+                worktree: false,
             })
             .unwrap();
         let tail = registry.tail(&moco_job::JobId(denied.id), u64::MAX).unwrap();
@@ -769,6 +843,7 @@ recipes (
                 variant: Some("ok".into()),
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
+                worktree: false,
             })
             .unwrap();
         let tail = registry.tail(&moco_job::JobId(allowed.id), u64::MAX).unwrap();
@@ -822,6 +897,7 @@ recipes (
                 variant: Some("deepseek".into()),
                 cwd: Some(link_repo.display().to_string()),
                 caller_cwd: String::new(),
+                worktree: false,
             })
             .unwrap_err();
         assert!(
@@ -849,6 +925,7 @@ recipes (
                 variant: Some("deepseek".into()),
                 cwd: Some(link_repo.display().to_string()),
                 caller_cwd: String::new(),
+                worktree: false,
             })
             .unwrap();
         let tail = registry.tail(&moco_job::JobId(started.id), u64::MAX).unwrap();
@@ -926,8 +1003,84 @@ recipes (
                 variant: Some("a".into()),
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
+                worktree: false,
             })
             .unwrap_err();
         assert!(err.contains("declared in both"), "{err}");
+    }
+
+    #[test]
+    fn choice_start_with_worktree_returns_path_branch_and_reaps_clean_exit() {
+        let seed = RuleSet::from_seed(SeedConfig {
+            allow: vec![vec!["true".into()]],
+            deny: vec![],
+        });
+        let registry = Arc::new(JobRegistry::with_policy(NodePolicy::new(seed, "/")).unwrap());
+        let base = registry.dir();
+        let repo = base.join("sample-repo");
+        let wt_root = base.join("wt-root");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "t@t"]);
+        run_git(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        std::fs::write(
+            base.join(PUPPETS_FILE),
+            format!(
+                r#"recipes (
+  {{
+    name puppet
+    about "test"
+    human_view @Terminal
+    variants {{ ok (true) }}
+    cwds ("{}")
+  }}
+)
+"#,
+                repo.display()
+            ),
+        )
+        .unwrap();
+
+        let worktrees = Arc::new(WorktreeManager::new(
+            base.clone(),
+            Some(wt_root.clone()),
+            base.clone(),
+        ));
+        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone())
+            .with_worktrees(worktrees.clone());
+
+        let started = connector
+            .start(StartChoiceRequest {
+                name: "puppet".into(),
+                variant: Some("ok".into()),
+                cwd: Some(repo.display().to_string()),
+                caller_cwd: "/tmp".into(),
+                worktree: true,
+            })
+            .unwrap();
+        let wt_path = PathBuf::from(started.worktree.as_deref().unwrap());
+        let branch = started.branch.as_deref().unwrap();
+        assert!(wt_path.exists());
+        assert!(branch.starts_with("puppet/"));
+        assert_eq!(registry.cwd_of(&moco_job::JobId(started.id.clone())), Some(wt_path.clone()));
+
+        registry.wait(&moco_job::JobId(started.id)).unwrap();
+        let reaped = worktrees.reap(&registry);
+        assert_eq!(reaped.len(), 1);
+        assert!(!wt_path.exists());
     }
 }

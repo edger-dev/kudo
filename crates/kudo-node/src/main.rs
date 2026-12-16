@@ -44,7 +44,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(HubEndpoint);
     // Every node runs governed; a broken policy stops the start, naming why.
     let policy = kudo_node::governance::policy_from(|k| std::env::var(k).ok())?;
-    let pane_cwd = kudo_node::worker::pane_cwd(policy.allowed_root());
+    let allowed_root = policy.allowed_root().to_path_buf();
+    let pane_cwd = kudo_node::worker::pane_cwd(&allowed_root);
 
     // **A stable state directory, or none of the durability is real.** The
     // engine's default is a per-process directory — right for a library, and
@@ -193,10 +194,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         node.clone(),
         seed_path,
     )));
-    connectors.register(Box::new(kudo_node::puppets::PuppetsConnector::new(
-        kudo_node::puppets::PUPPETS_CONNECTOR,
-        registry.clone(),
-    )));
+    let worktrees = Arc::new(kudo_node::worktree::WorktreeManager::from_env(
+        state.clone(),
+        allowed_root,
+    ));
+    connectors.register(Box::new(
+        kudo_node::puppets::PuppetsConnector::new(
+            kudo_node::puppets::PUPPETS_CONNECTOR,
+            registry.clone(),
+        )
+        .with_worktrees(worktrees.clone()),
+    ));
     // Worker panes: composed by this node, beside which kudo-shim is installed.
     let shim = std::env::current_exe()
         .ok()
@@ -232,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // crashes immediately, which is a backoff nobody had to design.
     let supervising = tokio::spawn({
         let registry = registry.clone();
+        let worktrees = worktrees.clone();
         async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -239,7 +248,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Blocking work off the async threads: settling a job reads
                 // files and reaps children.
                 let registry = registry.clone();
-                let _ = tokio::task::spawn_blocking(move || registry.supervise()).await;
+                let worktrees = worktrees.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    registry.supervise();
+                    worktrees.reap(&registry);
+                })
+                .await;
             }
         }
     });
