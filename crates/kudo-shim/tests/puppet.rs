@@ -1574,3 +1574,69 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
         ]
     );
 }
+
+#[test]
+fn puppet_state_writes_controller_file_atomically_on_hello_and_takeover() {
+    let store = store();
+    let session = "target-ctrl-file";
+    let ctrl_file = store.join("controller-id");
+    std::fs::write(&ctrl_file, "").unwrap();
+
+    // Enable puppet target mode.
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args(["puppet", "enable", "--role", "target", "--session", session])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    // First HELLO writes controller id atomically.
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::ctrl-first",
+            "--seq",
+            "0",
+        ])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("KUDO_PUPPET_CONTROLLER_FILE", &ctrl_file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&ctrl_file).unwrap(),
+        "hub::ctrl-first"
+    );
+
+    // Takeover overwrites controller file atomically and leaves no temp files behind.
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::ctrl-second",
+            "--seq",
+            "0",
+        ])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("KUDO_PUPPET_CONTROLLER_FILE", &ctrl_file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&ctrl_file).unwrap(),
+        "hub::ctrl-second"
+    );
+    let stray_temps: Vec<_> = std::fs::read_dir(&store)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(stray_temps.is_empty(), "leftover tmp files: {stray_temps:?}");
+}

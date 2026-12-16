@@ -23,6 +23,7 @@ pub mod files;
 pub mod governance;
 pub mod intake;
 pub mod job;
+pub mod puppet_gc;
 pub mod puppets;
 pub mod rules;
 pub mod worker;
