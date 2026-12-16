@@ -290,6 +290,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         initial: Duration::from_millis(200),
         max: Duration::from_secs(5),
     };
+    let mut reconnect_log = ReconnectLogger::new(
+        config.node.0.clone(),
+        config.link.0.clone(),
+        backoff.clone(),
+    );
     if matches!(config.hub.0.split_once("://"), Some(("ws" | "wss", _))) {
         node::reconnect::run_with(
             &config,
@@ -308,7 +313,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             tokio::time::sleep,
-            |_: DialOutcome| true,
+            |outcome: DialOutcome| {
+                if let Some(line) = reconnect_log.format(&outcome) {
+                    eprintln!("{line}");
+                }
+                true
+            },
         )
         .await;
     } else {
@@ -333,7 +343,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             },
             tokio::time::sleep,
-            |_: DialOutcome| true,
+            |outcome: DialOutcome| {
+                if let Some(line) = reconnect_log.format(&outcome) {
+                    eprintln!("{line}");
+                }
+                true
+            },
         )
         .await;
     }
@@ -342,11 +357,130 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Rate-limited journal formatter for hub reconnect outcomes.
+///
+/// Always logs connection drops; logs the first 3 consecutive dial failures,
+/// every backoff step increase, and once every 12 attempts (~1 min at 5s max
+/// backoff) during a sustained outage.
+struct ReconnectLogger {
+    node: String,
+    link: String,
+    backoff: Backoff,
+    consecutive_failures: u32,
+}
+
+impl ReconnectLogger {
+    const INITIAL_VERBOSE_ATTEMPTS: u32 = 3;
+    const SUSTAINED_OUTAGE_STRIDE: u32 = 12;
+
+    fn new(node: String, link: String, backoff: Backoff) -> Self {
+        Self {
+            node,
+            link,
+            backoff,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn format(&mut self, outcome: &DialOutcome) -> Option<String> {
+        match outcome {
+            DialOutcome::ConnectedThenDropped => {
+                let prev = std::mem::take(&mut self.consecutive_failures);
+                if prev > 0 {
+                    Some(format!(
+                        "kudo-node {:?} link {:?}: hub connection dropped (after {prev} prior failed attempt(s)) — re-dialing immediately",
+                        self.node, self.link
+                    ))
+                } else {
+                    Some(format!(
+                        "kudo-node {:?} link {:?}: hub connection dropped — re-dialing immediately",
+                        self.node, self.link
+                    ))
+                }
+            }
+            DialOutcome::Failed(err) => {
+                let prev_delay = self.backoff.delay(self.consecutive_failures);
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                let n = self.consecutive_failures;
+                let next_delay = self.backoff.delay(n);
+
+                let should_log = n <= Self::INITIAL_VERBOSE_ATTEMPTS
+                    || next_delay > prev_delay
+                    || n.is_multiple_of(Self::SUSTAINED_OUTAGE_STRIDE);
+                if !should_log {
+                    return None;
+                }
+                let delay_str = if next_delay.as_millis() < 1000 {
+                    format!("{}ms", next_delay.as_millis())
+                } else if next_delay.subsec_millis() == 0 {
+                    format!("{}s", next_delay.as_secs())
+                } else {
+                    format!("{:.1}s", next_delay.as_secs_f64())
+                };
+                Some(format!(
+                    "kudo-node {:?} link {:?}: hub dial failed (attempt #{n}): {err} — retrying in {delay_str}",
+                    self.node, self.link
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+    use super::*;
+
     #[test]
     fn installs_ring_crypto_provider() {
         super::install_ring_crypto_provider();
         assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
+
+    #[test]
+    fn reconnect_logger_logs_first_failures_backoff_steps_and_throttles_outage() {
+        let backoff = Backoff {
+            initial: Duration::from_millis(200),
+            max: Duration::from_secs(5),
+        };
+        let mut log = ReconnectLogger::new("yolo".into(), "stable".into(), backoff);
+        let fail = DialOutcome::Failed(node::DialError::Establish("connection refused".into()));
+
+        // Attempts 1..=6: first 3 always logged, 4..=6 step backoff (1.6s, 3.2s, 5s).
+        let mut logged_attempts = Vec::new();
+        for attempt in 1..=25 {
+            if let Some(line) = log.format(&fail) {
+                assert!(line.contains("\"yolo\"") && line.contains("\"stable\""));
+                assert!(line.contains(&format!("attempt #{attempt}")));
+                logged_attempts.push(attempt);
+            }
+        }
+        // Attempts 1,2,3 (initial), 4,5,6 (backoff steps to 5s cap), then 12, 24 (stride 12).
+        assert_eq!(logged_attempts, vec![1, 2, 3, 4, 5, 6, 12, 24]);
+    }
+
+    #[test]
+    fn reconnect_logger_always_logs_drop_and_resets_failure_count() {
+        let backoff = Backoff {
+            initial: Duration::from_millis(200),
+            max: Duration::from_secs(5),
+        };
+        let mut log = ReconnectLogger::new("yolo".into(), "stable".into(), backoff);
+        let fail = DialOutcome::Failed(node::DialError::Establish("connection refused".into()));
+
+        // First drop with no prior failures.
+        let line = log.format(&DialOutcome::ConnectedThenDropped).unwrap();
+        assert!(line.contains("dropped") && line.contains("re-dialing immediately"));
+
+        // Some failures, then connect-and-drop resets counter.
+        let _ = log.format(&fail);
+        let _ = log.format(&fail);
+        let drop_line = log.format(&DialOutcome::ConnectedThenDropped).unwrap();
+        assert!(drop_line.contains("after 2 prior failed attempt(s)"));
+
+        // Next failure starts fresh at attempt #1.
+        let next = log.format(&fail).unwrap();
+        assert!(next.contains("attempt #1"));
     }
 }
