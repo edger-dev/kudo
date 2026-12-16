@@ -147,6 +147,21 @@ pub async fn orphans(
         .map_err(|e| ShimError::Hub(format!("could not decode orphans reply: {e}")))
 }
 
+/// Fetch read-only per-session `.progress` records from a node's `puppets-0` connector.
+// implements: f76706a200a392110a71340d6abe811d172472703b8709a9d22d88ddf75e860b@f76706a200a392110a71340d6abe811d172472703b8709a9d22d88ddf75e860b
+pub async fn progress(
+    hub: &HubClient,
+    target: Target,
+    connector: &str,
+    sessions: Vec<String>,
+) -> Result<kudo_worker::puppet_progress::ProgressReply, ShimError> {
+    let payload = serde_json::to_vec(&kudo_worker::puppet_progress::ProgressRequest { sessions })
+        .map_err(|e| ShimError::Hub(format!("could not encode progress request: {e}")))?;
+    let bytes = route(hub, target, connector, "progress", payload).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ShimError::Hub(format!("could not decode progress reply: {e}")))
+}
+
 /// Render choice recipes for `recipes` output.
 pub fn render_choice_recipes(reply: &ChoiceRecipesReply) -> String {
     reply

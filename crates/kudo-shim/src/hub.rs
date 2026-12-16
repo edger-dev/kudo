@@ -417,6 +417,16 @@ impl HubClient {
         Self::dial_with_endpoint(addr, Some(token.to_owned()), None, None, None).await
     }
 
+    /// Dial as a consumer with explicit credentials (for status-line / hook helpers).
+    pub async fn dial_consumer_with_credentials(
+        addr: &str,
+        token: Option<String>,
+        signing_key: Option<Arc<SigningKey>>,
+        access: Option<(String, String)>,
+    ) -> Result<Self, ShimError> {
+        Self::dial_with_endpoint(addr, token, None, signing_key, access).await
+    }
+
     /// Dial a short-lived session with explicit identity and credentials, so a
     /// hook can send a message whose `from` the hub authenticates.
     pub async fn dial_session_with_credentials(

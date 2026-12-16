@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 
 use hub_protocol::SessionMessage;
 use kudo_worker::SessionMailbox;
+use kudo_worker::puppet_progress::{
+    CallSample, PROGRESS_RING_CAP, PROGRESS_VERSION, ProgressRecord, extract_target,
+    fingerprint_call, is_mutating_tool, short_sha256_hex,
+};
 use serde_json::{Map, Value, json};
 
 /// Where puppet state and generations live under the mailbox parent.
@@ -405,6 +409,8 @@ pub fn disable(parent: &Path, session: &str) {
     let _ = std::fs::remove_file(hub_hint_path(parent, session));
     let _ = std::fs::remove_file(notify_dedupe_path(parent, session));
     let _ = std::fs::remove_file(notify_lock_path(parent, session));
+    let _ = std::fs::remove_file(progress_path(parent, session));
+    let _ = std::fs::remove_file(line_cache_path(parent, session));
 }
 
 /// A six-digit code: four bytes from the kernel, or the clock as a fallback.
@@ -857,22 +863,24 @@ pub const NOTIFY_COMMAND: &str = "kudo-shim puppet notify";
 /// How long a status hook may run (bounded by a 3 s hub budget inside).
 pub const NOTIFY_TIMEOUT: u64 = 10;
 
-/// The three Claude Code hook events puppet mode manages.
+/// The four Claude Code hook events puppet mode manages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PuppetHook {
     Wake,
     Started,
     Waiting,
+    PostToolUse,
 }
 
 impl PuppetHook {
-    const ALL: [Self; 3] = [Self::Wake, Self::Started, Self::Waiting];
+    const ALL: [Self; 4] = [Self::Wake, Self::Started, Self::Waiting, Self::PostToolUse];
 
     fn event(self) -> &'static str {
         match self {
             Self::Wake => "Stop",
             Self::Started => "UserPromptSubmit",
             Self::Waiting => "Notification",
+            Self::PostToolUse => "PostToolUse",
         }
     }
 
@@ -889,11 +897,12 @@ impl PuppetHook {
         }
         match self {
             Self::Wake => words.next() == Some("wait-message"),
-            Self::Started | Self::Waiting => {
-                let wanted = if self == Self::Started {
-                    "user-prompt-submit"
-                } else {
-                    "notification"
+            Self::Started | Self::Waiting | Self::PostToolUse => {
+                let wanted = match self {
+                    Self::Started => "user-prompt-submit",
+                    Self::Waiting => "notification",
+                    Self::PostToolUse => "post-tool-use",
+                    Self::Wake => unreachable!(),
                 };
                 words.next() == Some("puppet")
                     && words.next() == Some("notify")
@@ -914,11 +923,12 @@ impl PuppetHook {
                 "timeout": WAKE_TIMEOUT,
                 "asyncRewake": true,
             }),
-            Self::Started | Self::Waiting => {
-                let event = if self == Self::Started {
-                    "user-prompt-submit"
-                } else {
-                    "notification"
+            Self::Started | Self::Waiting | Self::PostToolUse => {
+                let event = match self {
+                    Self::Started => "user-prompt-submit",
+                    Self::Waiting => "notification",
+                    Self::PostToolUse => "post-tool-use",
+                    Self::Wake => unreachable!(),
                 };
                 json!({
                     "type": "command",
@@ -1260,6 +1270,7 @@ pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
 
 fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1272,6 +1283,178 @@ fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Path to the per-session `.progress` JSON file next to `.state` and `.notify`.
+// implements: 129e270bb39c4f994aa18f54a34fe77a32cb311616b479a848818ec2e500f55c@129e270bb39c4f994aa18f54a34fe77a32cb311616b479a848818ec2e500f55c
+pub fn progress_path(parent: &Path, session: &str) -> PathBuf {
+    state_dir(parent).join(format!("{}.progress", token(session)))
+}
+
+/// Path to the driver's cached `puppet line` output.
+pub fn line_cache_path(parent: &Path, session: &str) -> PathBuf {
+    state_dir(parent).join(format!("{}.line-cache", token(session)))
+}
+
+/// Load a session's `.progress` record if present and valid.
+pub fn load_progress(parent: &Path, session: &str) -> Option<ProgressRecord> {
+    let text = std::fs::read_to_string(progress_path(parent, session)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_progress(parent: &Path, session: &str, record: &ProgressRecord) {
+    if let Ok(json) = serde_json::to_string_pretty(record) {
+        let _ = write_file_atomic(&progress_path(parent, session), &json);
+    }
+}
+
+/// Initialize/reset `.progress` when a target prompt starts (`UserPromptSubmit`).
+pub fn start_progress(parent: &Path, session: &str, seq: u64, now: u64) {
+    let record = ProgressRecord {
+        version: PROGRESS_VERSION,
+        session: session.to_owned(),
+        seq,
+        in_flight: true,
+        started_at: now,
+        last_tool_at: None,
+        last_tool: None,
+        last_target: None,
+        diff_hash: None,
+        diff_changed_at: now,
+        calls: Vec::new(),
+    };
+    save_progress(parent, session, &record);
+}
+
+/// Mark `.progress` idle when a target completes its prompt (`puppet state --seq`).
+pub fn mark_progress_idle(parent: &Path, session: &str) {
+    let Some(mut record) = load_progress(parent, session) else {
+        return;
+    };
+    if record.in_flight {
+        record.in_flight = false;
+        save_progress(parent, session, &record);
+    }
+}
+
+/// Compute a 16-hex hash of `git diff --stat` + untracked file count in `cwd`.
+/// Returns `None` outside a git worktree or if git fails.
+pub fn compute_git_diff_hash(cwd: &Path) -> Option<String> {
+    let diff = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["diff", "--stat"])
+        .output()
+        .ok()?;
+    if !diff.status.success() {
+        return None;
+    }
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()?;
+    if !status.status.success() {
+        return None;
+    }
+    let untracked = String::from_utf8_lossy(&status.stdout)
+        .lines()
+        .filter(|line| line.starts_with("?? "))
+        .count();
+    let mut payload = diff.stdout;
+    payload.extend_from_slice(format!("\0untracked={untracked}\n").as_bytes());
+    Some(short_sha256_hex(&payload))
+}
+
+/// Record one `PostToolUse` hook event locally to `<session token>.progress`.
+///
+/// Only runs when `state.role == Some(Role::Target)` and a prompt is in flight
+/// (`state.started_seq > state.seq`). Never dials the hub or sends mail.
+pub fn record_post_tool_use(
+    parent: &Path,
+    session: &str,
+    state: &State,
+    input: &Value,
+    now: u64,
+) {
+    if state.role != Some(Role::Target) || state.started_seq <= state.seq {
+        return;
+    }
+    let Some(tool_name) = input.get("tool_name").and_then(Value::as_str) else {
+        return;
+    };
+    let tool_input = input.get("tool_input").unwrap_or(&Value::Null);
+    let cwd = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+
+    let mut record = load_progress(parent, session)
+        .filter(|rec| rec.seq == state.started_seq)
+        .unwrap_or_else(|| ProgressRecord {
+            version: PROGRESS_VERSION,
+            session: session.to_owned(),
+            seq: state.started_seq,
+            in_flight: true,
+            started_at: now,
+            last_tool_at: None,
+            last_tool: None,
+            last_target: None,
+            diff_hash: None,
+            diff_changed_at: now,
+            calls: Vec::new(),
+        });
+
+    if is_mutating_tool(tool_name)
+        && let Some(dir) = cwd.as_deref()
+        && let Some(new_hash) = compute_git_diff_hash(dir)
+        && record.diff_hash.as_deref() != Some(new_hash.as_str())
+    {
+        record.diff_hash = Some(new_hash);
+        record.diff_changed_at = now;
+    }
+
+    let fp = fingerprint_call(tool_name, tool_input);
+    record.calls.push(CallSample {
+        ts: now,
+        fingerprint: fp,
+        diff_hash: record.diff_hash.clone(),
+    });
+    if record.calls.len() > PROGRESS_RING_CAP {
+        let excess = record.calls.len() - PROGRESS_RING_CAP;
+        record.calls.drain(0..excess);
+    }
+
+    record.in_flight = true;
+    record.last_tool_at = Some(now);
+    record.last_tool = Some(tool_name.to_owned());
+    record.last_target = extract_target(tool_name, tool_input);
+
+    save_progress(parent, session, &record);
+}
+
+/// Read the cached `puppet line` output if younger than `ttl_secs`.
+pub fn read_line_cache(parent: &Path, session: &str, now: u64, ttl_secs: u64) -> Option<String> {
+    if ttl_secs == 0 {
+        return None;
+    }
+    let text = std::fs::read_to_string(line_cache_path(parent, session)).ok()?;
+    let (ts_line, body) = text.split_once('\n')?;
+    let ts: u64 = ts_line.trim().parse().ok()?;
+    if now.saturating_sub(ts) < ttl_secs {
+        Some(body.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Atomically write the cached `puppet line` output.
+pub fn write_line_cache(parent: &Path, session: &str, now: u64, line: &str) {
+    let payload = format!("{now}\n{line}");
+    let _ = write_file_atomic(&line_cache_path(parent, session), &payload);
 }
 
 #[cfg(test)]

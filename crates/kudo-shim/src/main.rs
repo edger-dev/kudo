@@ -383,6 +383,20 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
     let Some(state) = kudo_shim::puppet::load(&parent, &session) else {
         return 0;
     };
+    if event == "post-tool-use" {
+        let mut stdin_text = String::new();
+        if std::io::Read::read_to_string(&mut std::io::stdin().take(1 << 20), &mut stdin_text)
+            .is_err()
+        {
+            return 0;
+        }
+        let Ok(input) = serde_json::from_str::<serde_json::Value>(&stdin_text) else {
+            return 0;
+        };
+        let now = u64::try_from(unix_now()).unwrap_or(0);
+        kudo_shim::puppet::record_post_tool_use(&parent, &session, &state, &input, now);
+        return 0;
+    }
     let Some(controller) = state.controller.clone() else {
         return 0;
     };
@@ -413,6 +427,8 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
             let mut updated = fresh;
             updated.started_seq = *seq;
             let _ = kudo_shim::puppet::save(&parent, &session, &updated);
+            let now = u64::try_from(unix_now()).unwrap_or(0);
+            kudo_shim::puppet::start_progress(&parent, &session, *seq, now);
         }
     } else if let NotifyStatus::Waiting { seq, message } = &status {
         let Some(lock) = try_lock_notify(&parent, &session) else {
@@ -498,6 +514,165 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
     0
 }
 
+/// `kudo-shim puppet line [--session <id>] [--no-cache]`: compact status line
+/// for the human driving puppets. Runs in a status bar — never fails loudly
+/// (always exits 0) and caches results for ~15s in the driver's state dir.
+// implements: f76706a200a392110a71340d6abe811d172472703b8709a9d22d88ddf75e860b@f76706a200a392110a71340d6abe811d172472703b8709a9d22d88ddf75e860b
+async fn run_puppet_line(args: &[String]) -> i32 {
+    use std::collections::BTreeMap;
+
+    use hub_protocol::SigningKey;
+    use kudo_shim::puppet::{load_hub_hint, read_line_cache, write_line_cache};
+    use kudo_shim::puppets::DEFAULT_PUPPETS_CONNECTOR;
+    use kudo_shim::route::Target;
+    use kudo_worker::puppet_progress::{ProgressThresholds, format_segment};
+
+    let Ok((session, parent)) = puppet_target(args) else {
+        return 0;
+    };
+    let Some(state) = kudo_shim::puppet::load(&parent, &session) else {
+        return 0;
+    };
+    if state.role != Some(kudo_shim::puppet::Role::Drive) || state.peers.is_empty() {
+        return 0;
+    }
+
+    let now = u64::try_from(unix_now()).unwrap_or(0);
+    let no_cache = args.iter().any(|arg| arg == "--no-cache");
+    let ttl_secs = std::env::var("KUDO_PUPPET_LINE_CACHE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(15);
+    if !no_cache && let Some(cached) = read_line_cache(&parent, &session, now, ttl_secs) {
+        if !cached.is_empty() {
+            println!("{cached}");
+        }
+        return 0;
+    }
+
+    let (hint_addr, hint_env, _) = load_hub_hint(&parent, &session);
+    let addr = std::env::var("KUDO_HUB_ADDR")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or(hint_addr);
+    let Some(addr) = addr else {
+        println!("puppets: ?");
+        return 0;
+    };
+    let file_vars = hint_env
+        .or_else(kudo_shim::puppet::default_hub_env)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_env_file(&text))
+        .unwrap_or_default();
+    let file_var = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                file_vars
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            })
+    };
+    let token = file_var("HUB_AUTH_TOKEN");
+    let signing_key = file_var("HUB_PRIVATE_KEY_FILE").and_then(|path| {
+        SigningKey::from_private_file(kudo_worker::env::node_name(), path)
+            .ok()
+            .map(std::sync::Arc::new)
+    });
+    let access = file_var("CF_ACCESS_CLIENT_ID").zip(file_var("CF_ACCESS_CLIENT_SECRET"));
+
+    let budget = Duration::from_secs(3);
+    let thresholds = ProgressThresholds::from_env();
+    let peers = state.peers;
+
+    let fetch = async {
+        let hub =
+            kudo_shim::HubClient::dial_consumer_with_credentials(&addr, token, signing_key, access)
+                .await?;
+        let sessions = hub.sessions().await?;
+        let by_id: BTreeMap<String, hub_protocol::SessionInfo> =
+            sessions.into_iter().map(|s| (s.id.clone(), s)).collect();
+
+        // Group peers by resolved node so each node is queried once.
+        let mut by_node: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut peer_node: BTreeMap<String, String> = BTreeMap::new();
+        for peer in &peers {
+            let resolved_node = by_id
+                .get(&peer.id)
+                .map(|info| info.node.clone())
+                .or_else(|| peer.node.clone());
+            if let Some(node) = resolved_node {
+                by_node.entry(node.clone()).or_default().push(peer.id.clone());
+                peer_node.insert(peer.id.clone(), node);
+            }
+        }
+
+        let mut records = BTreeMap::new();
+        let mut failed_nodes = std::collections::BTreeSet::new();
+        for (node, node_sessions) in by_node {
+            match kudo_shim::puppets::progress(
+                &hub,
+                Target::node(&node),
+                DEFAULT_PUPPETS_CONNECTOR,
+                node_sessions,
+            )
+            .await
+            {
+                Ok(reply) => records.extend(reply.records),
+                Err(_) => {
+                    failed_nodes.insert(node);
+                }
+            }
+        }
+
+        let mut segments = Vec::with_capacity(peers.len());
+        for peer in &peers {
+            let label = by_id
+                .get(&peer.id)
+                .and_then(|info| {
+                    std::path::Path::new(&info.workspace)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| {
+                    let bare = peer
+                        .id
+                        .rsplit_once("::")
+                        .map_or(peer.id.as_str(), |(_, r)| r);
+                    bare.chars().take(8).collect()
+                });
+            if let Some(rec) = records.get(&peer.id) {
+                segments.push(format_segment(&label, rec, now, &thresholds));
+            } else if peer_node
+                .get(&peer.id)
+                .is_none_or(|n| failed_nodes.contains(n))
+            {
+                segments.push(format!("{label} ?"));
+            } else {
+                segments.push(format!("{label} #{} idle", peer.seq));
+            }
+        }
+        Ok::<String, kudo_shim::ShimError>(segments.join(" | "))
+    };
+
+    match tokio::time::timeout(budget, fetch).await {
+        Ok(Ok(line)) => {
+            write_line_cache(&parent, &session, now, &line);
+            if !line.is_empty() {
+                println!("{line}");
+            }
+        }
+        _ => {
+            println!("puppets: ?");
+        }
+    }
+    0
+}
+
 /// Parse simple `KEY=VALUE` lines from a sourced env file (no shell eval).
 fn parse_env_file(text: &str) -> Vec<(String, String)> {
     text.lines()
@@ -524,6 +699,9 @@ async fn run_puppet(args: &[String]) -> i32 {
     };
     if command == "notify" {
         return run_puppet_notify(&args[1..]).await;
+    }
+    if command == "line" {
+        return run_puppet_line(&args[1..]).await;
     }
     if command == "hook" {
         return install_wake_hook(args);
@@ -740,11 +918,16 @@ async fn run_puppet(args: &[String]) -> i32 {
             }
             match kudo_shim::puppet::save(&parent, &session, &state) {
                 Ok(()) => {
-                    if state.role == Some(kudo_shim::puppet::Role::Target)
-                        && let Some(controller) = recorded_controller.as_deref()
-                    {
-                        kudo_shim::puppet::write_controller_file_best_effort(controller);
-                        kudo_shim::puppet::rename_zellij_session_best_effort(controller, &session);
+                    if state.role == Some(kudo_shim::puppet::Role::Target) {
+                        if state.seq >= state.started_seq {
+                            kudo_shim::puppet::mark_progress_idle(&parent, &session);
+                        }
+                        if let Some(controller) = recorded_controller.as_deref() {
+                            kudo_shim::puppet::write_controller_file_best_effort(controller);
+                            kudo_shim::puppet::rename_zellij_session_best_effort(
+                                controller, &session,
+                            );
+                        }
                     }
                     0
                 }

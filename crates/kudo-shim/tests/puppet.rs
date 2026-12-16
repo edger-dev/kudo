@@ -575,6 +575,11 @@ fn puppet_hook_manages_status_hooks_alongside_wake() {
         1,
         "{text}"
     );
+    assert_eq!(
+        text.matches("kudo-shim puppet notify post-tool-use").count(),
+        1,
+        "{text}"
+    );
     assert!(text.contains("other-notify"), "{text}");
 
     assert!(
@@ -586,7 +591,7 @@ fn puppet_hook_manages_status_hooks_alongside_wake() {
         .success()
     );
     let text = std::fs::read_to_string(&settings).unwrap();
-    assert_eq!(text.matches("kudo-shim puppet notify").count(), 2, "{text}");
+    assert_eq!(text.matches("kudo-shim puppet notify").count(), 3, "{text}");
     assert!(text.contains("--session s2"), "{text}");
     assert!(!text.contains("--session s1"), "{text}");
 
@@ -1639,4 +1644,334 @@ fn puppet_state_writes_controller_file_atomically_on_hello_and_takeover() {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(stray_temps.is_empty(), "leftover tmp files: {stray_temps:?}");
+}
+
+#[test]
+fn puppet_notify_post_tool_use_tracks_progress_and_hashes_diff_only_on_mutating_tools() {
+    let store = store();
+    let repo = store.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "t@t"]);
+    run_git(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let session = "target-progress-1";
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "enable",
+            "--role",
+            "target",
+            "--code",
+            "123456",
+            "--session",
+            session,
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "ctrl-1",
+            "--seq",
+            "0",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    let post_tool = |tool_name: &str, tool_input: serde_json::Value| {
+        let payload = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "cwd": repo.display().to_string(),
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+            .args(["puppet", "notify", "post-tool-use", "--session", session])
+            .env("KUDO_CONTEXT_STORE", &store)
+            .env_remove("KUDO_SESSION_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+
+    // No prompt in flight (started_seq == seq == 0): post-tool-use is inert.
+    post_tool("Read", serde_json::json!({"file_path": "a.txt"}));
+    assert!(
+        kudo_shim::puppet::load_progress(&parent(&store), session).is_none(),
+        "must not write progress when idle"
+    );
+
+    // Simulate prompt #1 arriving via UserPromptSubmit (started_seq -> 1).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet",
+            "notify",
+            "user-prompt-submit",
+            "--session",
+            session,
+        ])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env_remove("KUDO_SESSION_ID")
+        .env_remove("KUDO_HUB_ADDR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let body = serde_json::json!({"prompt": "PUPPET 123456 #1: do work"}).to_string();
+        child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let rec0 = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert_eq!(rec0.seq, 1);
+    assert!(rec0.in_flight);
+    assert!(rec0.diff_hash.is_none());
+
+    // Read tool: records call, does NOT compute git diff hash.
+    post_tool("Read", serde_json::json!({"file_path": "a.txt"}));
+    let rec1 = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert_eq!(rec1.last_tool.as_deref(), Some("Read"));
+    assert_eq!(rec1.last_target.as_deref(), Some("a.txt"));
+    assert!(rec1.diff_hash.is_none(), "Read must not hash git diff");
+    assert_eq!(rec1.calls.len(), 1);
+
+    // Mutate file and fire Edit (mutating tool): computes git diff hash.
+    std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+    post_tool("Edit", serde_json::json!({"file_path": "a.txt"}));
+    let rec2 = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert_eq!(rec2.last_tool.as_deref(), Some("Edit"));
+    assert!(rec2.diff_hash.is_some(), "Edit must compute git diff hash");
+    let h1 = rec2.diff_hash.clone().unwrap();
+
+    // Add untracked file and fire Bash: diff hash changes.
+    std::fs::write(repo.join("untracked.txt"), "hi\n").unwrap();
+    post_tool("Bash", serde_json::json!({"command": "cargo test"}));
+    let rec3 = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert_ne!(rec3.diff_hash.as_deref(), Some(h1.as_str()));
+
+    // Ring buffer caps at 20 calls.
+    for i in 0..25 {
+        post_tool("Read", serde_json::json!({"file_path": format!("f{i}.rs")}));
+    }
+    let rec_capped = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert_eq!(
+        rec_capped.calls.len(),
+        kudo_worker::puppet_progress::PROGRESS_RING_CAP
+    );
+
+    // Completing prompt #1 via `puppet state --seq 1` marks progress idle.
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "ctrl-1",
+            "--seq",
+            "1",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let rec_idle = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
+    assert!(!rec_idle.in_flight);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn puppet_line_fetches_progress_caches_and_handles_errors_without_failing() {
+    use hub_protocol::{Connector, ConnectorKind, LinkLabel, NodeId};
+    use moco_job::{JobRegistry, NodePolicy, RuleSet};
+    use std::sync::Arc;
+
+    let store = store();
+    let driver = "driver-line-1";
+    let target = "target-line-1";
+
+    // Start a real in-process hub + kudo-node PuppetsConnector pointing at `store`.
+    let hub_state = hub::ServedHub::new();
+    let listener = hub::HubListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().to_string();
+    let hub_handle = tokio::spawn({
+        let hub_state = hub_state.clone();
+        async move {
+            let _ = listener.serve(hub_state).await;
+        }
+    });
+
+    let registry = Arc::new(
+        JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+    );
+    let mut connectors = node::Connectors::new();
+    connectors.register(Box::new(
+        kudo_node::puppets::PuppetsConnector::new(
+            kudo_node::puppets::PUPPETS_CONNECTOR,
+            registry,
+        )
+        .with_puppet_state_dir(kudo_shim::puppet::state_dir(&parent(&store))),
+    ));
+    let connectors = Arc::new(connectors);
+    let cfg = node::NodeConfig::new(
+        NodeId("alpha".to_owned()),
+        LinkLabel::stable(),
+        Some(node::HubEndpoint(format!("tcp://{addr}"))),
+        vec![Connector {
+            id: kudo_node::puppets::PUPPETS_CONNECTOR.to_owned(),
+            kind: ConnectorKind::Other("choice-recipes".to_owned()),
+        }],
+        "test".to_owned(),
+    )
+    .unwrap();
+    let node_handle = tokio::spawn(async move {
+        if let Ok(Some(link)) = node::tcp::dial(&cfg.hub).await {
+            let _ = node::serve_and_register_with(link, &cfg, connectors).await;
+        }
+    });
+
+    // Wait for node `alpha` to appear in topology.
+    let probe = kudo_shim::HubClient::dial_consumer(&addr).await.unwrap();
+    for _ in 0..40 {
+        if probe
+            .topology()
+            .await
+            .is_ok_and(|t| t.nodes.iter().any(|n| n.node.0 == "alpha"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Write a looping progress record for `target`.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rec = kudo_worker::puppet_progress::ProgressRecord {
+        version: kudo_worker::puppet_progress::PROGRESS_VERSION,
+        session: target.to_owned(),
+        seq: 4,
+        in_flight: true,
+        started_at: now.saturating_sub(12 * 60),
+        last_tool_at: Some(now.saturating_sub(3 * 60)),
+        last_tool: Some("Bash".into()),
+        last_target: Some("cargo test".into()),
+        diff_hash: Some("d1".into()),
+        diff_changed_at: now.saturating_sub(12 * 60),
+        calls: (0..4)
+            .map(|i| kudo_worker::puppet_progress::CallSample {
+                ts: now.saturating_sub((6 - i) * 60),
+                fingerprint: "samefp".into(),
+                diff_hash: Some("d1".into()),
+            })
+            .collect(),
+    };
+    let progress_file = kudo_shim::puppet::progress_path(&parent(&store), target);
+    std::fs::create_dir_all(progress_file.parent().unwrap()).unwrap();
+    std::fs::write(&progress_file, serde_json::to_string(&rec).unwrap()).unwrap();
+
+    // Configure driver state with target on node `alpha`.
+    let out = shim(
+        &store,
+        &["puppet", "enable", "--role", "drive", "--session", driver],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            driver,
+            "--target",
+            target,
+            "--code",
+            "123456",
+            "--node",
+            "alpha",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+
+    // Query live -> renders compact line with `loop?`.
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args(["puppet", "line", "--session", driver])
+        .env("HOME", &store)
+        .env("XDG_CONFIG_HOME", &store)
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("KUDO_HUB_ADDR", &addr)
+        .env_remove("KUDO_SESSION_ID")
+        .env_remove("HUB_AUTH_TOKEN")
+        .env_remove("HUB_PRIVATE_KEY_FILE")
+        .env_remove("CF_ACCESS_CLIENT_ID")
+        .env_remove("CF_ACCESS_CLIENT_SECRET")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(
+        line.contains("#4 12m") && line.contains("3m since tool") && line.contains("loop?"),
+        "unexpected puppet line: {line:?}"
+    );
+
+    // Stop hub: cached call still returns the cached line cleanly.
+    node_handle.abort();
+    hub_handle.abort();
+    let out_cached = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args(["puppet", "line", "--session", driver])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("KUDO_HUB_ADDR", "127.0.0.1:1")
+        .env_remove("KUDO_SESSION_ID")
+        .output()
+        .unwrap();
+    assert!(out_cached.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_cached.stdout).trim(), line);
+
+    // With --no-cache against unreachable hub: prints short marker and exits 0.
+    let out_err = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args(["puppet", "line", "--session", driver, "--no-cache"])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("KUDO_HUB_ADDR", "127.0.0.1:1")
+        .env_remove("KUDO_SESSION_ID")
+        .output()
+        .unwrap();
+    assert!(out_err.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_err.stdout).trim(), "puppets: ?");
 }
