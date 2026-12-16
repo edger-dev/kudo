@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 /// Current on-disk schema version for `<session token>.progress`.
 pub const PROGRESS_VERSION: u32 = 1;
@@ -31,6 +32,15 @@ pub const DEFAULT_NO_PROGRESS_SECS: u64 = 600;
 
 /// Default duration (seconds) with no tool call while a prompt is in flight.
 pub const DEFAULT_HUNG_SECS: u64 = 300;
+
+/// Env var overriding `loop_window`.
+pub const LOOP_WINDOW_ENV: &str = "KUDO_PUPPET_LOOP_WINDOW";
+/// Env var overriding `loop_repeats`.
+pub const LOOP_REPEATS_ENV: &str = "KUDO_PUPPET_LOOP_REPEATS";
+/// Env var overriding `no_progress_secs`.
+pub const NO_PROGRESS_SECS_ENV: &str = "KUDO_PUPPET_NO_PROGRESS_SECS";
+/// Env var overriding `hung_secs`.
+pub const HUNG_SECS_ENV: &str = "KUDO_PUPPET_HUNG_SECS";
 
 /// One sampled tool call in the progress ring buffer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,47 +130,278 @@ impl Default for ProgressThresholds {
 
 impl ProgressThresholds {
     pub fn from_env() -> Self {
-        Self::default()
+        Self {
+            loop_window: parse_env_usize(LOOP_WINDOW_ENV, DEFAULT_LOOP_WINDOW),
+            loop_repeats: parse_env_usize(LOOP_REPEATS_ENV, DEFAULT_LOOP_REPEATS),
+            no_progress_secs: parse_env_u64(NO_PROGRESS_SECS_ENV, DEFAULT_NO_PROGRESS_SECS),
+            hung_secs: parse_env_u64(HUNG_SECS_ENV, DEFAULT_HUNG_SECS),
+        }
     }
 }
 
+fn parse_env_usize(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn parse_env_u64(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
 /// Strip any `<peer>::` prefix and map a session id to its filesystem token.
-pub fn session_token(_session: &str) -> String {
-    String::new()
+pub fn session_token(session: &str) -> String {
+    let bare = session.rsplit_once("::").map_or(session, |(_, rest)| rest);
+    bare.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// True if `tool_name` can mutate the working tree (so a git diff hash should be recomputed).
-pub fn is_mutating_tool(_tool_name: &str) -> bool {
-    false
+pub fn is_mutating_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "Edit"
+            | "Write"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "Bash"
+            | "apply_patch"
+            | "shell"
+            | "exec_command"
+            | "write_stdin"
+    )
 }
 
 /// Extract a short human-readable target (<= 60 chars) from a tool input JSON object.
-pub fn extract_target(_tool_name: &str, _tool_input: &Value) -> Option<String> {
-    None
+pub fn extract_target(_tool_name: &str, tool_input: &Value) -> Option<String> {
+    let raw = if let Some(obj) = tool_input.as_object() {
+        [
+            "file_path",
+            "path",
+            "target_file",
+            "filename",
+            "command",
+            "cmd",
+            "pattern",
+            "query",
+            "patch",
+            "input",
+        ]
+        .iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
+    } else {
+        tool_input.as_str()
+    }?;
+
+    let flattened: String = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flattened.is_empty() {
+        return None;
+    }
+    let truncated: String = flattened.chars().take(MAX_TARGET_CHARS).collect();
+    Some(truncated)
 }
 
 /// Compute a 16-hex SHA-256 fingerprint of `tool_name` + canonical JSON `tool_input`.
-pub fn fingerprint_call(_tool_name: &str, _tool_input: &Value) -> String {
-    String::new()
+pub fn fingerprint_call(tool_name: &str, tool_input: &Value) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(tool_name.as_bytes());
+    hasher.update(b"\0");
+    write_canonical_json(&mut hasher, tool_input);
+    short_hex(&hasher.finalize())
+}
+
+/// Compute a 16-hex SHA-256 hash of arbitrary bytes.
+pub fn short_sha256_hex(bytes: &[u8]) -> String {
+    short_hex(&Sha256::digest(bytes))
+}
+
+fn short_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &byte in digest.iter().take(8) {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn write_canonical_json(hasher: &mut Sha256, value: &Value) {
+    match value {
+        Value::Null => hasher.update(b"null"),
+        Value::Bool(b) => hasher.update(if *b { &b"true"[..] } else { &b"false"[..] }),
+        Value::Number(n) => hasher.update(n.to_string().as_bytes()),
+        Value::String(s) => {
+            if let Ok(encoded) = serde_json::to_string(s) {
+                hasher.update(encoded.as_bytes());
+            }
+        }
+        Value::Array(items) => {
+            hasher.update(b"[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                write_canonical_json(hasher, item);
+            }
+            hasher.update(b"]");
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            hasher.update(b"{");
+            for (idx, (k, v)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                if let Ok(encoded) = serde_json::to_string(k) {
+                    hasher.update(encoded.as_bytes());
+                }
+                hasher.update(b":");
+                write_canonical_json(hasher, v);
+            }
+            hasher.update(b"}");
+        }
+    }
 }
 
 /// Derive the current signal from a `ProgressRecord` at unix timestamp `now`.
 pub fn derive_signal(
-    _record: &ProgressRecord,
-    _now: u64,
-    _thresholds: &ProgressThresholds,
+    record: &ProgressRecord,
+    now: u64,
+    thresholds: &ProgressThresholds,
 ) -> ProgressSignal {
-    ProgressSignal::Idle
+    if !record.in_flight {
+        return ProgressSignal::Idle;
+    }
+
+    let last_activity = record.last_tool_at.unwrap_or(record.started_at);
+    if thresholds.hung_secs > 0 && now.saturating_sub(last_activity) >= thresholds.hung_secs {
+        return ProgressSignal::Hung;
+    }
+
+    if is_looping(&record.calls, thresholds) {
+        return ProgressSignal::Loop;
+    }
+
+    if thresholds.no_progress_secs > 0
+        && record.last_tool_at.is_some()
+        && now.saturating_sub(record.diff_changed_at) >= thresholds.no_progress_secs
+    {
+        return ProgressSignal::NoProgress;
+    }
+
+    ProgressSignal::Working
+}
+
+fn is_looping(calls: &[CallSample], thresholds: &ProgressThresholds) -> bool {
+    let k = thresholds.loop_repeats;
+    let m = thresholds.loop_window;
+    if k < 2 || m < k || calls.len() < k {
+        return false;
+    }
+    let window = &calls[calls.len().saturating_sub(m)..];
+    let Some(last) = window.last() else {
+        return false;
+    };
+    // Only inspect the trailing suffix with an unchanged diff_hash.
+    let same_diff_start = window
+        .iter()
+        .rposition(|sample| sample.diff_hash != last.diff_hash)
+        .map_or(0, |idx| idx + 1);
+    let suffix = &window[same_diff_start..];
+    if suffix.len() < k {
+        return false;
+    }
+
+    // 1-step repeat: same fingerprint >= k times in the unchanged-diff window.
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for sample in suffix {
+        let count = counts.entry(sample.fingerprint.as_str()).or_insert(0);
+        *count += 1;
+        if *count >= k {
+            return true;
+        }
+    }
+
+    // 2-step or 3-step consecutive cycle repeated >= k times at the tail.
+    for period in [2usize, 3usize] {
+        let needed = period.saturating_mul(k);
+        if suffix.len() < needed {
+            continue;
+        }
+        let tail = &suffix[suffix.len() - needed..];
+        let matches_cycle = tail
+            .iter()
+            .enumerate()
+            .all(|(idx, sample)| sample.fingerprint == tail[idx % period].fingerprint);
+        if matches_cycle {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Format a duration in seconds compactly (`<1m`, `12m`, `1h5m`).
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        return "<1m".to_owned();
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if rem_mins == 0 {
+        format!("{hours}h")
+    } else {
+        format!("{hours}h{rem_mins}m")
+    }
 }
 
 /// Format one compact status-line segment for a puppet target.
 pub fn format_segment(
-    _label: &str,
-    _record: &ProgressRecord,
-    _now: u64,
-    _thresholds: &ProgressThresholds,
+    label: &str,
+    record: &ProgressRecord,
+    now: u64,
+    thresholds: &ProgressThresholds,
 ) -> String {
-    String::new()
+    if !record.in_flight {
+        return format!("{label} #{} idle", record.seq);
+    }
+    let mut parts = vec![format!(
+        "{label} #{} {}",
+        record.seq,
+        format_duration(now.saturating_sub(record.started_at))
+    )];
+    if let Some(last_at) = record.last_tool_at {
+        parts.push(format!(
+            "{} since tool",
+            format_duration(now.saturating_sub(last_at))
+        ));
+    }
+    if let Some(tag) = derive_signal(record, now, thresholds).tag() {
+        parts.push(tag.to_owned());
+    }
+    parts.join(" · ")
 }
 
 #[cfg(test)]
