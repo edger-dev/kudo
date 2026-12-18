@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use kinora::event::Event;
 use kinora::hash::Hash;
-use kinora::kino::{StoreKinoParams, store_if_changed, store_kino};
+use kinora::kino::{StoreKinoParams, store_kino};
 use kinora::paths::kinora_root;
 use kinora::resolve::Resolver;
 use kinora::schema::{SCHEMA_KIND, SchemaDoc};
@@ -1974,33 +1974,77 @@ fn kudo_schema_doc() -> SchemaDoc {
     }
 }
 
-/// Persist (or update) the `kudo` schema kino idempotently via
-/// `kinora::kino::store_if_changed`. A restart with an unchanged schema writes
-/// zero staged events.
+/// Converge the `kudo` schema kino. Known schema bytes are a no-op even when
+/// they are not the current head; unseen bytes extend the newest lineage.
+// implements: e570eda63d70b4ffd6345a026ed1ffa38771eed1378808a9d1bd99ae9b2c36be@e570eda63d70b4ffd6345a026ed1ffa38771eed1378808a9d1bd99ae9b2c36be
+// task: 1e71785baf52b8d311d302b3239b2fa6bad73c7436e71802b5c1e7b675934b6e@3b598f8547b4c1cbd3c5895094a23612949fed5825b35b79cce72ca8a8dc8a80
 fn ensure_kudo_schema(kinora: &Path) -> Result<(), Error> {
     ensure_schema_doc(kinora, kudo_schema_doc())
 }
 
 fn ensure_schema_doc(kinora: &Path, doc: SchemaDoc) -> Result<(), Error> {
     let content = doc.to_styx().map_err(kin)?.into_bytes();
+    let content_hash = Hash::of_content(&content).as_hex().to_owned();
     let metadata = BTreeMap::from([("name".to_owned(), KUDO_SCHEMA_NAME.to_owned())]);
+    let resolver = Resolver::load(kinora).map_err(kin)?;
+    let mut selected: Option<(Event, String, Vec<Event>)> = None;
 
-    // Reuse the existing `kudo-schema` identity if one is already present, so
-    // future schema evolutions version the same identity rather than minting a
-    // second schema identity for namespace `kudo`.
-    let existing_id = Resolver::load(kinora).ok().and_then(|r| {
-        r.identities()
-            .values()
-            .find(|ident| {
-                ident.heads.iter().any(|h| {
-                    h.kind == SCHEMA_KIND
-                        && h.metadata.get("name").map(String::as_str) == Some(KUDO_SCHEMA_NAME)
-                })
+    for identity in resolver.identities().values() {
+        let events: Vec<Event> = identity
+            .events
+            .iter()
+            .filter(|event| {
+                event.kind == SCHEMA_KIND
+                    && event.metadata.get("name").map(String::as_str) == Some(KUDO_SCHEMA_NAME)
             })
-            .map(|ident| ident.id.clone())
-    });
+            .cloned()
+            .collect();
+        let Some(latest) = events.iter().max_by(|a, b| {
+            a.ts.cmp(&b.ts)
+                .then_with(|| a.hash.cmp(&b.hash))
+                .then_with(|| a.parents.cmp(&b.parents))
+        }) else {
+            continue;
+        };
+        let replace = selected.as_ref().is_none_or(|(current, id, _)| {
+            (
+                latest.ts.as_str(),
+                latest.hash.as_str(),
+                identity.id.as_str(),
+            ) > (current.ts.as_str(), current.hash.as_str(), id.as_str())
+        });
+        if replace {
+            selected = Some((latest.clone(), identity.id.clone(), events));
+        }
+    }
 
-    store_if_changed(
+    let Some((latest, id, events)) = selected else {
+        store_kino(
+            kinora,
+            StoreKinoParams {
+                kind: SCHEMA_KIND.to_owned(),
+                content,
+                author: "kudo".to_owned(),
+                provenance: "kudo-context:schema".to_owned(),
+                ts: jiff::Timestamp::now().to_string(),
+                metadata,
+                id: None,
+                parents: vec![],
+            },
+        )
+        .map_err(kin)?;
+        return Ok(());
+    };
+    if events.iter().any(|event| {
+        event.hash == content_hash && event.kind == SCHEMA_KIND && event.metadata == metadata
+    }) {
+        return Ok(());
+    }
+    if id == content_hash {
+        return Ok(());
+    }
+
+    store_kino(
         kinora,
         StoreKinoParams {
             kind: SCHEMA_KIND.to_owned(),
@@ -2009,8 +2053,8 @@ fn ensure_schema_doc(kinora: &Path, doc: SchemaDoc) -> Result<(), Error> {
             provenance: "kudo-context:schema".to_owned(),
             ts: jiff::Timestamp::now().to_string(),
             metadata,
-            id: existing_id,
-            parents: vec![],
+            id: Some(id),
+            parents: vec![latest.hash],
         },
     )
     .map_err(kin)?;
@@ -3204,10 +3248,8 @@ mod tests {
     }
 
     fn schema_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "kudo-context-schema-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kudo-context-schema-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         kinora::init::init(&dir, "kudo-context-test").unwrap();
@@ -3318,13 +3360,7 @@ mod tests {
             vec![upgraded_hash.clone()],
             "2026-12-17T01:00:00Z",
         );
-        write_schema_version(
-            &root,
-            base.clone(),
-            None,
-            vec![],
-            "2026-12-17T02:00:00Z",
-        );
+        write_schema_version(&root, base.clone(), None, vec![], "2026-12-17T02:00:00Z");
         write_schema_version(
             &root,
             upgraded.clone(),
