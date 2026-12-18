@@ -10,7 +10,7 @@ assembled only for the occasional end-to-end check.
 |---|---|---|
 | Object store (context store mirror) | `memory://`, `file:///dir`; MinIO via `scripts/dev-s3` | `KINORA_REMOTE_S3_TEST=s3://…` (+ `AWS_*`) runs kinora-remote's round trip against it |
 | Hub (job tools) | the hub crate's in-process `HubListener` + `ServedHub` | `KUDO_HUB_TEST_ADDR=host:port KUDO_HUB_TEST_NODE=name cargo test -p kudo-shim --test job_tools` |
-| Agent CLI (worker loop) | hooks and worker tools tested as functions over a temp store | `kudo-shim worker <context>` in a pane |
+| Agent CLI (puppet mode) | puppet state, messaging, and progress tested over a temp store | `kudo-shim puppet <command>` in a session |
 
 The same assertions run on both sides, so a stand-in cannot quietly drift from
 what it stands in for. Their first run against the deployed hub found a real
@@ -26,12 +26,9 @@ Two limits of the hub's real side:
   keeps every job's record (no eviction yet). Point it at the dev hub below,
   not at the hub your real sessions use.
 
-A worker needs no hub: `kudo-shim worker <context>` with `KUDO_HUB_ADDR`
-unset serves the worker tools on their own. Set `KUDO_AGENT_HARNESS=claude` or
-`kimi` to choose the adapter (Claude is the default), and add `--headless` for
-print mode. Kimi headless workers also require `KUDO_WORKER_BYPASS=1` because
-Kimi print mode always uses auto permissions. Interactive Kimi uses `script`
-from util-linux.
+A context-bound session needs no hub: with `KUDO_HUB_ADDR` unset, the shim
+serves `context_read`, `evidence`, and `inbox` directly from the store. Puppet
+mode has its own `kudo-shim puppet` commands for session control and messaging.
 
 ## The full topology
 

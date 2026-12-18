@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hub_protocol::SessionMessage;
-use kudo_worker::SessionMailbox;
-use kudo_worker::puppet_progress::{
+use kudo_agent::SessionMailbox;
+use kudo_agent::puppet_progress::{
     CallSample, PROGRESS_RING_CAP, PROGRESS_VERSION, ProgressRecord, extract_target,
     fingerprint_call, is_mutating_tool, short_sha256_hex,
 };
@@ -370,7 +370,7 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         token(session),
-        kudo_worker::new_lease_id()?
+        kudo_agent::new_lease_id()?
     ));
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, path)
@@ -394,7 +394,7 @@ pub fn enable(
         target: None,
         seq: 0,
         started_seq: 0,
-        nonce: kudo_worker::new_lease_id().ok(),
+        nonce: kudo_agent::new_lease_id().ok(),
         peers: Vec::new(),
     };
     save(parent, session, &state)?;
@@ -646,7 +646,8 @@ pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<Noti
                 return None;
             };
             let rest = candidate.strip_prefix("PUPPET ")?;
-            parse_puppet_prompt_seq_after_prefix(rest, code).map(|seq| NotifyStatus::Started { seq })
+            parse_puppet_prompt_seq_after_prefix(rest, code)
+                .map(|seq| NotifyStatus::Started { seq })
         }
         "notification" => {
             // Only report `waiting` while a driven prompt is in flight
@@ -731,7 +732,7 @@ pub fn record_waiting_sent(parent: &Path, session: &str, seq: u64, message: &str
     }
     let tmp = path.with_extension(format!(
         "notify.{}.tmp",
-        kudo_worker::new_lease_id().unwrap_or_default()
+        kudo_agent::new_lease_id().unwrap_or_default()
     ));
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(tmp, path);
@@ -796,7 +797,7 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
     if let Some(dir) = generation.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mine = kudo_worker::new_lease_id().map_err(std::io::Error::other)?;
+    let mine = kudo_agent::new_lease_id().map_err(std::io::Error::other)?;
     std::fs::write(&generation, &mine)?;
     let mailbox = SessionMailbox::new(parent, session);
     let deadline = match window {
@@ -841,7 +842,7 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
 
 /// Render mail as the wake message: sender and reply address, one block each.
 pub fn render(messages: &[SessionMessage]) -> String {
-    kudo_worker::render_messages(messages)
+    kudo_agent::render_messages(messages)
 }
 
 /// The command every wake hook runs.
@@ -1024,7 +1025,7 @@ fn write_settings(path: &Path, value: &Value) -> std::io::Result<()> {
     let mut text = serde_json::to_string_pretty(value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     text.push('\n');
-    let tmp = path.with_extension(format!("{}.tmp", kudo_worker::new_lease_id()?));
+    let tmp = path.with_extension(format!("{}.tmp", kudo_agent::new_lease_id()?));
     let mode = std::fs::metadata(path)
         .map(|metadata| metadata.permissions().mode())
         .unwrap_or(0o600);
@@ -1221,9 +1222,7 @@ pub fn write_controller_file_best_effort(controller: &str) {
         return;
     }
     if let Err(error) = write_file_atomic(Path::new(&path), controller) {
-        eprintln!(
-            "kudo-shim puppet state: failed to update {CONTROLLER_FILE_ENV} {path}: {error}"
-        );
+        eprintln!("kudo-shim puppet state: failed to update {CONTROLLER_FILE_ENV} {path}: {error}");
     }
 }
 
@@ -1265,7 +1264,7 @@ fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("puppet-file");
-    let nonce = kudo_worker::new_lease_id()?;
+    let nonce = kudo_agent::new_lease_id()?;
     let tmp = dir.join(format!(".{file_name}.{nonce}.tmp"));
     std::fs::write(&tmp, content)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
@@ -1366,25 +1365,16 @@ pub fn compute_git_diff_hash(cwd: &Path) -> Option<String> {
 ///
 /// Only runs when `state.role == Some(Role::Target)` and a prompt is in flight
 /// (`state.started_seq > state.seq`). Never dials the hub or sends mail.
-pub fn record_post_tool_use(
-    parent: &Path,
-    session: &str,
-    state: &State,
-    input: &Value,
-    now: u64,
-) {
+pub fn record_post_tool_use(parent: &Path, session: &str, state: &State, input: &Value, now: u64) {
     if state.role != Some(Role::Target) || state.started_seq <= state.seq {
         return;
     }
-    let tool_name = input
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            input
-                .get("toolCall")
-                .and_then(|tc| tc.get("name"))
-                .and_then(Value::as_str)
-        });
+    let tool_name = input.get("tool_name").and_then(Value::as_str).or_else(|| {
+        input
+            .get("toolCall")
+            .and_then(|tc| tc.get("name"))
+            .and_then(Value::as_str)
+    });
     let Some(tool_name) = tool_name else {
         return;
     };
@@ -1671,7 +1661,10 @@ mod tests {
                 "self1234",
                 env_from(&[
                     ("ZELLIJ", "0"),
-                    ("ZELLIJ_SESSION_NAME", "puppet.driver12.self1234.claude.kudo"),
+                    (
+                        "ZELLIJ_SESSION_NAME",
+                        "puppet.driver12.self1234.claude.kudo"
+                    ),
                     ("KUDO_PUPPET_LABEL", "claude"),
                     ("KUDO_PUPPET_DIR", "kudo"),
                 ]),
@@ -1684,7 +1677,7 @@ mod tests {
     fn peer_worktree_and_branch_persist_across_save_and_seq_updates() {
         let dir = std::env::temp_dir().join(format!(
             "kudo-puppet-wt-state-{}",
-            kudo_worker::new_lease_id().unwrap()
+            kudo_agent::new_lease_id().unwrap()
         ));
         let mut state = enable(&dir, "driver-1", Role::Drive, None).unwrap();
         state.record_peer("target-a", Some("123456".into()), Some(0));

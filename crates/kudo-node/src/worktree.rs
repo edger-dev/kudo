@@ -124,12 +124,8 @@ impl WorktreeManager {
                 "worktree: true refused — {WORKTREE_ROOT_ENV} is not set on this node"
             ));
         };
-        std::fs::create_dir_all(raw_root).map_err(|e| {
-            format!(
-                "cannot create worktree root {}: {e}",
-                raw_root.display()
-            )
-        })?;
+        std::fs::create_dir_all(raw_root)
+            .map_err(|e| format!("cannot create worktree root {}: {e}", raw_root.display()))?;
         let canonical_root = std::fs::canonicalize(raw_root).map_err(|e| {
             format!(
                 "cannot canonicalize worktree root {}: {e}",
@@ -156,12 +152,16 @@ impl WorktreeManager {
     /// `source_cwd`'s `HEAD`, and create the git worktree.
     pub fn create(&self, source_cwd: &Path, variant: &str) -> Result<CreatedWorktree, String> {
         let canonical_root = self.validate_root()?;
-        let canonical_source = std::fs::canonicalize(source_cwd)
-            .map_err(|e| format!("cannot canonicalize source cwd {}: {e}", source_cwd.display()))?;
+        let canonical_source = std::fs::canonicalize(source_cwd).map_err(|e| {
+            format!(
+                "cannot canonicalize source cwd {}: {e}",
+                source_cwd.display()
+            )
+        })?;
 
         // Confirm `source_cwd` is a git repository and capture HEAD as base_sha.
-        let base_sha = git_output(&canonical_source, &["rev-parse", "--verify", "HEAD"])
-            .map_err(|e| {
+        let base_sha =
+            git_output(&canonical_source, &["rev-parse", "--verify", "HEAD"]).map_err(|e| {
                 format!(
                     "cwd {} is not a git repository with a valid HEAD: {e}",
                     canonical_source.display()
@@ -226,7 +226,11 @@ impl WorktreeManager {
     /// Best-effort safe rollback if `registry.start` fails before the job runs.
     /// Never uses `--force` or `-D`.
     pub fn rollback_unstarted(&self, created: &CreatedWorktree) {
-        let _ = remove_worktree_and_branch(&created.source_cwd, &created.worktree_path, &created.branch);
+        let _ = remove_worktree_and_branch(
+            &created.source_cwd,
+            &created.worktree_path,
+            &created.branch,
+        );
     }
 
     /// Check tracked worktrees against `registry`; reap clean, zero-commit exited
@@ -348,8 +352,7 @@ impl WorktreeManager {
                 gc: Vec::new(),
             });
         }
-        let canonical_root =
-            std::fs::canonicalize(raw_root).unwrap_or_else(|_| raw_root.clone());
+        let canonical_root = std::fs::canonicalize(raw_root).unwrap_or_else(|_| raw_root.clone());
 
         let mut orphans = Vec::new();
         let entries = std::fs::read_dir(&canonical_root).map_err(|e| {
@@ -487,9 +490,7 @@ fn evaluate_and_reap(rec: &WorktreeRecord) -> ReapOutcome {
     let ahead: u64 = match ahead_str.parse() {
         Ok(n) => n,
         Err(_) => {
-            return keep(format!(
-                "git rev-list count unparseable ({ahead_str:?})"
-            ));
+            return keep(format!("git rev-list count unparseable ({ahead_str:?})"));
         }
     };
     if ahead > 0 {
@@ -511,9 +512,7 @@ fn evaluate_and_reap(rec: &WorktreeRecord) -> ReapOutcome {
         }
     }
 
-    if let Err(err) =
-        remove_worktree_and_branch(&rec.source_cwd, &rec.worktree_path, &rec.branch)
-    {
+    if let Err(err) = remove_worktree_and_branch(&rec.source_cwd, &rec.worktree_path, &rec.branch) {
         return keep(err);
     }
 
@@ -587,8 +586,8 @@ fn sanitize_slug(raw: &str) -> String {
 }
 
 fn short_hex() -> Result<String, String> {
-    let lease = kudo_worker::new_lease_id()
-        .map_err(|e| format!("cannot generate worktree suffix: {e}"))?;
+    let lease =
+        kudo_agent::new_lease_id().map_err(|e| format!("cannot generate worktree suffix: {e}"))?;
     let hex: String = lease
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
@@ -619,7 +618,11 @@ fn save_tracker_atomic(state_dir: &Path, state: &TrackerState) -> Result<(), Str
         .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &final_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("cannot rename {} -> {}: {e}", tmp.display(), final_path.display())
+        format!(
+            "cannot rename {} -> {}: {e}",
+            tmp.display(),
+            final_path.display()
+        )
     })
 }
 
@@ -711,7 +714,11 @@ mod tests {
 
         let mgr = WorktreeManager::new(base.clone(), Some(wt_root.clone()), base.clone());
         let created = mgr.create(&repo, "claude").unwrap();
-        assert!(created.worktree_path.starts_with(std::fs::canonicalize(&wt_root).unwrap()));
+        assert!(
+            created
+                .worktree_path
+                .starts_with(std::fs::canonicalize(&wt_root).unwrap())
+        );
         assert!(
             created
                 .worktree_path
@@ -767,9 +774,15 @@ mod tests {
         let committed_wt = mgr.create(&repo, "codex").unwrap();
         std::fs::write(committed_wt.worktree_path.join("feature.txt"), "done\n").unwrap();
         git(&committed_wt.worktree_path, &["add", "feature.txt"]);
-        git(&committed_wt.worktree_path, &["commit", "-m", "puppet work"]);
+        git(
+            &committed_wt.worktree_path,
+            &["commit", "-m", "puppet work"],
+        );
         let j2 = reg
-            .start(JobRequest::new(["true"], committed_wt.worktree_path.clone()))
+            .start(JobRequest::new(
+                ["true"],
+                committed_wt.worktree_path.clone(),
+            ))
             .unwrap();
         reg.wait(&j2).unwrap();
         mgr.register(j2.0.clone(), committed_wt.clone()).unwrap();
@@ -805,16 +818,10 @@ mod tests {
         assert_ne!(wt1.branch, wt2.branch);
 
         let j1 = reg
-            .start(JobRequest::new(
-                ["sleep", "30"],
-                wt1.worktree_path.clone(),
-            ))
+            .start(JobRequest::new(["sleep", "30"], wt1.worktree_path.clone()))
             .unwrap();
         let j2 = reg
-            .start(JobRequest::new(
-                ["sleep", "30"],
-                wt2.worktree_path.clone(),
-            ))
+            .start(JobRequest::new(["sleep", "30"], wt2.worktree_path.clone()))
             .unwrap();
         mgr.register(j1.0.clone(), wt1.clone()).unwrap();
         mgr.register(j2.0.clone(), wt2.clone()).unwrap();

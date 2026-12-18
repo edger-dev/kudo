@@ -15,17 +15,16 @@
 //! implements: 121ac6ebe48b717b93e775f5a0526076a9230ec0e10e748dbcbaf181bf758120
 
 pub mod cli;
+pub mod context_tools;
 pub mod diagnostics;
 pub mod error;
 pub mod events;
 pub mod files;
 pub mod harness;
-pub mod hook;
 pub mod hub;
 pub mod intake;
 pub mod jobs;
 pub mod mesh;
-pub mod panes;
 mod process;
 pub mod puppet;
 pub mod puppets;
@@ -34,8 +33,6 @@ pub mod rules;
 pub mod server;
 pub mod session;
 pub mod startup;
-pub mod waker;
-pub mod worker_tools;
 
 pub use diagnostics::render_report;
 pub use error::ShimError;

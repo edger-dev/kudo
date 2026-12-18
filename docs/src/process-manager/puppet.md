@@ -104,8 +104,8 @@ wake; the mailbox and `wait-message` are harness-independent.
 
 ## The protocol
 
-Puppet mode is for bare sessions; a worker's own Stop hook already drains its
-mailbox. The two roles are enabled per session with `kudo-shim puppet enable
+Puppet mode is for agent sessions and their live messaging. The two roles are
+enabled per session with `kudo-shim puppet enable
 --role target|drive`; state (role, code, controller, target, last prompt
 number, pairing nonce) is a small file under the mailbox parent. Only bodies
 beginning `PUPPET ` are acted on.

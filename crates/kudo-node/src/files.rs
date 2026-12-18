@@ -100,7 +100,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "kudo-node-files-{}-{}",
             std::process::id(),
-            kudo_worker::new_lease_id().unwrap()
+            kudo_agent::new_lease_id().unwrap()
         ));
         let connector = FilesConnector::new(IncomingStore::new(dir.clone(), 64));
         let bytes = b"hello from the connector";

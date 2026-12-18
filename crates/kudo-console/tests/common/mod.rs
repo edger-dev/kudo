@@ -81,11 +81,10 @@ pub fn render_connected(
 /// The panes the page shows, in order, and the one in focus on a phone.
 pub fn panes(html: &str) -> Vec<&'static str> {
     let html = markup(html);
-    let mut found: Vec<(usize, &'static str)> =
-        ["where", "head", "trace", "jobs", "job", "terminal"]
-            .into_iter()
-            .filter_map(|p| html.find(&format!("data-pane=\"{p}\"")).map(|i| (i, p)))
-            .collect();
+    let mut found: Vec<(usize, &'static str)> = ["where", "head", "trace", "jobs", "job"]
+        .into_iter()
+        .filter_map(|p| html.find(&format!("data-pane=\"{p}\"")).map(|i| (i, p)))
+        .collect();
     found.sort();
     found.into_iter().map(|(_, p)| p).collect()
 }
@@ -98,7 +97,7 @@ pub fn markup(html: &str) -> &str {
 /// The pane marked as the one a phone shows.
 pub fn focused(html: &str) -> Option<&'static str> {
     let html = markup(html);
-    ["where", "head", "trace", "jobs", "job", "terminal"]
+    ["where", "head", "trace", "jobs", "job"]
         .into_iter()
         .find(|p| {
             html.contains(&format!("data-pane=\"{p}\" data-focus=\"true\""))

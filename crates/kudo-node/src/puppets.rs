@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, NodeError};
-use kudo_worker::puppet_progress::{ProgressRecord, ProgressReply, ProgressRequest, session_token};
+use kudo_agent::puppet_progress::{ProgressRecord, ProgressReply, ProgressRequest, session_token};
 use moco_job::lens::HumanView;
 use moco_job::{JobRegistry, JobRequest, Scope};
 use node::connector::Connector;
@@ -181,7 +181,9 @@ pub fn parse_styx(input: &str) -> Result<Vec<ChoiceRecipe>, String> {
     while !parser.at_end() {
         let key = parser.expect_atom("top-level key")?;
         if key != "recipes" {
-            return Err(format!("unexpected top-level key {key:?}; expected `recipes`"));
+            return Err(format!(
+                "unexpected top-level key {key:?}; expected `recipes`"
+            ));
         }
         parser.expect(Token::LParen, "`(` after `recipes`")?;
         while !parser.eat(Token::RParen) {
@@ -328,7 +330,10 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 let mut out = String::new();
                 let mut closed = false;
                 while i < bytes.len() {
-                    let ch = input[i..].chars().next().ok_or("unexpected EOF in string")?;
+                    let ch = input[i..]
+                        .chars()
+                        .next()
+                        .ok_or("unexpected EOF in string")?;
                     i += ch.len_utf8();
                     if ch == '"' {
                         closed = true;
@@ -360,7 +365,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 let start = i;
                 while i < bytes.len() {
                     let c = bytes[i];
-                    if c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'{' | b'}' | b',' | b'"') {
+                    if c.is_ascii_whitespace()
+                        || matches!(c, b'(' | b')' | b'{' | b'}' | b',' | b'"')
+                    {
                         break;
                     }
                     i += 1;
@@ -399,7 +406,10 @@ impl<'a> Parser<'a> {
         if self.eat(expected) {
             Ok(())
         } else {
-            Err(format!("expected {what}, got {:?}", self.tokens.get(self.pos)))
+            Err(format!(
+                "expected {what}, got {:?}",
+                self.tokens.get(self.pos)
+            ))
         }
     }
 
@@ -431,7 +441,7 @@ pub fn default_puppet_state_dir() -> PathBuf {
     {
         return PathBuf::from(dir);
     }
-    let store = std::env::var(kudo_worker::env::STORE_ENV)
+    let store = std::env::var(kudo_agent::env::STORE_ENV)
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
@@ -861,16 +871,25 @@ recipes (
         let r = &parse_styx(SAMPLE).unwrap()[0];
 
         let err = r.expand(None, Some("/tmp")).unwrap_err();
-        assert!(err.contains("deepseek") && err.contains("kimi") && err.contains("codex"), "{err}");
+        assert!(
+            err.contains("deepseek") && err.contains("kimi") && err.contains("codex"),
+            "{err}"
+        );
 
         let err = r.expand(Some("bash -c evil"), Some("/tmp")).unwrap_err();
-        assert!(err.contains("unknown variant") && err.contains("deepseek"), "{err}");
+        assert!(
+            err.contains("unknown variant") && err.contains("deepseek"),
+            "{err}"
+        );
 
         let err = r.expand(Some("deepseek"), None).unwrap_err();
         assert!(err.contains("/tmp") && err.contains("/var/tmp"), "{err}");
 
         let err = r.expand(Some("deepseek"), Some("/etc")).unwrap_err();
-        assert!(err.contains("not in its allowed list") && err.contains("/tmp"), "{err}");
+        assert!(
+            err.contains("not in its allowed list") && err.contains("/tmp"),
+            "{err}"
+        );
 
         let (argv, cwd) = r.expand(Some("deepseek"), Some("/tmp")).unwrap();
         assert_eq!(
@@ -939,7 +958,9 @@ recipes (
                 worktree: false,
             })
             .unwrap();
-        let tail = registry.tail(&moco_job::JobId(pending.id), u64::MAX).unwrap();
+        let tail = registry
+            .tail(&moco_job::JobId(pending.id), u64::MAX)
+            .unwrap();
         assert_eq!(tail.status, JobStatus::PendingApproval);
 
         let denied = connector
@@ -951,7 +972,9 @@ recipes (
                 worktree: false,
             })
             .unwrap();
-        let tail = registry.tail(&moco_job::JobId(denied.id), u64::MAX).unwrap();
+        let tail = registry
+            .tail(&moco_job::JobId(denied.id), u64::MAX)
+            .unwrap();
         assert!(matches!(tail.status, JobStatus::Denied { .. }));
 
         let allowed = connector
@@ -963,7 +986,9 @@ recipes (
                 worktree: false,
             })
             .unwrap();
-        let tail = registry.tail(&moco_job::JobId(allowed.id), u64::MAX).unwrap();
+        let tail = registry
+            .tail(&moco_job::JobId(allowed.id), u64::MAX)
+            .unwrap();
         assert!(!matches!(
             tail.status,
             JobStatus::PendingApproval | JobStatus::Denied { .. }
@@ -1006,8 +1031,8 @@ recipes (
         )
         .unwrap();
 
-        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone())
-            .with_home(home.clone());
+        let connector =
+            PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone()).with_home(home.clone());
 
         // Untrusted: refused BEFORE spawning (no job created in registry).
         let err = connector
@@ -1024,7 +1049,10 @@ recipes (
                 && err.contains(&canonical.display().to_string()),
             "{err}"
         );
-        assert!(registry.list().is_empty(), "untrusted start must not create a job");
+        assert!(
+            registry.list().is_empty(),
+            "untrusted start must not create a job"
+        );
 
         // Trusted under the canonical path: symlink cwd passes preflight and enters gate.
         std::fs::write(
@@ -1047,7 +1075,9 @@ recipes (
                 worktree: false,
             })
             .unwrap();
-        let tail = registry.tail(&moco_job::JobId(started.id), u64::MAX).unwrap();
+        let tail = registry
+            .tail(&moco_job::JobId(started.id), u64::MAX)
+            .unwrap();
         assert_eq!(tail.status, JobStatus::PendingApproval);
     }
 
@@ -1072,7 +1102,10 @@ recipes (
         // Untrusted level -> refused.
         std::fs::write(
             home.join(".codex/config.toml"),
-            format!("[projects.\"{}\"]\ntrust_level = \"untrusted\"\n", canonical.display()),
+            format!(
+                "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+                canonical.display()
+            ),
         )
         .unwrap();
         assert!(check_trust("codex", &canonical, &home).is_err());
@@ -1155,7 +1188,11 @@ recipes (
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         run_git(&["init", "-b", "main"]);
         run_git(&["config", "user.email", "t@t"]);
@@ -1203,7 +1240,10 @@ recipes (
         let branch = started.branch.as_deref().unwrap();
         assert!(wt_path.exists());
         assert!(branch.starts_with("puppet/"));
-        assert_eq!(registry.cwd_of(&moco_job::JobId(started.id.clone())), Some(wt_path.clone()));
+        assert_eq!(
+            registry.cwd_of(&moco_job::JobId(started.id.clone())),
+            Some(wt_path.clone())
+        );
 
         registry.wait(&moco_job::JobId(started.id)).unwrap();
         let reaped = worktrees.reap(&registry);
@@ -1243,8 +1283,8 @@ recipes (
         .unwrap();
 
         let gc = Arc::new(PuppetGc::new(base.clone(), GcConfig::default()));
-        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone())
-            .with_gc(gc.clone());
+        let connector =
+            PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone()).with_gc(gc.clone());
 
         let started = connector
             .start(StartChoiceRequest {
@@ -1260,7 +1300,11 @@ recipes (
         let orphans = connector.orphans().unwrap();
         assert_eq!(orphans.gc.len(), 1);
         assert_eq!(orphans.gc[0].job_id, started.id);
-        assert!(orphans.gc[0].controller_file.starts_with(base.join("puppet-controllers")));
+        assert!(
+            orphans.gc[0]
+                .controller_file
+                .starts_with(base.join("puppet-controllers"))
+        );
         assert!(orphans.gc[0].controller_file.exists());
         assert_eq!(connector.gc_status().tracked.len(), 1);
 
@@ -1276,21 +1320,23 @@ recipes (
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        assert!(saw_env, "spawned puppet did not receive KUDO_PUPPET_CONTROLLER_FILE");
+        assert!(
+            saw_env,
+            "spawned puppet did not receive KUDO_PUPPET_CONTROLLER_FILE"
+        );
 
         let _ = registry.kill(&moco_job::JobId(started.id), &moco_job::Caller::Console);
     }
 
     #[test]
     fn progress_method_reads_session_files_and_handles_peer_qualified_ids() {
-        let registry = Arc::new(
-            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
-        );
+        let registry =
+            Arc::new(JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap());
         let state_dir = registry.dir().join("puppet-state");
         std::fs::create_dir_all(&state_dir).unwrap();
 
         let rec = ProgressRecord {
-            version: kudo_worker::puppet_progress::PROGRESS_VERSION,
+            version: kudo_agent::puppet_progress::PROGRESS_VERSION,
             session: "sess-abc".into(),
             seq: 4,
             in_flight: true,
@@ -1308,8 +1354,8 @@ recipes (
         )
         .unwrap();
 
-        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry)
-            .with_puppet_state_dir(state_dir);
+        let connector =
+            PuppetsConnector::new(PUPPETS_CONNECTOR, registry).with_puppet_state_dir(state_dir);
         let payload = serde_json::to_vec(&ProgressRequest {
             sessions: vec!["hub::sess-abc".into(), "hub::missing".into()],
         })

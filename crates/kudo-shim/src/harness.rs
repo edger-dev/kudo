@@ -2,7 +2,8 @@
 //!
 //! implements: dedd57596e73b764e7c6f21376a490d4f114a5656efe938466fb6f6bb05378ac@dedd57596e73b764e7c6f21376a490d4f114a5656efe938466fb6f6bb05378ac
 
-use kudo_worker::harness::HARNESS_ENV;
+/// The environment variable selecting the agent harness.
+pub const HARNESS_ENV: &str = "KUDO_AGENT_HARNESS";
 
 /// What to report when nothing names the CLI.
 pub const UNKNOWN: &str = "unknown";

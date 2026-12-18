@@ -1,8 +1,7 @@
-//! The loop's events on the hub's event channel: published best effort.
+//! Context events on the hub's event channel: published best effort.
 //!
-//! A hook or tool publishes after the write it reports has landed, gives the
-//! hub half a second, and goes on without it: no hub, a hub that is down, a
-//! publish refused — none of them fails the loop.
+//! A tool publishes after the write it reports has landed, gives the hub half
+//! a second, and goes on without it.
 //!
 //! implements: 03045b42c8f5eb9f6b68ffe4b372e8560b43d4da21c4a77c6ddab998713b7c6d@03045b42c8f5eb9f6b68ffe4b372e8560b43d4da21c4a77c6ddab998713b7c6d
 
@@ -10,9 +9,12 @@ use std::time::Duration;
 
 use hub_protocol::HubEvent;
 use hub_protocol::service::ConsumerApiClient;
-use kudo_worker::Observer;
+use kudo_context::{ContextId, TraceEvent};
 
-/// How long a publish may take before the loop goes on without it.
+/// A best-effort observer for one context session's trace events.
+pub type Observer = std::sync::Arc<dyn Fn(&ContextId, &str, &TraceEvent) + Send + Sync>;
+
+/// How long a publish may take before the caller goes on without it.
 const BUDGET: Duration = Duration::from_millis(500);
 
 /// The topic of one loop event: `kudo/context/<context>/<lease>/<event>`.

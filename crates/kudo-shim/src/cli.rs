@@ -1,5 +1,4 @@
-//! The shim's local commands: create and drive a context, and start a worker
-//! in this terminal. A thin face over the context engine — every answer is the
+//! The shim's local commands: create and drive a context. A thin face over the context engine — every answer is the
 //! engine's.
 
 use std::path::{Path, PathBuf};
@@ -14,13 +13,12 @@ const USAGE: &str = "usage: kudo-shim context new [--worktree] <title>\n       \
                      kudo-shim context list\n       \
                      kudo-shim context trace <context>\n       \
                      kudo-shim context why <context> [head-version]\n       \
-                     kudo-shim context repo add <context> <name> [path] [--node <node>]\n       \
-                     kudo-shim worker <context> [--repo <name>] [--headless]";
+                     kudo-shim context repo add <context> <name> [path] [--node <node>]";
 
 /// Where the context store lives: `KUDO_CONTEXT_STORE`, else
 /// `$XDG_STATE_HOME/kudo/contexts`, else `~/.local/state/kudo/contexts`.
 pub fn default_store_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var(kudo_worker::env::STORE_ENV) {
+    if let Ok(dir) = std::env::var(kudo_agent::env::STORE_ENV) {
         return Some(PathBuf::from(dir));
     }
     let state = std::env::var("XDG_STATE_HOME")
@@ -92,7 +90,7 @@ pub fn context_with(
             let store = open_or_init_with(store_dir, mirror)?;
             let head = format!(
                 "# {title}\nstate:       active — new\nwhere:       nothing done yet\n\
-                 next_action: pull the first item · who: worker\n"
+                 next_action: choose the first item · who: agent\n"
             );
             let id = store
                 .create_context_with_options(
@@ -109,7 +107,7 @@ pub fn context_with(
             let store = open_or_init_with(store_dir, mirror)?;
             let head = format!(
                 "# {title}\nstate:       active — new\nwhere:       nothing done yet\n\
-                 next_action: pull the first item · who: worker\n"
+                 next_action: choose the first item · who: agent\n"
             );
             let id = store
                 .create_context(&title, &head, now)
@@ -368,7 +366,7 @@ pub fn open_store(dir: &Path, mirror: Option<&str>, create: bool) -> Result<Cont
 
 /// The mirror this machine is configured with: `KUDO_CONTEXT_MIRROR`.
 pub fn mirror_from_env() -> Option<String> {
-    std::env::var(kudo_worker::env::MIRROR_ENV)
+    std::env::var(kudo_agent::env::MIRROR_ENV)
         .ok()
         .filter(|url| !url.trim().is_empty())
 }
@@ -376,10 +374,6 @@ pub fn mirror_from_env() -> Option<String> {
 /// Open the store in `dir` with this machine's mirror, if it has one.
 pub fn open_configured(dir: &Path) -> Result<ContextStore, String> {
     open_store(dir, mirror_from_env().as_deref(), true)
-}
-
-fn open(dir: &Path) -> Result<ContextStore, String> {
-    open_configured(dir)
 }
 
 fn open_or_init_with(dir: &Path, mirror: Option<&str>) -> Result<ContextStore, String> {
@@ -397,51 +391,25 @@ fn init_if_missing(dir: &Path) -> Result<ContextStore, String> {
     ContextStore::init(dir).map_err(|e| e.to_string())
 }
 
-/// The lease a worker runs under: the one its launcher picked, or a fresh
-/// one (stub).
-pub fn lease_for(given: Option<String>) -> Result<String, String> {
-    match given {
-        Some(lease)
-            if lease.len() == 36 && lease.chars().all(|c| c.is_ascii_hexdigit() || c == '-') =>
-        {
-            Ok(lease)
-        }
-        Some(lease) => Err(format!("{lease:?} is not a lease id (a UUID)")),
-        None => kudo_worker::new_lease_id().map_err(|e| format!("cannot make a lease id: {e}")),
-    }
-}
-
-/// The lease a worker runs under, from the environment as `lookup` reads it:
-/// the launcher's `KUDO_GIVEN_LEASE`, never an inherited `KUDO_LEASE`.
-pub fn lease_from(lookup: impl Fn(&str) -> Option<String>) -> Result<String, String> {
-    lease_for(lookup(kudo_worker::env::GIVEN_LEASE_ENV))
-}
-
 /// The mirror settings to hand on by name, from these variables.
 // implements: 43ae98dc4242c77f160692e13068cc9de5ac7399bd89999ddb9380d25aaea0ed@43ae98dc4242c77f160692e13068cc9de5ac7399bd89999ddb9380d25aaea0ed
 pub fn mirror_settings_from(
     vars: impl IntoIterator<Item = (String, String)>,
 ) -> Vec<(String, String)> {
-    // Only what is not secret: keys reach the worker by inheritance (the
+    // Only what is not secret: keys reach the session by inheritance (the
     // agent CLI hands its environment to MCP servers), never on a command line
     // anyone on the machine can read.
     vars.into_iter()
         .filter(|(k, _)| {
-            k == kudo_worker::env::MIRROR_ENV
-                || k == kudo_worker::env::MIRROR_PROXY_ENV
+            k == kudo_agent::env::MIRROR_ENV
+                || k == kudo_agent::env::MIRROR_PROXY_ENV
                 || k == "AWS_ENDPOINT"
                 || k == "AWS_REGION"
         })
         .collect()
 }
 
-/// The context store's non-secret mirror settings in this environment, to
-/// hand on to the worker by name.
-fn mirror_settings() -> Vec<(String, String)> {
-    mirror_settings_from(std::env::vars())
-}
-
-/// This machine's node name: `KUDO_NODE` (the node sets it for its workers),
+/// This machine's node name: `KUDO_NODE` (the node sets it for its sessions),
 /// else the name the node itself goes by — `NODE_ID`, else the hostname — so a
 /// shim and its node never disagree on which node is this one.
 pub fn node_name() -> String {
@@ -458,332 +426,6 @@ pub fn node_name_from(
 ) -> String {
     match var("KUDO_NODE").map(|n| n.trim().to_owned()) {
         Some(node) if !node.is_empty() => node,
-        _ => kudo_worker::env::node_name_from(var, read),
+        _ => kudo_agent::env::node_name_from(var, read),
     }
-}
-
-/// Where a worker under `ctx` starts: the path of the declared repo `repo` on
-/// `node`, or `None` (here) when no repo is named.
-pub fn worker_dir(
-    store_dir: &Path,
-    ctx: &str,
-    repo: Option<&str>,
-    node: &str,
-) -> Result<Option<PathBuf>, String> {
-    let Some(name) = repo else {
-        return Ok(None);
-    };
-    let store = open(store_dir)?;
-    let ctx = named(&store, ctx)?;
-    match store.repo_on(&ctx, name, node) {
-        Ok(repo) if repo.path.is_dir() => Ok(Some(repo.path)),
-        Ok(repo) => Err(format!(
-            "repo {name} is declared on {node} at {}, but that directory does not exist here",
-            repo.path.display()
-        )),
-        Err(e) => Err(format!(
-            "{e}: declare it with `kudo-shim context repo add {} {name} <path> --node {node}`",
-            ctx.0.get(..SHORT_ID).unwrap_or(&ctx.0)
-        )),
-    }
-}
-
-/// Where this lease starts, applying the context's worktree isolation.
-// implements: e45b144bd8c7b8efbc9ab9e0be43e549540b4da58859ba765a7ae53567349e34
-pub fn worker_dir_for_lease(
-    store_dir: &Path,
-    ctx: &str,
-    repo: Option<&str>,
-    node: &str,
-    lease: &str,
-) -> Result<Option<PathBuf>, String> {
-    let Some(base) = worker_dir(store_dir, ctx, repo, node)? else {
-        return Ok(None);
-    };
-    let store = open(store_dir)?;
-    let ctx = named(&store, ctx)?;
-    if !store.worktree_per_lease(&ctx).map_err(|e| e.to_string())? {
-        return Ok(Some(base));
-    }
-    lease_for(Some(lease.to_owned()))?;
-    let name = repo.ok_or("a worktree needs a named repo")?;
-    let path = store_dir.join("worktrees").join(lease).join(name);
-    if path.is_dir() {
-        return Ok(Some(path));
-    }
-    if path.exists() {
-        return Err(format!(
-            "worktree path {} is not a directory",
-            path.display()
-        ));
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("worktree path {} has no parent", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&base)
-        .args(["worktree", "add", "--detach"])
-        .arg(&path)
-        .arg("main")
-        .output()
-        .map_err(|e| format!("cannot run git worktree for {name}: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "cannot create a worktree for {name} from {}/main: {}",
-            base.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(Some(path))
-}
-
-/// Replace this process with the agent CLI, started as a worker under `ctx`.
-/// Returns only on failure.
-pub fn exec_worker(
-    store_dir: &Path,
-    ctx: &str,
-    repo: Option<&str>,
-    mode: kudo_worker::harness::LaunchMode,
-) -> String {
-    // The worker may start in a repo's directory: a relative store path must
-    // not move with it.
-    let store_dir = match std::path::absolute(store_dir) {
-        Ok(dir) => dir,
-        Err(e) => return format!("cannot resolve the store path: {e}"),
-    };
-    let store_dir = store_dir.as_path();
-    use std::os::unix::process::CommandExt;
-
-    // Optional: without a hub the worker's MCP server serves the worker tools
-    // alone.
-    let hub = crate::hub_addr_from_env();
-    let ctx = match open(store_dir).and_then(|s| named(&s, ctx)) {
-        Ok(ctx) => ctx,
-        Err(e) => return e,
-    };
-    // A launcher that picked the lease (the console, to record the pane it
-    // starts) hands it in.
-    let lease = match lease_from(|k| std::env::var(k).ok()) {
-        Ok(lease) => lease,
-        Err(e) => return e,
-    };
-    let dir = match worker_dir_for_lease(store_dir, &ctx.0, repo, &node_name(), &lease) {
-        Ok(dir) => dir,
-        Err(e) => return e,
-    };
-    let shim = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(e) => return format!("cannot find this binary: {e}"),
-    };
-    let setup = kudo_worker::WorkerSetup {
-        store_dir: store_dir.to_path_buf(),
-        context: ctx.clone(),
-        lease,
-        claim_ttl: env_num(kudo_worker::env::CLAIM_TTL_ENV)
-            .unwrap_or(kudo_worker::DEFAULT_CLAIM_TTL),
-        max_turns: env_num(kudo_worker::env::MAX_TURNS_ENV)
-            .unwrap_or(i64::from(kudo_worker::DEFAULT_MAX_TURNS))
-            .try_into()
-            .unwrap_or(kudo_worker::DEFAULT_MAX_TURNS),
-        idle_limit: env_num(kudo_worker::env::IDLE_LIMIT_ENV)
-            .unwrap_or(kudo_worker::env::DEFAULT_IDLE_LIMIT),
-    };
-    let harness = match kudo_worker::harness_from(|key| std::env::var(key).ok()) {
-        Ok(harness) => harness,
-        Err(error) => return error,
-    };
-    let cli = std::env::var("KUDO_AGENT_CLI").ok();
-    let bypass = kudo_worker::env::bypass_from(|k| std::env::var(k).ok());
-    if bypass {
-        eprintln!("kudo: this node runs workers bypassing permissions");
-    }
-    // Only kudo's MCP server, or the user's own as well: the node's decision.
-    let strict = kudo_worker::env::strict_mcp_from(|k| std::env::var(k).ok());
-    if strict {
-        eprintln!("kudo: this node gives workers kudo's MCP server only");
-    }
-    let repo = dir
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| ".".into());
-    let plan = match harness.launch(
-        &setup,
-        cli.as_deref(),
-        &shim,
-        hub.as_deref(),
-        &mirror_settings(),
-        kudo_worker::LaunchOptions {
-            mode,
-            bypass,
-            strict_mcp: strict,
-            repo: &repo,
-        },
-    ) {
-        Ok(plan) => plan,
-        Err(error) => return error,
-    };
-    if let Err(error) = install_launch_files(&plan.files, &repo) {
-        return error;
-    }
-    if let Err(error) = install_launch_links(&plan.links) {
-        return error;
-    }
-    if !plan.plugins.is_empty() {
-        let home = plan
-            .env
-            .iter()
-            .find(|(key, _)| key == "KIMI_CODE_HOME")
-            .map(|(_, value)| PathBuf::from(value));
-        let Some(home) = home else {
-            return "cannot find Kimi Code's data directory: set KIMI_CODE_HOME".to_owned();
-        };
-        let registry = home.join("plugins/installed.json");
-        if let Err(error) = install_launch_plugins(&plan.plugins, &registry) {
-            return error;
-        }
-    }
-    let Some((program, rest)) = plan.argv.split_first() else {
-        return "empty launch plan".to_owned();
-    };
-    eprintln!("kudo: worker lease {} under context {}", setup.lease, ctx.0);
-    let mut command = std::process::Command::new(program);
-    if let Some(dir) = &dir {
-        eprintln!("kudo: in {}", dir.display());
-        command.current_dir(dir);
-    }
-    let err = command.args(rest).envs(plan.env).exec();
-    format!("cannot start {program}: {err}")
-}
-
-/// Install launch artifacts where the agent CLI will resolve them.
-pub fn install_launch_files(files: &[kudo_worker::LaunchFile], repo: &Path) -> Result<(), String> {
-    for file in files {
-        let path = if file.path.is_absolute() {
-            file.path.clone()
-        } else {
-            repo.join(&file.path)
-        };
-        if let Some(parent) = path.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            return Err(format!("cannot create {}: {error}", parent.display()));
-        }
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-        output
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("cannot protect {}: {error}", path.display()))?;
-        output
-            .write_all(file.contents.as_bytes())
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    }
-    Ok(())
-}
-
-/// Link read-only launch inputs into an isolated harness home.
-pub fn install_launch_links(links: &[kudo_worker::harness::LaunchLink]) -> Result<(), String> {
-    for link in links {
-        if std::fs::symlink_metadata(&link.target).is_ok() {
-            continue;
-        }
-        if let Some(parent) = link.target.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            return Err(format!("cannot create {}: {error}", parent.display()));
-        }
-        std::os::unix::fs::symlink(&link.source, &link.target).map_err(|error| {
-            format!(
-                "cannot link {} to {}: {error}",
-                link.target.display(),
-                link.source.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-/// Register launch plugins without replacing the user's existing registry.
-pub fn install_launch_plugins(
-    plugins: &[kudo_worker::harness::LaunchPlugin],
-    registry: &Path,
-) -> Result<(), String> {
-    if let Some(parent) = registry.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
-    {
-        return Err(format!("cannot create {}: {error}", parent.display()));
-    }
-    let _lock = RegistryLock::acquire(&registry.with_extension("lock"))?;
-    let mut installed: serde_json::Value = match std::fs::read_to_string(registry) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|error| format!("cannot parse {}: {error}", registry.display()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            serde_json::json!({"version": 1, "plugins": []})
-        }
-        Err(error) => return Err(format!("cannot read {}: {error}", registry.display())),
-    };
-    let records = installed["plugins"]
-        .as_array_mut()
-        .ok_or_else(|| format!("{} has no plugins array", registry.display()))?;
-    for plugin in plugins {
-        install_launch_files(&plugin.files, Path::new("/"))?;
-        records.retain(|record| record["id"] != plugin.id);
-        records.push(serde_json::json!({
-            "id": plugin.id,
-            "root": plugin.root,
-            "source": "local-path",
-            "enabled": true,
-            "installedAt": jiff::Timestamp::now().to_string(),
-        }));
-    }
-    let temporary = registry.with_extension(format!("json.{}.tmp", std::process::id()));
-    let bytes = serde_json::to_string_pretty(&installed)
-        .map_err(|error| format!("cannot encode the plugin registry: {error}"))?;
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
-    std::fs::rename(&temporary, registry)
-        .map_err(|error| format!("cannot replace {}: {error}", registry.display()))?;
-    Ok(())
-}
-
-struct RegistryLock(PathBuf);
-
-impl RegistryLock {
-    fn acquire(path: &Path) -> Result<Self, String> {
-        for _ in 0..100 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(_) => return Ok(Self(path.to_owned())),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => {
-                    return Err(format!("cannot lock {}: {error}", path.display()));
-                }
-            }
-        }
-        Err(format!("timed out locking {}", path.display()))
-    }
-}
-
-impl Drop for RegistryLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn env_num(key: &str) -> Option<i64> {
-    std::env::var(key).ok()?.parse().ok()
 }

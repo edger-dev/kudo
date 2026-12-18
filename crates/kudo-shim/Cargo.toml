@@ -12,7 +12,7 @@ jiff = { workspace = true }
 kudo-context = { path = "../kudo-context" }
 kudo-files = { path = "../kudo-files" }
 kudo-intake = { path = "../kudo-intake" }
-kudo-worker = { path = "../kudo-worker" }
+kudo-agent = { path = "../kudo-agent" }
 hub-protocol = { workspace = true }
 facet = { workspace = true }
 facet-json = { workspace = true }

@@ -12,9 +12,7 @@ use std::time::Duration;
 use dioxus::prelude::ServerFnError;
 use kudo_context::ContextStore;
 
-use crate::model::{
-    ConsoleData, IntakeNoteView, JobOutput, NodeJobs, NodeView, PaneRef, TerminalView,
-};
+use crate::model::{ConsoleData, IntakeNoteView, JobOutput, NodeJobs, NodeView};
 
 /// Bumped by every event the hub carries under `kudo/`, and by the console's
 /// own writes.
@@ -330,33 +328,6 @@ pub(crate) async fn kill_job(node: String, job: String) -> Result<String, String
     Ok(format!("job {} on {node}: asked to stop", reply.id))
 }
 
-/// A recorded pane's screen.
-pub(crate) async fn pane_screen(pane: PaneRef) -> Result<TerminalView, String> {
-    let screen = screen(&pane).await?;
-    Ok(TerminalView { pane, screen })
-}
-
-/// Whether the console recorded this pane: typing reaches only panes it
-/// started, never any job on any node.
-async fn recorded(pane: &PaneRef) -> Result<bool, String> {
-    let pane = pane.clone();
-    tokio::task::spawn_blocking(move || {
-        let store = store()?;
-        for card in store.contexts().map_err(|e| e.to_string())? {
-            let panes = store.panes(&card.id).map_err(|e| e.to_string())?;
-            if panes
-                .iter()
-                .any(|p| p.node == pane.node && p.job == pane.job)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 /// The process's hub, dialled within two seconds and reused until it redials itself.
 async fn hub() -> Result<Arc<kudo_shim::HubClient>, String> {
     let addr = kudo_shim::hub_addr_from_env().ok_or("no hub: set KUDO_HUB_ADDR")?;
@@ -384,59 +355,6 @@ async fn hub() -> Result<Arc<kudo_shim::HubClient>, String> {
     }
 }
 
-/// A pane's screen, as its node renders it.
-async fn screen(pane: &PaneRef) -> Result<String, String> {
-    let hub = hub().await?;
-    let reply = kudo_shim::jobs::screen(
-        &hub,
-        kudo_shim::Target::node(pane.node.clone()),
-        kudo_shim::jobs::DEFAULT_JOB_CONNECTOR,
-        moco_job::wire::ScreenRequest {
-            id: pane.job.clone(),
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&reply.bytes).into_owned())
-}
-
-/// Start a worker in a pane on `node`; the pane. The launch policy is the
-/// shim's — the console only calls it.
-pub(crate) async fn start_worker(context: String, node: String) -> Result<PaneRef, String> {
-    let store = tokio::task::spawn_blocking(store)
-        .await
-        .map_err(|e| e.to_string())??;
-    let hub = hub().await?;
-    let pane = kudo_shim::panes::start(&hub, store, &context, &node, now()).await?;
-    bump();
-    Ok(PaneRef {
-        node: pane.node,
-        job: pane.job,
-    })
-}
-
-/// Type into a pane, as the console.
-pub(crate) async fn type_into(node: String, job: String, bytes: Vec<u8>) -> Result<(), String> {
-    let pane = PaneRef { node, job };
-    if !recorded(&pane).await? {
-        return Err("that is not a pane this console started".to_owned());
-    }
-    let PaneRef { node, job } = pane;
-    let hub = hub().await?;
-    kudo_shim::jobs::input(
-        &hub,
-        kudo_shim::Target::node(node),
-        kudo_shim::jobs::DEFAULT_JOB_CONNECTOR,
-        moco_job::wire::InputRequest {
-            id: job,
-            bytes,
-            caller: moco_job::wire::WireCaller::Console,
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())
-}
-
 /// The nodes the hub reaches; none when no hub is configured, it is down, or
 /// it does not answer within two seconds.
 async fn nodes() -> Vec<NodeView> {
@@ -445,18 +363,14 @@ async fn nodes() -> Vec<NodeView> {
         hub.topology().await.ok()
     };
     match tokio::time::timeout(Duration::from_secs(2), ask).await {
-        Ok(Some(snapshot)) => {
-            let named = kudo_shim::panes::worker_nodes_from(|k| std::env::var(k).ok());
-            snapshot
-                .nodes
-                .into_iter()
-                .map(|n| NodeView {
-                    may_start: kudo_shim::panes::may_start(&n.node.0, named.as_deref()),
-                    id: n.node.0,
-                    links: n.links.into_iter().map(|l| l.link.0).collect(),
-                })
-                .collect()
-        }
+        Ok(Some(snapshot)) => snapshot
+            .nodes
+            .into_iter()
+            .map(|n| NodeView {
+                id: n.node.0,
+                links: n.links.into_iter().map(|l| l.link.0).collect(),
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -583,27 +497,6 @@ async fn intake_notes() -> Result<Vec<IntakeNoteView>, String> {
         .collect())
 }
 
-pub(crate) async fn start_implementation(note_id: String, node: String) -> Result<String, String> {
-    let notes = intake_notes().await?;
-    let note = notes
-        .into_iter()
-        .find(|note| note.note_id == note_id || note.kino_id == note_id)
-        .ok_or_else(|| format!("intake note {note_id:?} was not found"))?;
-    if !note.unreviewed {
-        return Err("this note is already reviewed".into());
-    }
-    let named = kudo_shim::panes::worker_nodes_from(|key| std::env::var(key).ok());
-    if !kudo_shim::panes::may_start(&node, named.as_deref()) {
-        return Err(format!("this console may not start workers on {node}"));
-    }
-    let store = tokio::task::spawn_blocking(store)
-        .await
-        .map_err(|error| error.to_string())??;
-    let at = now();
-    bump();
-    crate::intake::apply_implementation(&store, &note, &node, at)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
@@ -724,7 +617,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(bumped, "authenticated follow_client should bump VERSION on kudo/ event");
+        assert!(
+            bumped,
+            "authenticated follow_client should bump VERSION on kudo/ event"
+        );
 
         // Cancelling the follower drops HubClient and closes its socket.
         follower.abort();
@@ -735,6 +631,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(live.load(Ordering::SeqCst), 0, "dropped follower leaked connection");
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "dropped follower leaked connection"
+        );
     }
 }

@@ -11,8 +11,6 @@ pub mod connection;
 #[cfg(feature = "server")]
 pub mod guard;
 pub mod history;
-#[cfg(feature = "server")]
-pub mod intake;
 pub mod layout;
 pub mod model;
 pub mod selection;

@@ -6,7 +6,6 @@
 //! implements: c528784984b47760ebd631769b982975d30c7c10de5c2d98733b7a85571b1410@c528784984b47760ebd631769b982975d30c7c10de5c2d98733b7a85571b1410
 
 use crate::layout::PaneKind;
-use crate::model::PaneRef;
 
 /// Which of a context's two panes a phone shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,8 +28,6 @@ pub struct Selection {
     pub node: Option<String>,
     /// The job on that node whose output is shown.
     pub job: Option<String>,
-    /// The pane being taken over.
-    pub pane: Option<PaneRef>,
     /// The approvals tray is open.
     pub tray: bool,
 }
@@ -61,9 +58,7 @@ impl Selection {
 
     /// The pane a phone shows: the deepest thing selected.
     pub fn focus(&self) -> PaneKind {
-        if self.pane.is_some() {
-            PaneKind::Terminal
-        } else if self.job.is_some() {
+        if self.job.is_some() {
             PaneKind::Job
         } else if self.node.is_some() {
             PaneKind::Jobs
@@ -84,7 +79,6 @@ impl Selection {
             PaneKind::Head | PaneKind::Trace => self.context.is_some(),
             PaneKind::Jobs => self.node.is_some(),
             PaneKind::Job => self.job.is_some(),
-            PaneKind::Terminal => self.pane.is_some(),
         }
     }
 
@@ -94,7 +88,6 @@ impl Selection {
         [
             self.context.is_some() || self.node.is_some(),
             self.job.is_some(),
-            self.pane.is_some(),
             self.tray,
         ]
         .into_iter()
@@ -102,12 +95,10 @@ impl Selection {
         .count()
     }
 
-    /// Step out one level: the tray, then the pane, the job, the view.
+    /// Step out one level: the tray, then the job, then the view.
     pub fn back(&mut self) {
         if self.tray {
             self.tray = false;
-        } else if self.pane.is_some() {
-            self.pane = None;
         } else if self.job.is_some() {
             self.job = None;
         } else {
@@ -131,9 +122,6 @@ impl Selection {
         }
         if let Some(j) = &self.job {
             parts.push(format!("j={}", escape(j)));
-        }
-        if let Some(p) = &self.pane {
-            parts.push(format!("p={}/{}", escape(&p.node), escape(&p.job)));
         }
         if self.tray {
             parts.push("tray=1".to_owned());
@@ -166,13 +154,6 @@ impl Selection {
                 "t" if value == "measures" => s.tab = Tab::Measures,
                 "n" => s.node = Some(unescape(value)?),
                 "j" => s.job = Some(unescape(value)?),
-                "p" => {
-                    let (node, job) = value.split_once('/')?;
-                    s.pane = Some(PaneRef {
-                        node: unescape(node)?,
-                        job: unescape(job)?,
-                    });
-                }
                 "tray" if value == "1" => s.tray = true,
                 _ => return None,
             }
@@ -180,10 +161,7 @@ impl Selection {
         let empty = |v: &Option<String>| v.as_ref().is_some_and(String::is_empty);
         let whole = !(empty(&s.context) || empty(&s.node) || empty(&s.job))
             && (s.job.is_none() || s.node.is_some())
-            && !(s.context.is_some() && s.node.is_some())
-            && s.pane
-                .as_ref()
-                .is_none_or(|p| !p.node.is_empty() && !p.job.is_empty());
+            && !(s.context.is_some() && s.node.is_some());
         whole.then_some(s)
     }
 }

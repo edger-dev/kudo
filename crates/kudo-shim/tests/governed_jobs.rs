@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Governed jobs through the shim: a start that waits for the author's
 //! verdict says so, a verdict from the console runs it, waiting on a job
-//! comes back with how it ended and under which verdict — and a worker traces
+//! comes back with how it ended and under which verdict — and a context-bound session traces
 //! the jobs it starts in its context.
 //!
 //! implements: kudo:daf63591a53811da5e761c847a528776758b90ee07fc55f8c16ce14789be1f44
@@ -21,16 +21,16 @@ use moco_job::{JobRegistry, JobStatus, NodePolicy, RuleSet, SeedConfig, Verdict}
 use node::Connectors;
 use node::reconnect::{Backoff, DialOutcome};
 
+use kudo_agent::SessionSetup;
 use kudo_node::JobConnector;
 use kudo_node::puppets::{PUPPETS_CONNECTOR, PUPPETS_FILE, PuppetsConnector};
 use kudo_node::rules::{RULES_CONNECTOR, RulesConnector};
+use kudo_shim::context_tools;
 use kudo_shim::hub::HubClient;
 use kudo_shim::jobs::{self, DEFAULT_JOB_CONNECTOR};
 use kudo_shim::puppets::{self, DEFAULT_PUPPETS_CONNECTOR, StartChoiceRequest};
 use kudo_shim::route::Target;
 use kudo_shim::rules::{self, DEFAULT_RULES_CONNECTOR, RuleRow};
-use kudo_shim::worker_tools;
-use kudo_worker::WorkerSetup;
 
 const T0: i64 = 1_792_500_000;
 
@@ -299,7 +299,7 @@ async fn a_session_cannot_approve_through_the_shim() {
     assert!(refused.is_err());
 }
 
-fn worker() -> (WorkerSetup, ContextStore) {
+fn session() -> (SessionSetup, ContextStore) {
     static N: AtomicU32 = AtomicU32::new(0);
     let dir: PathBuf = std::env::temp_dir().join(format!(
         "kudo-shim-governed-{}-{}",
@@ -311,26 +311,23 @@ fn worker() -> (WorkerSetup, ContextStore) {
     let store = ContextStore::init(&dir).unwrap();
     let context = store.create_context("jobs", "# jobs\n", T0).unwrap();
     (
-        WorkerSetup {
+        SessionSetup {
             store_dir: dir,
             context,
             lease: "lease-g".into(),
-            claim_ttl: 600,
-            max_turns: 10,
-            idle_limit: 0,
         },
         store,
     )
 }
 
-/// A worker traces the jobs it starts, and their end once; an end for a job
+/// A session traces the jobs it starts, and their end once; an end for a job
 /// it did not start is not its to trace.
 #[test]
-fn a_worker_traces_its_jobs_start_and_end_once() {
-    let (setup, store) = worker();
-    worker_tools::trace_job_start(&setup, "pc", "j-1", true, &["df".into(), "-h".into()], T0)
+fn a_session_traces_its_jobs_start_and_end_once() {
+    let (setup, store) = session();
+    context_tools::trace_job_start(&setup, "pc", "j-1", true, &["df".into(), "-h".into()], T0)
         .unwrap();
-    let end = worker_tools::trace_job_end(
+    let end = context_tools::trace_job_end(
         &setup,
         "pc",
         "j-1",
@@ -349,12 +346,12 @@ fn a_worker_traces_its_jobs_start_and_end_once() {
         store.kino_text(&end).unwrap()
     );
     assert!(
-        worker_tools::trace_job_end(&setup, "pc", "j-1", "done:0", "approved-once", "", T0 + 2)
+        context_tools::trace_job_end(&setup, "pc", "j-1", "done:0", "approved-once", "", T0 + 2)
             .unwrap()
             .is_none()
     );
     assert!(
-        worker_tools::trace_job_end(&setup, "pc", "other", "done:0", "seed-allow", "", T0 + 3)
+        context_tools::trace_job_end(&setup, "pc", "other", "done:0", "seed-allow", "", T0 + 3)
             .unwrap()
             .is_none()
     );
@@ -406,11 +403,11 @@ async fn a_denied_start_comes_back_ended() {
 /// hub's `edger::yolo` for `yolo`) still closes the start.
 #[test]
 fn an_end_matches_its_start_by_the_job_id() {
-    let (setup, _store) = worker();
-    worker_tools::trace_job_start(&setup, "yolo", "j-9", false, &["uptime".into()], T0).unwrap();
-    assert!(worker_tools::awaits_end(&setup, "j-9").unwrap());
+    let (setup, _store) = session();
+    context_tools::trace_job_start(&setup, "yolo", "j-9", false, &["uptime".into()], T0).unwrap();
+    assert!(context_tools::awaits_end(&setup, "j-9").unwrap());
     assert!(
-        worker_tools::trace_job_end(
+        context_tools::trace_job_end(
             &setup,
             "edger::yolo",
             "j-9",
@@ -422,26 +419,26 @@ fn an_end_matches_its_start_by_the_job_id() {
         .unwrap()
         .is_some()
     );
-    assert!(!worker_tools::awaits_end(&setup, "j-9").unwrap());
+    assert!(!context_tools::awaits_end(&setup, "j-9").unwrap());
 }
 
 /// An argv that reads as nothing still traces and reads back.
 #[test]
 fn an_empty_argv_still_traces() {
-    let (setup, store) = worker();
-    worker_tools::trace_job_start(&setup, "pc", "j-e", true, &[String::new()], T0).unwrap();
+    let (setup, store) = session();
+    context_tools::trace_job_start(&setup, "pc", "j-e", true, &[String::new()], T0).unwrap();
     let events = store.trace(&setup.context).unwrap();
     assert_eq!(events.len(), 1, "the start must not be dropped");
-    assert!(worker_tools::awaits_end(&setup, "j-e").unwrap());
+    assert!(context_tools::awaits_end(&setup, "j-e").unwrap());
 }
 
 /// A job's output is kept as text a record can hold: control bytes (a
 /// terminal's escapes) dropped, and output the node already dropped said.
 #[test]
 fn job_output_is_kept_as_plain_text() {
-    let text = worker_tools::output_text(b"\x1b[31mred\x1b[0m\tok\r\n", 0);
+    let text = context_tools::output_text(b"\x1b[31mred\x1b[0m\tok\r\n", 0);
     assert_eq!(text, "[31mred[0m\tok\n");
-    let text = worker_tools::output_text(b"tail\n", 4096);
+    let text = context_tools::output_text(b"tail\n", 4096);
     assert!(
         text.starts_with("[4096 earlier bytes were dropped by the node]"),
         "{text}"

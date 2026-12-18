@@ -6,7 +6,7 @@
 
 use dioxus::prelude::*;
 
-use crate::model::{ConsoleData, JobOutput, NodeJobs, PaneRef, TerminalView};
+use crate::model::{ConsoleData, JobOutput, NodeJobs};
 
 /// Everything the panes draw from, with `selected` (an id or unique prefix)
 /// as the selected context.
@@ -14,15 +14,6 @@ use crate::model::{ConsoleData, JobOutput, NodeJobs, PaneRef, TerminalView};
 pub async fn console_data(selected: Option<String>) -> Result<ConsoleData, ServerFnError> {
     crate::server::guarded().await?;
     Ok(crate::server::console_data(selected).await)
-}
-
-/// A pane's screen, for the terminal pane's poll.
-#[server]
-pub async fn pane_screen(pane: PaneRef) -> Result<TerminalView, ServerFnError> {
-    crate::server::guarded().await?;
-    crate::server::pane_screen(pane)
-        .await
-        .map_err(ServerFnError::new)
 }
 
 /// Enqueue `ask` under the context `context` (an id or unique prefix).
@@ -51,25 +42,6 @@ pub async fn wait_version(after: u64) -> Result<u64, ServerFnError> {
 pub async fn console_version() -> Result<u64, ServerFnError> {
     crate::server::guarded().await?;
     Ok(crate::server::console_version())
-}
-
-/// Start a worker for `context` on `node`, in a pane the console can take
-/// over: the job id.
-#[server]
-pub async fn start_worker(context: String, node: String) -> Result<PaneRef, ServerFnError> {
-    crate::server::guarded().await?;
-    crate::server::start_worker(context, node)
-        .await
-        .map_err(ServerFnError::new)
-}
-
-/// Type `bytes` into the pane `job` on `node` — the human's take over.
-#[server]
-pub async fn type_into(node: String, job: String, bytes: Vec<u8>) -> Result<(), ServerFnError> {
-    crate::server::guarded().await?;
-    crate::server::type_into(node, job, bytes)
-        .await
-        .map_err(ServerFnError::new)
 }
 
 /// Answer the gate for the job `job` on `node`: `verdict` is `allow-once`,
@@ -122,15 +94,6 @@ pub async fn job_output(
 pub async fn kill_job(node: String, job: String) -> Result<String, ServerFnError> {
     crate::server::guarded().await?;
     crate::server::kill_job(node, job)
-        .await
-        .map_err(ServerFnError::new)
-}
-
-/// Start implementation of an intake note on `node`, returning its context id.
-#[server]
-pub async fn start_implementation(note_id: String, node: String) -> Result<String, ServerFnError> {
-    crate::server::guarded().await?;
-    crate::server::start_implementation(note_id, node)
         .await
         .map_err(ServerFnError::new)
 }

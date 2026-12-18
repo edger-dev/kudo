@@ -26,7 +26,6 @@ pub mod job;
 pub mod puppet_gc;
 pub mod puppets;
 pub mod rules;
-pub mod worker;
 pub mod worktree;
 
 pub use job::JobConnector;

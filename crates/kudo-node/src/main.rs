@@ -22,7 +22,6 @@ use node::{Connectors, HubEndpoint, NodeConfig};
 use kudo_node::JobConnector;
 use kudo_node::files::FilesConnector;
 use kudo_node::intake::{INTAKE_CONNECTOR, IntakeConnector};
-use kudo_node::worker::{PaneSetup, WORKER_CONNECTOR, WorkerConnector};
 
 fn install_ring_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -31,7 +30,7 @@ fn install_ring_crypto_provider() {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     install_ring_crypto_provider();
-    let node = kudo_worker::env::node_name();
+    let node = kudo_agent::env::node_name();
     let link = std::env::var("NODE_LINK").unwrap_or_else(|_| LinkLabel::STABLE.to_string());
     let connector_id = std::env::var("KUDO_JOB_CONNECTOR").unwrap_or_else(|_| "jobs-0".to_string());
     let rules_id = std::env::var("KUDO_RULES_CONNECTOR")
@@ -45,7 +44,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Every node runs governed; a broken policy stops the start, naming why.
     let policy = kudo_node::governance::policy_from(|k| std::env::var(k).ok())?;
     let allowed_root = policy.allowed_root().to_path_buf();
-    let pane_cwd = kudo_node::worker::pane_cwd(&allowed_root);
 
     // **A stable state directory, or none of the durability is real.** The
     // engine's default is a per-process directory — right for a library, and
@@ -77,10 +75,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             kind: ConnectorKind::ProcessManager,
         },
         ConnectorDescriptor {
-            id: WORKER_CONNECTOR.to_string(),
-            kind: ConnectorKind::ProcessManager,
-        },
-        ConnectorDescriptor {
             id: rules_id.clone(),
             kind: ConnectorKind::Other("job-rules".into()),
         },
@@ -109,8 +103,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Fail fast on an address that could never be dialed, rather than retrying
     // forever against a typo.
-    // Workers dial the same hub, as a bare address (no scheme).
-    let hub_addr = config.hub.dial_target()?.to_string();
 
     // The registry is created here and lives as long as the daemon. Jobs
     // outlive any one client, which is the property the whole substrate exists
@@ -211,21 +203,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_worktrees(worktrees.clone())
         .with_gc(puppet_gc.clone()),
     ));
-    // Worker panes: composed by this node, beside which kudo-shim is installed.
-    let shim = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("kudo-shim")))
-        .filter(|path| path.exists())
-        .map_or_else(|| "kudo-shim".to_string(), |p| p.display().to_string());
-    connectors.register(Box::new(WorkerConnector::new(
-        registry.clone(),
-        PaneSetup {
-            program: shim,
-            cwd: pane_cwd,
-            node,
-            hub: Some(hub_addr),
-        },
-    )));
     if let Some(connector) = intake {
         connectors.register(Box::new(connector));
     }

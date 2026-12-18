@@ -46,7 +46,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    # kudo-shim (worker, context, hooks) and script (Kimi's interactive PTY).
+    # kudo-shim (context and puppet support) and script (Kimi's interactive PTY).
     home.packages = [ cfg.package pkgs.util-linux ];
 
     systemd.user.services.kudo-node = {

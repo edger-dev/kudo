@@ -4157,6 +4157,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kudo-agent"
+version = "0.1.0"
+dependencies = [
+ "facet 0.50.0-rc.5",
+ "facet-json 0.50.0-rc.5",
+ "hub-protocol",
+ "kudo-context",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "kudo-console"
 version = "0.1.0"
 dependencies = [
@@ -4169,10 +4182,10 @@ dependencies = [
  "hub-protocol",
  "jiff",
  "js-sys",
+ "kudo-agent",
  "kudo-context",
  "kudo-intake",
  "kudo-shim",
- "kudo-worker",
  "moco-job",
  "serde",
  "shlex",
@@ -4224,10 +4237,10 @@ dependencies = [
  "hub",
  "hub-protocol",
  "jiff",
+ "kudo-agent",
  "kudo-context",
  "kudo-files",
  "kudo-intake",
- "kudo-worker",
  "moco-job",
  "node",
  "rustls",
@@ -4247,11 +4260,11 @@ dependencies = [
  "hub-protocol",
  "jiff",
  "kinora",
+ "kudo-agent",
  "kudo-context",
  "kudo-files",
  "kudo-intake",
  "kudo-node",
- "kudo-worker",
  "moco-job",
  "node",
  "rmcp",
@@ -4261,19 +4274,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.29.0",
  "vox",
-]
-
-[[package]]
-name = "kudo-worker"
-version = "0.1.0"
-dependencies = [
- "facet 0.50.0-rc.5",
- "facet-json 0.50.0-rc.5",
- "hub-protocol",
- "kudo-context",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]

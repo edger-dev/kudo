@@ -9,9 +9,7 @@ mod common;
 
 use common::{focused, panes, render_themed, render_with};
 use kudo_console::layout::{Direction, Layout, Narrow, PaneKind, STACKED, THREE_PANES};
-use kudo_console::model::{
-    ConsoleData, ContextCard, ContextDetail, NodeView, PaneRef, TerminalView, TraceRow, WorkerView,
-};
+use kudo_console::model::{ConsoleData, ContextCard, ContextDetail, NodeView, TraceRow};
 use kudo_console::selection::{Selection, Tab};
 use kudo_console::theme::Theme;
 
@@ -21,12 +19,10 @@ fn sample() -> ConsoleData {
             NodeView {
                 id: "yolo".into(),
                 links: vec!["stable".into()],
-                may_start: true,
             },
             NodeView {
                 id: "pc".into(),
                 links: vec!["stable".into()],
-                may_start: false,
             },
         ],
         contexts: vec![ContextCard {
@@ -37,15 +33,6 @@ fn sample() -> ConsoleData {
             submitted: 2,
             later: 1,
             next_due: Some("2026-10-22T10:00:00Z".into()),
-            workers: vec![WorkerView {
-                lease: "lease-1".into(),
-                last: "pull 1234".into(),
-                quiet: false,
-                pane: Some(PaneRef {
-                    node: "yolo".into(),
-                    job: "job-3".into(),
-                }),
-            }],
         }],
         selected: Some(ContextDetail {
             id: "c".repeat(64),
@@ -63,25 +50,14 @@ fn sample() -> ConsoleData {
         error: None,
         approvals: vec![],
         approvals_unknown: vec![],
-        terminal: Some(TerminalView {
-            pane: PaneRef {
-                node: "yolo".into(),
-                job: "job-3".into(),
-            },
-            screen: "claude> waiting for you".into(),
-        }),
         ..ConsoleData::default()
     }
 }
 
-/// The sample's context selected, its worker's pane taken over.
+/// The sample's context selected.
 fn selected() -> Selection {
     let mut s = Selection::default();
     s.select_context("c".repeat(64));
-    s.pane = Some(PaneRef {
-        node: "yolo".into(),
-        job: "job-3".into(),
-    });
     s
 }
 
@@ -135,16 +111,7 @@ fn the_measures_tab_renders_the_projection_and_unrecorded_gaps() {
 #[test]
 fn three_panes_put_where_head_and_trace_side_by_side() {
     let html = render(THREE_PANES);
-    assert_eq!(
-        pane_order(&html),
-        ["where", "head", "trace", "terminal"],
-        "{html}"
-    );
-    assert!(html.contains("claude&#62; waiting for you"), "{html}");
-    assert!(
-        html.contains("take over"),
-        "a worker with a pane offers it: {html}"
-    );
+    assert_eq!(pane_order(&html), ["where", "head", "trace"], "{html}");
     assert!(html.contains("data-direction=\"row\""), "{html}");
     assert!(
         html.contains("first kudo") && html.contains("state: active"),
@@ -171,38 +138,6 @@ fn a_second_arrangement_is_only_a_different_value() {
     );
 }
 
-/// A taken-over pane offers the keys a CLI's menus and Kimi's immediate
-/// takeover need, each as the bytes a terminal sends.
-#[test]
-fn a_taken_over_pane_offers_arrow_keys() {
-    use kudo_console::shell::KEYS;
-    let bytes = |label: &str| KEYS.iter().find(|(l, _)| *l == label).map(|(_, b)| *b);
-    assert_eq!(bytes("↑"), Some(&b"\x1b[A"[..]));
-    assert_eq!(bytes("↓"), Some(&b"\x1b[B"[..]));
-    assert_eq!(bytes("→"), Some(&b"\x1b[C"[..]));
-    assert_eq!(bytes("←"), Some(&b"\x1b[D"[..]));
-    assert_eq!(bytes("Tab"), Some(&b"\t"[..]));
-    assert_eq!(bytes("Enter"), Some(&b"\r"[..]));
-    assert_eq!(bytes("Ctrl-S"), Some(&b"\x13"[..]));
-    let html = render(THREE_PANES);
-    for (label, _) in KEYS {
-        assert!(
-            html.contains(&format!(">{label}</button>")),
-            "{label}: {html}"
-        );
-    }
-}
-
-/// "Start a worker" is offered only on the nodes the console may start one
-/// on.
-// implements: 2f073c122047d13470407233fd0095dd86408b1ebc66ed6f136c3f3b7027b2c5@2f073c122047d13470407233fd0095dd86408b1ebc66ed6f136c3f3b7027b2c5
-#[test]
-fn a_worker_is_offered_only_on_the_nodes_allowed() {
-    let html = render(THREE_PANES);
-    assert!(html.contains("start a worker on yolo"), "{html}");
-    assert!(!html.contains("start a worker on pc"), "{html}");
-}
-
 /// On a phone one pane fills the screen: the one the selection points at.
 /// Which applies is the layout's value, carried to the stylesheet.
 // implements: 77d223e031a8cefaf954bd0d4708fc301867286d9d92c547811d5335d7caeb90@77d223e031a8cefaf954bd0d4708fc301867286d9d92c547811d5335d7caeb90
@@ -226,7 +161,7 @@ fn a_phone_shows_the_pane_the_selection_points_at() {
         "a phone switches head and trace by tab: {html}"
     );
     let html = render(THREE_PANES);
-    assert_eq!(focused(&html), Some("terminal"));
+    assert_eq!(focused(&html), Some("head"));
     assert_eq!(
         html.matches("data-focus=\"true\"").count(),
         1,
@@ -287,7 +222,6 @@ fn nodes_are_listed_with_an_icon_by_kind() {
     data.nodes.push(NodeView {
         id: "edger::yolo".into(),
         links: vec!["stable".into()],
-        may_start: false,
     });
     let html = render_with(THREE_PANES, data, Selection::default());
     assert!(html.contains("data-node=\"pc\""), "{html}");

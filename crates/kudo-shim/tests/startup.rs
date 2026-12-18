@@ -1,4 +1,4 @@
-//! What the shim needs to start: a worker session needs the context store,
+//! What the shim needs to start: a context-bound session needs the context store,
 //! not the hub — it starts without one and its job tools say why; a session
 //! that is only job tools needs the hub and refuses to start without it.
 //!
@@ -22,7 +22,7 @@ fn a_hub_address_is_dialled() {
 }
 
 #[test]
-fn a_worker_session_starts_without_a_hub_address() {
+fn a_context_bound_session_starts_without_a_hub_address() {
     match plan_startup(None, true) {
         Startup::WithoutHub(why) => assert!(why.contains("KUDO_HUB_ADDR"), "{why}"),
         other => panic!("{other:?}"),
@@ -72,7 +72,10 @@ fn without_a_hub_the_instructions_say_so() {
     let info = ShimServer::without_hub("KUDO_HUB_ADDR is not set".into()).get_info();
     let text = info.instructions.unwrap_or_default();
     assert!(text.contains("no hub"), "{text}");
-    assert!(text.contains("pull") && text.contains("submit"), "{text}");
+    assert!(
+        text.contains("context_read") && text.contains("inbox"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -87,7 +90,7 @@ fn an_empty_hub_address_is_no_hub_address() {
     ));
 }
 
-/// A worker session dials the hub when a job tool first needs it, and again
+/// A context-bound session dials the hub when a job tool first needs it, and again
 /// after a failure: a hub that was down when the session started is used
 /// once it is up.
 #[tokio::test]
@@ -132,24 +135,14 @@ async fn a_hub_that_hangs_gives_up_in_seconds() {
 /// With no hub address at all, the job and node tools are not listed: they
 /// could never work in this session.
 #[test]
-fn with_no_hub_address_only_the_worker_tools_are_listed() {
+fn with_no_hub_address_only_the_context_tools_are_listed() {
     let names = ShimServer::without_hub("KUDO_HUB_ADDR is not set".into()).listed_tool_names();
     let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
     names.sort();
-    assert_eq!(
-        names,
-        [
-            "context_read",
-            "evidence",
-            "inbox",
-            "pull",
-            "release",
-            "submit"
-        ]
-    );
+    assert_eq!(names, ["context_read", "evidence", "inbox"]);
 }
 
-/// Only the mirror's non-secret settings are handed to the worker by name;
+/// Only the mirror's non-secret settings are handed to the session by name;
 /// keys reach it by inheritance, never on a command line.
 #[test]
 fn only_non_secret_mirror_settings_are_forwarded() {

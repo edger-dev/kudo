@@ -8,33 +8,6 @@ use serde::{Deserialize, Serialize};
 pub struct NodeView {
     pub id: String,
     pub links: Vec<String>,
-    /// Whether the console may start a worker here.
-    pub may_start: bool,
-}
-
-/// A lease still running under a context, and the last thing it did.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerView {
-    pub lease: String,
-    pub last: String,
-    /// Silent for longer than a claim lives: likely dead, not working.
-    pub quiet: bool,
-    /// The pane it runs in, when the console started it.
-    pub pane: Option<PaneRef>,
-}
-
-/// A pane on a node: the job that is a worker's terminal.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PaneRef {
-    pub node: String,
-    pub job: String,
-}
-
-/// The pane being taken over, and what it shows.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TerminalView {
-    pub pane: PaneRef,
-    pub screen: String,
 }
 
 /// A context as the *where* pane lists it.
@@ -48,7 +21,6 @@ pub struct ContextCard {
     /// Items not yet due, and when the next one is.
     pub later: usize,
     pub next_due: Option<String>,
-    pub workers: Vec<WorkerView>,
 }
 
 /// One trace event, as the trace pane shows it.
@@ -117,8 +89,6 @@ pub struct ConsoleData {
     /// Nodes whose queue could not be read: nothing shown there is not
     /// "nothing waiting".
     pub approvals_unknown: Vec<String>,
-    /// The pane being taken over, if any.
-    pub terminal: Option<TerminalView>,
     /// The selected node's jobs.
     pub jobs: Option<NodeJobs>,
     /// The selected job's output, as far as the page has followed it.

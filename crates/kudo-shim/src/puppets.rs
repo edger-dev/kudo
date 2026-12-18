@@ -154,8 +154,8 @@ pub async fn progress(
     target: Target,
     connector: &str,
     sessions: Vec<String>,
-) -> Result<kudo_worker::puppet_progress::ProgressReply, ShimError> {
-    let payload = serde_json::to_vec(&kudo_worker::puppet_progress::ProgressRequest { sessions })
+) -> Result<kudo_agent::puppet_progress::ProgressReply, ShimError> {
+    let payload = serde_json::to_vec(&kudo_agent::puppet_progress::ProgressRequest { sessions })
         .map_err(|e| ShimError::Hub(format!("could not encode progress request: {e}")))?;
     let bytes = route(hub, target, connector, "progress", payload).await?;
     serde_json::from_slice(&bytes)

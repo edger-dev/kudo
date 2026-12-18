@@ -5,7 +5,6 @@
 //! implements: c528784984b47760ebd631769b982975d30c7c10de5c2d98733b7a85571b1410@c528784984b47760ebd631769b982975d30c7c10de5c2d98733b7a85571b1410
 
 use kudo_console::layout::PaneKind;
-use kudo_console::model::PaneRef;
 use kudo_console::selection::{Selection, Tab};
 
 fn ctx() -> String {
@@ -24,20 +23,12 @@ fn back_steps_out_one_level_at_a_time() {
     assert_eq!(s.focus(), PaneKind::Head);
     s.tab = Tab::Trace;
     assert_eq!(s.focus(), PaneKind::Trace);
-    s.pane = Some(PaneRef {
-        node: "yolo".into(),
-        job: "j-1".into(),
-    });
-    assert_eq!(s.focus(), PaneKind::Terminal);
     s.tray = true;
     let deepest = s.depth();
 
     s.back();
     assert!(!s.tray, "back closes the tray first");
     assert!(s.depth() < deepest);
-    s.back();
-    assert_eq!(s.pane, None);
-    assert_eq!(s.focus(), PaneKind::Trace);
     s.back();
     assert_eq!(s, Selection::default(), "out of the context, to the list");
     s.back();
@@ -76,7 +67,6 @@ fn panes_shown_follow_the_view() {
     assert!(!s.shows(PaneKind::Head) && !s.shows(PaneKind::Job));
     s.select_job("j".into());
     assert!(s.shows(PaneKind::Job));
-    assert!(!s.shows(PaneKind::Terminal));
 }
 
 /// Every place round-trips through the fragment, node names with `::`
@@ -87,10 +77,6 @@ fn the_fragment_round_trips() {
     assert_eq!(s.fragment(), "");
     s.select_context(ctx());
     s.tab = Tab::Trace;
-    s.pane = Some(PaneRef {
-        node: "edger::yolo".into(),
-        job: "1792500000000-7-1".into(),
-    });
     s.tray = true;
     let text = s.fragment();
     assert!(text.starts_with('#'), "{text}");
@@ -153,10 +139,7 @@ fn depth_tells_a_push_from_a_replace() {
     b.tab = Tab::Trace;
     assert_eq!(a.depth(), b.depth(), "head ↔ trace is a sibling change");
     let mut c = b.clone();
-    c.pane = Some(PaneRef {
-        node: "yolo".into(),
-        job: "j".into(),
-    });
+    c.tray = true;
     assert!(c.depth() > b.depth());
 }
 
@@ -186,24 +169,21 @@ fn back_goes_through_the_browser_only_to_the_level_behind() {
     assert_eq!(h.record(&c), Some(Write::Replace(1)));
     assert!(!h.back_is_browser_back(&c));
 
-    // Context A, a pane taken over (pushed), then context B with the pane:
-    // closing the pane must not land on A.
+    // The same selection again writes nothing.
+    // Opening the tray is deeper; changing context with it open is a sibling.
     let mut a = Selection::default();
     a.select_context("a".repeat(64));
     let mut h = History::new(a.clone());
-    let mut a_pane = a.clone();
-    a_pane.pane = Some(PaneRef {
-        node: "yolo".into(),
-        job: "j".into(),
-    });
-    assert_eq!(h.record(&a_pane), Some(Write::Push(1)));
-    let mut b_pane = a_pane.clone();
-    b_pane.select_context("b".repeat(64));
-    assert_eq!(h.record(&b_pane), Some(Write::Replace(1)));
-    assert!(!h.back_is_browser_back(&b_pane));
+    let mut a_tray = a.clone();
+    a_tray.tray = true;
+    assert_eq!(h.record(&a_tray), Some(Write::Push(1)));
+    let mut b_tray = a_tray.clone();
+    b_tray.select_context("b".repeat(64));
+    assert_eq!(h.record(&b_tray), Some(Write::Replace(1)));
+    assert!(!h.back_is_browser_back(&b_tray));
 
     // The same selection again writes nothing.
-    assert_eq!(h.record(&b_pane), None);
+    assert_eq!(h.record(&b_tray), None);
 }
 
 /// The browser's own back and forward move within the entries the page

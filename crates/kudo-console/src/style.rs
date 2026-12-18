@@ -108,7 +108,6 @@ html, body { margin: 0; padding: 0; overscroll-behavior-y: none; }
 .item:hover { background: var(--hover); }
 .item[data-selected="true"] { border-color: var(--accent); }
 .item .title { font-weight: 600; }
-.workers { padding-left: 12px; }
 
 [data-tone="ok"] .state, .state[data-tone="ok"] { color: var(--ok); }
 [data-tone="warn"] .state, .state[data-tone="warn"] { color: var(--warn); }

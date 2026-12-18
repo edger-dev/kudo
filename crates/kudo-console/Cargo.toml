@@ -17,7 +17,7 @@ shlex = "2"
 kudo-context = { path = "../kudo-context", optional = true }
 kudo-shim = { path = "../kudo-shim", optional = true }
 tokio = { workspace = true, optional = true }
-kudo-worker = { path = "../kudo-worker", optional = true }
+kudo-agent = { path = "../kudo-agent", optional = true }
 jiff = { workspace = true, optional = true }
 hub-protocol = { workspace = true, optional = true }
 vox = { workspace = true, optional = true }
@@ -32,10 +32,10 @@ js-sys = "0.3"
 dioxus-ssr = "=0.7.4"
 hub = { workspace = true }
 kudo-context = { path = "../kudo-context" }
-kudo-worker = { path = "../kudo-worker" }
+kudo-agent = { path = "../kudo-agent" }
 
 [features]
 default = []
 web = ["dioxus/web"]
-server = ["dioxus/server", "dep:kudo-context", "dep:kudo-shim", "dep:tokio", "dep:hub-protocol", "dep:vox", "dep:kudo-worker", "dep:jiff", "dep:moco-job", "dep:kudo-intake"]
+server = ["dioxus/server", "dep:kudo-context", "dep:kudo-shim", "dep:tokio", "dep:hub-protocol", "dep:vox", "dep:kudo-agent", "dep:jiff", "dep:moco-job", "dep:kudo-intake"]
 

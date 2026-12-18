@@ -51,7 +51,7 @@ async fn mesh(websocket: bool) -> Mesh {
     let dir = std::env::temp_dir().join(format!(
         "kudo-send-file-e2e-{}-{}",
         std::process::id(),
-        kudo_worker::new_lease_id().unwrap()
+        kudo_agent::new_lease_id().unwrap()
     ));
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(

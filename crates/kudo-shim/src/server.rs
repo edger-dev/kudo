@@ -23,15 +23,15 @@ use rmcp::schemars;
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
+use crate::context_tools;
 use crate::hub::HubClient;
 use crate::jobs::{self, DEFAULT_JOB_CONNECTOR};
 use crate::mesh::render_mesh;
 use crate::puppets::{self, DEFAULT_PUPPETS_CONNECTOR};
 use crate::route::Target;
 use crate::rules::{self, DEFAULT_RULES_CONNECTOR};
-use crate::worker_tools;
+use kudo_agent::SessionSetup;
 use kudo_context::Now;
-use kudo_worker::WorkerSetup;
 
 /// Seconds since the Unix epoch.
 fn now() -> Now {
@@ -173,116 +173,6 @@ pub struct KillArgs {
     pub id: String,
 }
 
-/// Submit the work for a claim.
-#[derive(Deserialize, schemars::JsonSchema, Debug)]
-pub struct SubmitArgs {
-    /// The claim id, from `pull` or the item you were handed.
-    pub claim: String,
-    /// The **full** new head, as you leave it: where it stands (verdict
-    /// first), the next action and who takes it, what is established with its
-    /// evidence, and what is still open. It replaces the old head whole.
-    pub head: String,
-    /// A few lines on what you did, in your own words.
-    pub log: String,
-    /// What you established, each with its evidence: kino ids or http(s)
-    /// URLs. A line none of whose evidence resolves lands as claimed.
-    #[serde(default)]
-    pub established: Vec<EstablishedArg>,
-    /// What you believe but cannot back with evidence.
-    #[serde(default)]
-    pub claimed: Vec<String>,
-    /// What you ruled out, and why.
-    #[serde(default)]
-    pub ruled_out: Vec<RuledOutArg>,
-    /// What you could not see or check.
-    #[serde(default)]
-    pub gaps: Vec<String>,
-    /// Only after a refused submit: the head version(s) the refusal gave you,
-    /// which your new head builds on.
-    #[serde(default)]
-    pub base: Option<String>,
-    /// Only for a check: `pass`, `fail` or `snooze`.
-    #[serde(default)]
-    pub verdict: Option<String>,
-    /// With `snooze`: when to look again — `+30m`, `+2h`, `+1d`, or an RFC
-    /// 3339 time.
-    #[serde(default)]
-    pub snooze_until: Option<String>,
-    /// With a verdict: what you saw, in a line.
-    #[serde(default)]
-    pub note: Option<String>,
-    /// Wait instead of finishing: existing items in this context that must submit first.
-    #[serde(default)]
-    pub blocked_on: Vec<String>,
-}
-
-/// One established line.
-#[derive(Deserialize, schemars::JsonSchema, Debug)]
-pub struct EstablishedArg {
-    /// The fact, in one line.
-    pub claim: String,
-    /// What backs it: kino ids or http(s) URLs.
-    #[serde(default)]
-    pub evidence: Vec<String>,
-}
-
-/// One candidate ruled out.
-#[derive(Deserialize, schemars::JsonSchema, Debug)]
-pub struct RuledOutArg {
-    pub candidate: String,
-    pub because: String,
-}
-
-impl SubmitArgs {
-    /// The typed submission this call hands the engine, or why its verdict
-    /// cannot stand.
-    fn submission(&self, now: kudo_context::Now) -> Result<kudo_context::Submission, String> {
-        Ok(kudo_context::Submission {
-            head: self.head.clone(),
-            log: self.log.clone(),
-            established: self
-                .established
-                .iter()
-                .map(|e| kudo_context::Established {
-                    claim: e.claim.clone(),
-                    evidence: e.evidence.clone(),
-                })
-                .collect(),
-            claimed: self.claimed.clone(),
-            ruled_out: self
-                .ruled_out
-                .iter()
-                .map(|r| kudo_context::RuledOut {
-                    candidate: r.candidate.clone(),
-                    because: r.because.clone(),
-                })
-                .collect(),
-            gaps: self.gaps.clone(),
-            base: self.base.as_deref().map(split_versions),
-            check: worker_tools::check_close(
-                self.verdict.as_deref(),
-                self.snooze_until.as_deref(),
-                self.note.as_deref(),
-                now,
-            )?,
-            blocked_on: self
-                .blocked_on
-                .iter()
-                .map(|id| kudo_context::ItemId(id.clone()))
-                .collect(),
-        })
-    }
-}
-
-/// Head versions as a refusal gives them: comma-separated.
-fn split_versions(base: &str) -> Vec<String> {
-    base.split(',')
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
 /// File a rough edge.
 #[derive(Deserialize, schemars::JsonSchema, Debug)]
 pub struct InboxArgs {
@@ -360,18 +250,11 @@ pub struct SessionProbeArgs {
     pub target: String,
 }
 
-/// Give a claim back.
-#[derive(Deserialize, schemars::JsonSchema, Debug)]
-pub struct ReleaseArgs {
-    /// The claim id.
-    pub claim: String,
-}
-
 impl SendNoteArgs {
     fn into_note(self) -> Result<kudo_intake::Note, String> {
         let id = match self.id {
             Some(id) => id,
-            None => kudo_worker::new_lease_id().map_err(|e| e.to_string())?,
+            None => kudo_agent::new_lease_id().map_err(|e| e.to_string())?,
         };
         Ok(kudo_intake::Note {
             id,
@@ -387,7 +270,7 @@ impl SendNoteArgs {
             machine: self
                 .machine
                 .or_else(|| std::env::var("KUDO_INTAKE_MACHINE").ok())
-                .unwrap_or_else(kudo_worker::env::node_name),
+                .unwrap_or_else(kudo_agent::env::node_name),
             session: self
                 .session
                 .or_else(|| std::env::var("KUDO_LEASE").ok())
@@ -427,21 +310,14 @@ fn reply(result: Result<String, crate::ShimError>) -> Result<CallToolResult, Err
 const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The tools that work against the context store, with or without a hub.
-const WORKER_TOOLS: [&str; 6] = [
-    "context_read",
-    "pull",
-    "submit",
-    "release",
-    "inbox",
-    "evidence",
-];
+const CONTEXT_TOOLS: [&str; 3] = ["context_read", "inbox", "evidence"];
 
 /// Where the hub stands for this session.
 enum HubState {
     /// Dialled before serving (a session that is only job tools).
     Dialled(Arc<HubClient>),
     /// Dialled when a job tool first needs it, and again after a failure (a
-    /// worker session: a hub that is down at start may be up later).
+    /// context-bound session: a hub that is down at start may be up later).
     Lazy {
         addr: String,
         timeout: Option<std::time::Duration>,
@@ -459,18 +335,18 @@ pub struct ShimServer {
     /// Shared by every clone, so a hub dialled once serves the session.
     hub: Arc<HubState>,
     /// Set when this session is a worker (the launcher's environment says so).
-    worker: Option<WorkerSetup>,
+    context: Option<SessionSetup>,
 }
 
 #[tool_router]
 impl ShimServer {
-    /// Build a server with no hub: the worker tools work, each job tool
+    /// Build a server with no hub: the context tools work, each job tool
     /// answers that there is no hub, and `why`.
     // implements: 482bd420c2a2251c6d5c2fa311e8a14b2bb0898cf84cedfbef88fe6ba8a119ae@482bd420c2a2251c6d5c2fa311e8a14b2bb0898cf84cedfbef88fe6ba8a119ae
     pub fn without_hub(why: String) -> Self {
         Self {
             hub: Arc::new(HubState::Absent(why)),
-            worker: None,
+            context: None,
         }
     }
 
@@ -484,7 +360,7 @@ impl ShimServer {
                 timeout,
                 dialled: tokio::sync::Mutex::new(None),
             }),
-            worker: None,
+            context: None,
         }
     }
 
@@ -497,13 +373,13 @@ impl ShimServer {
     }
 
     /// The tools this session lists: with no hub address at all, only the
-    /// worker tools — the others could never work here.
+    /// context tools — the others could never work here.
     fn listed_tools(&self) -> Vec<rmcp::model::Tool> {
         let all = Self::tool_router().list_all();
         match self.hub.as_ref() {
             HubState::Absent(_) => all
                 .into_iter()
-                .filter(|t| WORKER_TOOLS.contains(&t.name.as_ref()))
+                .filter(|t| CONTEXT_TOOLS.contains(&t.name.as_ref()))
                 .collect(),
             _ => all,
         }
@@ -569,8 +445,7 @@ impl ShimServer {
     async fn need_hub(&self) -> Result<Arc<HubClient>, CallToolResult> {
         let no_hub = |why: String| {
             CallToolResult::error(vec![ContentBlock::text(format!(
-                "no hub: {why}. This session's worker tools (context_read, pull, submit, \
-                 release, inbox, evidence) work without one; the job and node tools need a hub."
+                "no hub: {why}. This session's context tools (context_read, inbox, evidence) work without one; the job and node tools need a hub."
             ))])
         };
         match self.hub.as_ref() {
@@ -611,12 +486,12 @@ impl ShimServer {
     pub fn new(hub: Arc<HubClient>) -> Self {
         Self {
             hub: Arc::new(HubState::Dialled(hub)),
-            worker: None,
+            context: None,
         }
     }
 
-    /// Trace the end of a job this worker started (once; best effort), with
-    /// what it printed; what to tell the worker to cite, when recorded.
+    /// Trace the end of a job this session started (once; best effort), with
+    /// what it printed; what to tell the session to cite, when recorded.
     // implements: e23a8b06aa9331b3f1ffd8df36be1392daf44e93ca20037b50cec6c3132f53e1@d9656cc142296b3c9017b9d73ca59d326c9a29abd2945a5afd4a73eb6514f593
     async fn trace_end(
         &self,
@@ -627,10 +502,10 @@ impl ShimServer {
         id: &str,
         end: &moco_job::wire::WaitReply,
     ) -> String {
-        let Some(setup) = &self.worker else {
+        let Some(setup) = &self.context else {
             return String::new();
         };
-        if !worker_tools::awaits_end(setup, id).unwrap_or(false) {
+        if !context_tools::awaits_end(setup, id).unwrap_or(false) {
             return String::new();
         }
         // What the job printed, as the node keeps it. Output that cannot be
@@ -647,10 +522,10 @@ impl ShimServer {
         )
         .await;
         let (output, readable) = match &read {
-            Ok(t) => (worker_tools::output_text(&t.bytes, t.skipped), true),
+            Ok(t) => (context_tools::output_text(&t.bytes, t.skipped), true),
             Err(e) => (format!("(output unreadable: {e})"), false),
         };
-        match worker_tools::trace_job_end(
+        match context_tools::trace_job_end(
             setup,
             node,
             id,
@@ -678,23 +553,21 @@ impl ShimServer {
         }
     }
 
-    /// The same server, answering the worker tools for `setup`.
-    pub fn with_worker(mut self, setup: Option<WorkerSetup>) -> Self {
-        self.worker = setup;
+    /// The same server, answering the context tools for `setup`.
+    pub fn with_context(mut self, setup: Option<SessionSetup>) -> Self {
+        self.context = setup;
         self
     }
 
-    fn worker_call(
+    fn context_call(
         &self,
-        f: impl FnOnce(&WorkerSetup, Now) -> Result<String, String>,
+        f: impl FnOnce(&SessionSetup, Now) -> Result<String, String>,
     ) -> Result<CallToolResult, ErrorData> {
-        let result = match &self.worker {
+        let result = match &self.context {
             Some(setup) => f(setup, now()),
-            None => Err(
-                "this session is not a kudo worker: it was not started under a \
+            None => Err("this session is not a context-bound kudo session: \
                          context (KUDO_CONTEXT is unset)"
-                    .to_string(),
-            ),
+                .to_string()),
         };
         Ok(match result {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
@@ -704,11 +577,11 @@ impl ShimServer {
 
     #[tool(
         name = "context_read",
-        description = "Read the head of the context this worker is bound to: where the work \
+        description = "Read the head of the context this session is bound to: where the work \
                        stands, the next action, what is established and what is open."
     )]
     async fn context_read(&self) -> Result<CallToolResult, ErrorData> {
-        self.worker_call(|s, _| worker_tools::context_read(s))
+        self.context_call(|s, _| context_tools::context_read(s))
     }
 
     #[tool(
@@ -716,35 +589,7 @@ impl ShimServer {
         description = "List this lease's recorded shell calls with the kino ids to cite as evidence. Use after a shell call when the harness does not deliver hook context."
     )]
     async fn evidence(&self) -> Result<CallToolResult, ErrorData> {
-        self.worker_call(|s, _| worker_tools::evidence(s))
-    }
-
-    #[tool(
-        name = "pull",
-        description = "Claim the next item queued under this worker's context. Returns the \
-                       ask and a claim id; work it, then `submit` with that id. Says so when \
-                       nothing is ready."
-    )]
-    async fn pull(&self) -> Result<CallToolResult, ErrorData> {
-        self.worker_call(worker_tools::pull)
-    }
-
-    #[tool(
-        name = "submit",
-        description = "Hand back the work for a claim: the full new head of the context, a \
-                       short log, and what you established (each line with evidence: kino \
-                       ids or http(s) URLs), claimed, ruled out and could not see. A line \
-                       whose evidence does not resolve lands as claimed. The head is \
-                       superseded, never edited; the claim is settled. A check's claim also \
-                       takes its verdict (pass, fail, or snooze with snooze_until) and a note. \
-                       To wait instead of finishing, set blocked_on to existing item ids: the \
-                       attempt is logged, the head stays unchanged, and the item waits for them."
-    )]
-    async fn submit(
-        &self,
-        Parameters(args): Parameters<SubmitArgs>,
-    ) -> Result<CallToolResult, ErrorData> {
-        self.worker_call(|s, now| worker_tools::submit(s, &args.claim, &args.submission(now)?, now))
+        self.context_call(|s, _| context_tools::evidence(s))
     }
 
     #[tool(
@@ -758,7 +603,7 @@ impl ShimServer {
         &self,
         Parameters(args): Parameters<InboxArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        self.worker_call(|s, now| worker_tools::inbox(s, &args.line, args.body.as_deref(), now))
+        self.context_call(|s, now| context_tools::inbox(s, &args.line, args.body.as_deref(), now))
     }
 
     #[tool(
@@ -894,7 +739,7 @@ impl ShimServer {
             Ok(hub) => hub,
             Err(no_hub) => return Ok(no_hub),
         };
-        let probe_id = match kudo_worker::new_lease_id() {
+        let probe_id = match kudo_agent::new_lease_id() {
             Ok(id) => id,
             Err(error) => {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -923,7 +768,7 @@ impl ShimServer {
         };
         let id = match args.id {
             Some(id) => id,
-            None => match kudo_worker::new_lease_id() {
+            None => match kudo_agent::new_lease_id() {
                 Ok(id) => id,
                 Err(error) => {
                     return Ok(CallToolResult::error(vec![ContentBlock::text(
@@ -998,21 +843,9 @@ impl ShimServer {
             if messages.is_empty() {
                 "no pending messages".to_string()
             } else {
-                kudo_worker::render_messages(&messages)
+                kudo_agent::render_messages(&messages)
             }
         }))
-    }
-
-    #[tool(
-        name = "release",
-        description = "Give a claim back unfinished; its item becomes ready again for the next \
-                       pull. Use this rather than leaving a claim to expire."
-    )]
-    async fn release(
-        &self,
-        Parameters(args): Parameters<ReleaseArgs>,
-    ) -> Result<CallToolResult, ErrorData> {
-        self.worker_call(|s, now| worker_tools::release(s, &args.claim, now))
     }
 
     #[tool(
@@ -1106,9 +939,11 @@ impl ShimServer {
         let target = target(&args.node, &args.link);
         let plain = jobs::recipes(&hub, target.clone(), &connector_id(&args.connector)).await;
         let choices = puppets::list_best_effort(&hub, target, DEFAULT_PUPPETS_CONNECTOR).await;
-        reply(plain.map(|plain_reply| {
-            puppets::render_combined_recipes(&plain_reply, choices.as_ref())
-        }))
+        reply(
+            plain.map(|plain_reply| {
+                puppets::render_combined_recipes(&plain_reply, choices.as_ref())
+            }),
+        )
     }
 
     #[tool(
@@ -1311,12 +1146,13 @@ impl ShimServer {
             },
         )
         .await;
-        // A worker traces the jobs it starts, so its context says what ran on
+        // A context-bound session traces the jobs it starts, so its context says what ran on
         // which node under which authority; the trace kino is citable. Best
         // effort: the job is started.
         let mut cite = String::new();
-        if let (Ok(s), Some(setup)) = (&started, &self.worker) {
-            match worker_tools::trace_job_start(setup, &args.node, &s.id, s.waiting, &argv, now()) {
+        if let (Ok(s), Some(setup)) = (&started, &self.context) {
+            match context_tools::trace_job_start(setup, &args.node, &s.id, s.waiting, &argv, now())
+            {
                 Ok(id) => cite = format!(" (recorded as kino://{id})"),
                 Err(e) => eprintln!("kudo: could not trace job {}: {e}", s.id),
             }
@@ -1470,14 +1306,14 @@ impl ShimServer {
             },
         )
         .await;
-        // A worker that sees its job end here traces the end, as job_wait does
+        // A session that sees its job end here traces the end, as job_wait does
         // — only for a job it started whose end is not traced yet, so a
         // finished job's every read costs no extra calls.
         let mut cite = String::new();
-        if let Some(setup) = &self.worker
+        if let Some(setup) = &self.context
             && let Ok(t) = &tailed
             && t.status.is_terminal()
-            && worker_tools::awaits_end(setup, &args.id).unwrap_or(false)
+            && context_tools::awaits_end(setup, &args.id).unwrap_or(false)
             && let Ok(Some(end)) = jobs::wait_for(
                 &hub,
                 target(&args.node, &args.link),
@@ -1663,7 +1499,7 @@ impl ServerHandler for ShimServer {
                     .to_string()
             }
             HubState::Absent(why) => format!(
-                "This session has no hub ({why}): the worker tools — context_read, evidence, \
+                "This session has no hub ({why}): the context tools — context_read, evidence, \
                  pull, submit, release, inbox — work against the context store directly; the job \
                  and node tools are unavailable."
             ),
@@ -1714,22 +1550,15 @@ mod tests {
         assert!(schema["properties"]["connector"].is_object(), "{schema}");
     }
 
-    /// A worker session sees the worker tools beside the job tools.
+    /// A context-bound session sees the context tools beside the job tools.
     #[test]
-    fn the_worker_tools_are_routed() {
+    fn the_context_tools_are_routed() {
         let names: Vec<String> = ShimServer::tool_router()
             .list_all()
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        for tool in [
-            "context_read",
-            "pull",
-            "submit",
-            "release",
-            "inbox",
-            "evidence",
-        ] {
+        for tool in ["context_read", "inbox", "evidence"] {
             assert!(
                 names.iter().any(|n| n == tool),
                 "{tool} missing from {names:?}"
@@ -1754,40 +1583,6 @@ mod tests {
                 "{field} is not required: {schema}"
             );
         }
-    }
-
-    /// The submit tool takes the typed submission, not one free-text log.
-    // implements: 4e67251bc978f34e7d6ce4278eb1503f9e803e51f0057d4d5954c701830f22b9@8962f87f281eae287580211f68aadf1d069e1c0709d60e5ddbe1281f41599de4
-    #[test]
-    fn the_submit_tool_takes_the_typed_submission() {
-        let submit = ShimServer::tool_router()
-            .list_all()
-            .into_iter()
-            .find(|t| t.name == "submit")
-            .unwrap();
-        let schema = serde_json::to_value(&submit.input_schema).unwrap();
-        for field in [
-            "claim",
-            "head",
-            "log",
-            "established",
-            "claimed",
-            "ruled_out",
-            "gaps",
-            "base",
-        ] {
-            assert!(
-                schema["properties"].get(field).is_some(),
-                "{field} missing: {schema}"
-            );
-        }
-        let required: Vec<&str> = schema["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
-        assert_eq!(required, ["claim", "head", "log"], "{schema}");
     }
 
     #[test]

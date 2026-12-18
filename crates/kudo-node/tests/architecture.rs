@@ -147,7 +147,7 @@ fn the_home_module_keeps_the_three_load_bearing_lines() {
 }
 
 /// The module puts the package's binaries on the user's PATH, so
-/// `kudo-shim worker <context>` works in any pane on a node.
+/// puppet sessions works in any pane on a node.
 #[test]
 fn the_home_module_installs_the_cli() {
     assert!(
@@ -156,12 +156,12 @@ fn the_home_module_installs_the_cli() {
     );
 }
 
-/// Kimi interactive workers launch through util-linux's `script`.
+/// Interactive Kimi puppets launch through util-linux's `script`.
 #[test]
 fn the_home_module_installs_the_pty_launcher() {
     assert!(
         home_module().contains("pkgs.util-linux"),
-        "packaging/home-module.nix must install script for Kimi workers"
+        "packaging/home-module.nix must install script for Kimi puppets"
     );
 }
 

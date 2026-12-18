@@ -22,7 +22,7 @@ use hub_protocol::service::{
     ConsumerApiClient, DiagnosticsApiClient, SessionIngressClient, SessionServiceDispatcher,
 };
 use hub_protocol::{SessionInfo, SessionMessage, SigningKey};
-use kudo_worker::{WorkerSetup, session_info};
+use kudo_agent::{SessionSetup, session_info};
 use tokio::sync::RwLock;
 
 use crate::error::ShimError;
@@ -55,31 +55,28 @@ impl SessionEndpoint {
     }
 
     fn current() -> Result<Self, ShimError> {
-        let worker = WorkerSetup::from_env();
-        let session = worker
-            .as_ref()
-            .map(|setup| setup.lease.clone())
-            .or_else(|| {
-                std::env::var(crate::SESSION_ID_ENV)
-                    .ok()
-                    .map(|id| id.trim().to_owned())
-                    .filter(|id| !id.is_empty())
-            });
+        let setup = SessionSetup::from_env();
+        let session = setup.as_ref().map(|setup| setup.lease.clone()).or_else(|| {
+            std::env::var(crate::SESSION_ID_ENV)
+                .ok()
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty())
+        });
         let info = session_info(
             session.as_deref(),
-            kudo_worker::env::node_name(),
+            kudo_agent::env::node_name(),
             crate::harness::session_harness(),
             std::env::current_dir()
                 .map_err(|error| ShimError::Hub(error.to_string()))?
                 .display()
                 .to_string(),
-            worker.as_ref().map(|setup| setup.context.0.clone()),
+            setup.as_ref().map(|setup| setup.context.0.clone()),
         )
         .map_err(|error| ShimError::Hub(error.to_string()))?;
-        let inbox = SessionInbox::shared(worker.as_ref(), &info);
+        let inbox = SessionInbox::shared(setup.as_ref(), &info);
         // A bare session's hooks inherit the CLI's environment, not this
         // process's: leave a mapping the waiter can find from the CLI.
-        if worker.is_none() {
+        if setup.is_none() {
             crate::puppet::remember_session_info(&crate::session::mailbox_parent(None), &info);
         }
         Ok(Self { info, inbox })
@@ -382,7 +379,7 @@ fn signing_key_from_env() -> Result<Option<Arc<SigningKey>>, ShimError> {
     let Ok(path) = std::env::var("HUB_PRIVATE_KEY_FILE") else {
         return Ok(None);
     };
-    let key = SigningKey::from_private_file(kudo_worker::env::node_name(), path)
+    let key = SigningKey::from_private_file(kudo_agent::env::node_name(), path)
         .map_err(ShimError::Hub)?;
     Ok(Some(Arc::new(key)))
 }

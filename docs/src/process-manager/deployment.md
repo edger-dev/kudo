@@ -151,22 +151,21 @@ sender policy as guardrails for a cooperative session, not a hard security
 boundary. Run only one `kudo-node` process per incoming root: the quota lock is
 in-process and does not serialize two daemons sharing a directory.
 
-### The node's environment is every worker's
+### The node's environment is every job's
 
-A worker, and every job, is a child of the node, so it inherits the node's
+A puppet and every other job is a child of the node, so it inherits the node's
 environment, not the user's login shell. A service starts with almost none of
 what the shell sets (a systemd user unit, a launchd agent), and anything a
-worker needs at run time has to be in the node's own environment:
+job needs at run time has to be in the node's own environment:
 
 - **Proxy.** `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (internal hosts in the
   no-proxy list), when outbound traffic goes through a proxy. Node.js tools,
   MCP servers included, also need `NODE_USE_ENV_PROXY=1` to honour them.
 - **Certificates.** `SSL_CERT_FILE` and `NIX_SSL_CERT_FILE` for a private CA
   bundle, and `NODE_EXTRA_CA_CERTS` for Node.js.
-- **The worker's own switches.** `KUDO_AGENT_HARNESS` (`claude` or `kimi`),
-  `KUDO_WORKER_BYPASS`, `KUDO_WORKER_STRICT_MCP` (see
-  [Console](../contexts/console.md)). Interactive Kimi also needs `script` from
-  util-linux; kudo's Home Manager module installs it.
+- **The agent harness.** `KUDO_AGENT_HARNESS` (`claude` or `kimi`) selects the
+  harness reported in session discovery. Interactive Kimi also needs `script`
+  from util-linux; kudo's Home Manager module installs it.
 
 When the login shell sets these from a file it sources, give the unit the same
 file rather than copying values:
@@ -176,7 +175,7 @@ file rather than copying values:
 EnvironmentFile=%h/.config/proxy.env
 ```
 
-A worker that cannot reach a host, or finds its MCP servers missing, is most
+A puppet that cannot reach a host, or finds its MCP servers missing, is most
 often missing one of these: compare what the running node has (on Linux,
 `tr '\0' '\n' < /proc/$(pgrep -xo kudo-node)/environ`) with the shell's `env`.
 
@@ -211,19 +210,13 @@ Declared jobs pass the gate too — boot entries, `ensure`, named starts and
 restart-policy respawns. Put their argvs in `KUDO_NODE_RULES`, or each one
 waits for a verdict (the node's boot line counts those as *waiting*).
 
-Worker panes are the one start that does not pass the gate: the node offers a
-`kudo-worker` connector whose `start_worker` takes only a context id, a repo
-name and a lease, checks their shapes, and composes `kudo-shim worker …`, its
-environment and its terminal itself (audited as *vouched*). The pane starts in
-`/tmp`, or in the allowed root when that does not hold `/tmp`.
-
-The standing rules and the audit live where the node's own jobs, running as
+        The standing rules and the audit live where the node's own jobs, running as
 the same user, can write: until governed jobs run as another user, the seed
 (read-only, from the Nix store) is the only rule source a job cannot touch.
 
 **`kudo-shim`** — `KUDO_HUB_ADDR`: required for a session that only offers
-the job tools; optional for a worker session (`KUDO_CONTEXT` set), which dials
-the hub when a job tool first needs it and serves its worker tools without
+the job tools; optional for a context-bound session (`KUDO_CONTEXT` set), which
+dials the hub when a job tool first needs it and serves its context tools without
 one. `KUDO_SESSION_ID`: a logical bare-session id shared by every MCP process
 launched for one agent; unset generates a per-process UUID. `KUDO_AGENT_HARNESS`
 records the launching harness in session discovery. Bare accepted messages use
@@ -232,7 +225,7 @@ records the launching harness in session discovery. Bare accepted messages use
 private key; consumer and session lanes sign the hub's fresh challenge instead
 of sending a shared token. Reconnects retain the same key. `HUB_AUTH_TOKEN`
 remains available only for migration. A machine that is only a client — no
-node, no worker — is set up as in [A remote MCP client](./remote-client.md);
+node or context binding — is set up as in [A remote MCP client](./remote-client.md);
 generating a compatible identity key is in the hub README's [Generating a
 key](https://github.com/edger-dev/hub#generating-a-key). The context store's
 mirror: see [The context store mirror](../contexts/mirror.md).

@@ -587,11 +587,6 @@ pub fn App() -> Element {
 
     // The taken-over pane's screen, polled on its own beat: a cheap call, not
     // a re-read of the whole console.
-    #[cfg_attr(
-        not(target_arch = "wasm32"),
-        allow(unused_mut, reason = "the poll is the page's")
-    )]
-    let mut screen_tick = use_signal(|| 0u64);
     // Bumped on every long-poll answer: something moved, or a while passed.
     let tick = use_signal(|| 0u64);
     // The live connection: what counts as alive, when to retry, and what the
@@ -619,9 +614,7 @@ pub fn App() -> Element {
             let _ = (wake_rx, connection, tick);
         }
     });
-    // A pane being taken over, and a node's jobs, have no events: re-read
-    // every second (the screen) or three (the jobs) while shown (in the page
-    // only).
+    // A node's jobs have no events: re-read every three seconds while shown.
     #[cfg_attr(
         not(target_arch = "wasm32"),
         allow(unused_mut, reason = "the poll is the page's")
@@ -631,9 +624,6 @@ pub fn App() -> Element {
         #[cfg(target_arch = "wasm32")]
         for beat in 0u64.. {
             pause(1000).await;
-            if selection.peek().pane.is_some() {
-                screen_tick += 1;
-            }
             if beat % 3 == 0 && selection.peek().node.is_some() {
                 jobs_tick += 1;
             }
@@ -730,16 +720,6 @@ pub fn App() -> Element {
         let selected = selection.read().context.clone();
         async move { bounded(crate::api::console_data(selected)).await }
     });
-    let terminal = use_resource(move || {
-        let _ = screen_tick();
-        let pane = selection.read().pane.clone();
-        async move {
-            match pane {
-                Some(pane) => bounded(crate::api::pane_screen(pane)).await.ok(),
-                None => None,
-            }
-        }
-    });
     let jobs = use_resource(move || {
         let _ = jobs_tick();
         let _ = tick();
@@ -771,7 +751,6 @@ pub fn App() -> Element {
     match settled() {
         Some(mut d) => {
             d.error = refresh_error.or(d.error);
-            d.terminal = terminal.read().clone().flatten();
             d.jobs = jobs.read().clone().flatten();
             d.output = output.read().clone();
             rsx! { Shell { layout: LAYOUT, data: d, connection: shown } }

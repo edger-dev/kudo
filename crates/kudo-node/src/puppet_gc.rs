@@ -342,7 +342,7 @@ impl PuppetGc {
         let dir = self.state_dir.join(CONTROLLERS_DIR);
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let token = kudo_worker::new_lease_id()
+        let token = kudo_agent::new_lease_id()
             .map_err(|e| format!("cannot generate controller file token: {e}"))?;
         let path = dir.join(token);
         std::fs::write(&path, "")
@@ -399,7 +399,9 @@ impl PuppetGc {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.iter().any(|entry| is_job_live(registry, &entry.job_id))
+        guard
+            .iter()
+            .any(|entry| is_job_live(registry, &entry.job_id))
     }
 
     /// True if any entries (live or recently exited) are currently tracked.
@@ -568,7 +570,9 @@ fn load_state(state_dir: &Path) -> Option<PersistedState> {
     let path = state_dir.join(GC_STATE_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(PersistedState::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(PersistedState::default());
+        }
         Err(e) => {
             eprintln!("puppet-gc: cannot read {}: {e}", path.display());
             return None;
@@ -590,12 +594,11 @@ fn save_state_atomic(state_dir: &Path, entries: &[GcEntry]) -> Result<(), String
         entries: entries.to_vec(),
     })
     .map_err(|e| format!("cannot encode {GC_STATE_FILE}: {e}"))?;
-    let nonce = kudo_worker::new_lease_id()
-        .map_err(|e| format!("cannot generate temp file nonce: {e}"))?;
+    let nonce =
+        kudo_agent::new_lease_id().map_err(|e| format!("cannot generate temp file nonce: {e}"))?;
     let tmp = state_dir.join(format!(".{GC_STATE_FILE}.{nonce}.tmp"));
     let target = state_dir.join(GC_STATE_FILE);
-    std::fs::write(&tmp, payload)
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::write(&tmp, payload).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!(
@@ -1043,6 +1046,9 @@ mod tests {
         // Peer `downpeer` has neither nodes nor sessions -> Unknown, not Absent.
         assert_eq!(snap.check("downpeer::ctrl-1"), Liveness::Unknown);
 
-        assert_eq!(HubSnapshot::Unavailable.check("local-gone"), Liveness::Unknown);
+        assert_eq!(
+            HubSnapshot::Unavailable.check("local-gone"),
+            Liveness::Unknown
+        );
     }
 }

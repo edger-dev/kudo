@@ -6,9 +6,9 @@
 /// What a pane shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PaneKind {
-    /// Nodes, contexts and the workers under them.
+    /// Nodes and contexts.
     Where,
-    /// The selected context's head, as a worker sees it.
+    /// The selected context's head.
     Head,
     /// The selected context's trace, newest first.
     Trace,
@@ -16,8 +16,6 @@ pub enum PaneKind {
     Jobs,
     /// One job's output, followed.
     Job,
-    /// A worker's pane being taken over: its screen, and a way to type.
-    Terminal,
 }
 
 /// What a narrow screen (a phone held upright) does with the panes.
@@ -77,10 +75,6 @@ pub const THREE_PANES: Layout = Layout {
             kind: PaneKind::Job,
             grow: 3,
         },
-        Pane {
-            kind: PaneKind::Terminal,
-            grow: 2,
-        },
     ],
 };
 
@@ -107,10 +101,6 @@ pub const STACKED: Layout = Layout {
         },
         Pane {
             kind: PaneKind::Job,
-            grow: 1,
-        },
-        Pane {
-            kind: PaneKind::Terminal,
             grow: 1,
         },
     ],

@@ -977,13 +977,13 @@ fn the_shim_names_its_node_as_the_node_does() {
     assert_eq!(kudo_shim::cli::node_name_from(both, files), "worker-node");
     let id = env(&[("NODE_ID", "pc-main")]);
     assert_eq!(kudo_shim::cli::node_name_from(id, files), "pc-main");
-    assert_eq!(kudo_worker::env::node_name_from(id, files), "pc-main");
+    assert_eq!(kudo_agent::env::node_name_from(id, files), "pc-main");
     assert_eq!(kudo_shim::cli::node_name_from(env(&[]), files), "yolo");
-    assert_eq!(kudo_worker::env::node_name_from(env(&[]), files), "yolo");
+    assert_eq!(kudo_agent::env::node_name_from(env(&[]), files), "yolo");
     let blank = env(&[("KUDO_NODE", "  "), ("NODE_ID", "")]);
     assert_eq!(kudo_shim::cli::node_name_from(blank, files), "yolo");
     let kernel = |name: &str| (name == "/proc/sys/kernel/hostname").then(|| "box".to_owned());
     assert_eq!(kudo_shim::cli::node_name_from(env(&[]), kernel), "box");
-    assert_eq!(kudo_worker::env::node_name_from(env(&[]), kernel), "box");
-    assert_eq!(kudo_worker::env::node_name_from(env(&[]), none), "unnamed");
+    assert_eq!(kudo_agent::env::node_name_from(env(&[]), kernel), "box");
+    assert_eq!(kudo_agent::env::node_name_from(env(&[]), none), "unnamed");
 }

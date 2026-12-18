@@ -95,7 +95,6 @@ fn pane_name(kind: PaneKind) -> &'static str {
         PaneKind::Trace => "trace",
         PaneKind::Jobs => "jobs",
         PaneKind::Job => "job",
-        PaneKind::Terminal => "terminal",
     }
 }
 
@@ -107,7 +106,6 @@ fn render(kind: PaneKind, data: &ConsoleData, sel: &Selection) -> Element {
         PaneKind::Trace => rsx! { TracePane { data: data.clone(), selection: sel.clone() } },
         PaneKind::Jobs => rsx! { JobsPane { data: data.clone(), selection: sel.clone() } },
         PaneKind::Job => rsx! { JobPane { data: data.clone(), selection: sel.clone() } },
-        PaneKind::Terminal => rsx! { TerminalPane { data: data.clone() } },
     }
 }
 
@@ -209,9 +207,6 @@ fn crumb(data: &ConsoleData, sel: &Selection) -> String {
     if let Some(j) = &sel.job {
         parts.push(format!("job {j}"));
     }
-    if let Some(p) = &sel.pane {
-        parts.push(format!("pane {} on {}", p.job, p.node));
-    }
     parts.join(" › ")
 }
 
@@ -311,28 +306,6 @@ fn WherePane(data: ConsoleData, selection: Selection) -> Element {
                 div { class: "muted",
                     "{note.author} · {note.machine} · {note.session} · received {note.received_at}"
                 }
-                div { class: "row",
-                    for node in data.nodes.iter().filter(|n| n.may_start) {
-                        button {
-                            key: "implement-{note.kino_id}-{node.id}",
-                            onclick: {
-                                let note_id = note.note_id.clone();
-                                let node = node.id.clone();
-                                move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    let (note_id, node) = (note_id.clone(), node.clone());
-                                    async move {
-                                        match crate::api::start_implementation(note_id, node).await {
-                                            Ok(context) => select(|s| s.select_context(context)),
-                                            Err(e) => say(e.to_string()),
-                                        }
-                                    }
-                                }
-                            },
-                            "start implementation on {node.id}"
-                        }
-                    }
-                }
             }
         }
         h3 { "contexts" }
@@ -356,50 +329,6 @@ fn WherePane(data: ConsoleData, selection: Selection) -> Element {
                     }
                     if let Some(next) = &card.next_due {
                         " · {card.later} later (next {next})"
-                    }
-                }
-                div { class: "workers",
-                    for worker in card.workers.iter() {
-                        div { key: "{worker.lease}", class: "row",
-                            span {
-                                "worker {short(&worker.lease)}: {worker.last}"
-                                if worker.quiet {
-                                    " (quiet — likely gone)"
-                                }
-                            }
-                            if let Some(pane) = worker.pane.clone() {
-                                button {
-                                    onclick: move |e: MouseEvent| {
-                                        e.stop_propagation();
-                                        let pane = pane.clone();
-                                        select(|s| s.pane = Some(pane));
-                                    },
-                                    "take over"
-                                }
-                            }
-                        }
-                    }
-                }
-                div { class: "row",
-                    for node in data.nodes.iter().filter(|n| n.may_start) {
-                        button {
-                            key: "start-{node.id}",
-                            onclick: {
-                                let context = card.id.clone();
-                                let node = node.id.clone();
-                                move |e: MouseEvent| {
-                                    e.stop_propagation();
-                                    let (context, node) = (context.clone(), node.clone());
-                                    async move {
-                                        match crate::api::start_worker(context, node).await {
-                                            Ok(pane) => select(|s| s.pane = Some(pane)),
-                                            Err(e) => say(e.to_string()),
-                                        }
-                                    }
-                                }
-                            },
-                            "start a worker on {node.id}"
-                        }
                     }
                 }
             }
@@ -965,133 +894,5 @@ fn said(what: Option<(bool, String)>) {
             },
             None => Outcome::default(),
         });
-    }
-}
-
-/// Type `bytes` into a pane, in pieces a node takes whole; whether it all went.
-async fn type_all(pane: crate::model::PaneRef, bytes: Vec<u8>) -> bool {
-    for piece in bytes.chunks(4096) {
-        if let Err(e) =
-            crate::api::type_into(pane.node.clone(), pane.job.clone(), piece.to_vec()).await
-        {
-            say(format!("not typed: {e}"));
-            return false;
-        }
-    }
-    true
-}
-
-/// The keys a taken-over pane offers, as the bytes a terminal sends: what a
-/// CLI's menus and prompts need beyond a typed line.
-pub const KEYS: &[(&str, &[u8])] = &[
-    ("↑", b"\x1b[A"),
-    ("↓", b"\x1b[B"),
-    ("←", b"\x1b[D"),
-    ("→", b"\x1b[C"),
-    ("Tab", b"\t"),
-    ("Enter", b"\r"),
-    ("Esc", b"\x1b"),
-    ("Ctrl-C", b"\x03"),
-    ("Ctrl-S", b"\x13"),
-];
-
-/// The bytes for a key pressed in the empty line field: the arrows and
-/// Escape go straight to the pane (a menu answers them); anything else types
-/// into the field.
-fn key_bytes(key: &Key) -> Option<&'static [u8]> {
-    let label = match key {
-        Key::ArrowUp => "↑",
-        Key::ArrowDown => "↓",
-        Key::ArrowLeft => "←",
-        Key::ArrowRight => "→",
-        Key::Escape => "Esc",
-        _ => return None,
-    };
-    KEYS.iter().find(|(l, _)| *l == label).map(|(_, b)| *b)
-}
-
-/// One send into a pane, queued: the bytes, and the typed line they carry
-/// (put back in the field if refused).
-struct Typed {
-    pane: crate::model::PaneRef,
-    bytes: Vec<u8>,
-    line: Option<String>,
-}
-
-/// A worker's pane, taken over: its screen, and keys to type into it.
-#[component]
-fn TerminalPane(data: ConsoleData) -> Element {
-    let Some(terminal) = data.terminal.clone() else {
-        return rsx! { p { class: "muted", "reading the pane…" } };
-    };
-    let mut typed = use_signal(String::new);
-    // One queue for everything typed into the pane: each send waits for the
-    // one before, so quick keys (↓ ↓ Enter) reach the pane in order.
-    let sends = use_coroutine(move |mut rx: UnboundedReceiver<Typed>| async move {
-        use futures_util::StreamExt;
-        while let Some(send) = rx.next().await {
-            let went = type_all(send.pane, send.bytes).await;
-            // A refused line is not lost: it goes back in the field.
-            if let (false, Some(line)) = (went, send.line) {
-                typed.set(line);
-            }
-        }
-    });
-    let pane = terminal.pane.clone();
-    let key = move |bytes: &[u8]| {
-        sends.send(Typed {
-            pane: pane.clone(),
-            bytes: bytes.to_vec(),
-            line: None,
-        });
-    };
-    let direct = key.clone();
-    let line_pane = terminal.pane.clone();
-    rsx! {
-        div { class: "row",
-            h3 { style: "flex:1;", "pane {terminal.pane.job} on {terminal.pane.node}" }
-            button { onclick: move |_| step_back(), "close" }
-        }
-        pre { class: "term", "{terminal.screen}" }
-        form {
-            class: "row",
-            onsubmit: move |e: FormEvent| {
-                e.prevent_default();
-                let line = typed();
-                let mut bytes = line.clone().into_bytes();
-                bytes.push(b'\r');
-                typed.set(String::new());
-                sends.send(Typed {
-                    pane: line_pane.clone(),
-                    bytes,
-                    line: Some(line),
-                });
-            },
-            input {
-                placeholder: "type into the pane (Enter sends)",
-                value: "{typed}",
-                oninput: move |e| typed.set(e.value()),
-                onkeydown: move |e: KeyboardEvent| {
-                    let bytes = typed().is_empty().then(|| key_bytes(&e.key())).flatten();
-                    if let Some(bytes) = bytes {
-                        e.prevent_default();
-                        direct(bytes);
-                    }
-                },
-            }
-            button { r#type: "submit", "send" }
-        }
-        div { class: "row",
-            for (label, bytes) in KEYS.iter().copied() {
-                button {
-                    key: "{label}",
-                    onclick: {
-                        let key = key.clone();
-                        move |_| key(bytes)
-                    },
-                    "{label}"
-                }
-            }
-        }
     }
 }

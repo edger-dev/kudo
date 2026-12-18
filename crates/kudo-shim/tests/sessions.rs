@@ -238,7 +238,7 @@ async fn bare_mcp_processes_share_one_session_and_mailbox() {
     let _server = tokio::spawn(listener.serve(hub));
     let state = std::env::temp_dir().join(format!(
         "kudo-session-process-{}",
-        kudo_worker::new_lease_id().unwrap()
+        kudo_agent::new_lease_id().unwrap()
     ));
     std::fs::create_dir_all(&state).unwrap();
     let a = McpProcess::spawn(&state, &addr, "shared").await;
@@ -307,7 +307,7 @@ async fn a_bare_mcp_authenticates_with_its_private_key() {
     let _server = tokio::spawn(listener.serve(hub));
     let state = std::env::temp_dir().join(format!(
         "kudo-signed-session-{}",
-        kudo_worker::new_lease_id().unwrap()
+        kudo_agent::new_lease_id().unwrap()
     ));
     std::fs::create_dir_all(&state).unwrap();
     let private_key = state.join("yolo.key");
@@ -338,7 +338,7 @@ async fn a_bare_mcp_authenticates_with_its_private_key() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_worker_mcp_registers_without_a_job_tool_call() {
+async fn a_context_bound_mcp_registers_without_a_job_tool_call() {
     let listener = HubListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().to_string();
     let hub = ServedHub::new()
@@ -346,11 +346,11 @@ async fn a_worker_mcp_registers_without_a_job_tool_call() {
         .with_peers(Peers::new("hub").with_auth_token("secret"));
     let _server = tokio::spawn(listener.serve(hub));
     let state = std::env::temp_dir().join(format!(
-        "kudo-worker-session-{}",
-        kudo_worker::new_lease_id().unwrap()
+        "kudo-agent-session-{}",
+        kudo_agent::new_lease_id().unwrap()
     ));
     std::fs::create_dir_all(&state).unwrap();
-    let mut worker = std::process::Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+    let mut session = std::process::Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
         .env("KUDO_HUB_ADDR", &addr)
         .env("HUB_AUTH_TOKEN", "secret")
         .env("KUDO_CONTEXT_STORE", &state)
@@ -378,8 +378,8 @@ async fn a_worker_mcp_registers_without_a_job_tool_call() {
         }
     })
     .await;
-    worker.kill().unwrap();
-    worker.wait().unwrap();
+    session.kill().unwrap();
+    session.wait().unwrap();
     let _ = std::fs::remove_dir_all(state);
 }
 

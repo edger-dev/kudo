@@ -10,12 +10,12 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use hub_protocol::{SessionInfo, SessionMessage};
-use kudo_worker::SessionMailbox;
+use kudo_agent::SessionMailbox;
 
 fn store() -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "kudo-puppet-{}",
-        kudo_worker::new_lease_id().unwrap()
+        kudo_agent::new_lease_id().unwrap()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -576,7 +576,8 @@ fn puppet_hook_manages_status_hooks_alongside_wake() {
         "{text}"
     );
     assert_eq!(
-        text.matches("kudo-shim puppet notify post-tool-use").count(),
+        text.matches("kudo-shim puppet notify post-tool-use")
+            .count(),
         1,
         "{text}"
     );
@@ -1303,7 +1304,10 @@ fn wait_message_help_prints_usage_without_blocking() {
     enable(&store, "help-sess", "target", Some("123456"));
 
     let started = Instant::now();
-    let out = shim(&store, &["wait-message", "--session", "help-sess", "--help"]);
+    let out = shim(
+        &store,
+        &["wait-message", "--session", "help-sess", "--help"],
+    );
     assert!(out.status.success(), "{out:?}");
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -1558,7 +1562,10 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
         .env("FAKE_ZELLIJ_EXIT", "1")
         .output()
         .unwrap();
-    assert!(out.status.success(), "zellij failure must not fail state: {out:?}");
+    assert!(
+        out.status.success(),
+        "zellij failure must not fail state: {out:?}"
+    );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("zellij rename-session"),
         "expected stderr warning on zellij failure"
@@ -1643,7 +1650,10 @@ fn puppet_state_writes_controller_file_atomically_on_hello_and_takeover() {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
-    assert!(stray_temps.is_empty(), "leftover tmp files: {stray_temps:?}");
+    assert!(
+        stray_temps.is_empty(),
+        "leftover tmp files: {stray_temps:?}"
+    );
 }
 
 #[test]
@@ -1755,7 +1765,12 @@ fn puppet_notify_post_tool_use_tracks_progress_and_hashes_diff_only_on_mutating_
     {
         use std::io::Write as _;
         let body = serde_json::json!({"prompt": "PUPPET 123456 #1: do work"}).to_string();
-        child.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
     }
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -1794,7 +1809,7 @@ fn puppet_notify_post_tool_use_tracks_progress_and_hashes_diff_only_on_mutating_
     let rec_capped = kudo_shim::puppet::load_progress(&parent(&store), session).unwrap();
     assert_eq!(
         rec_capped.calls.len(),
-        kudo_worker::puppet_progress::PROGRESS_RING_CAP
+        kudo_agent::puppet_progress::PROGRESS_RING_CAP
     );
 
     // Completing prompt #1 via `puppet state --seq 1` marks progress idle.
@@ -1837,16 +1852,12 @@ async fn puppet_line_fetches_progress_caches_and_handles_errors_without_failing(
         }
     });
 
-    let registry = Arc::new(
-        JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
-    );
+    let registry =
+        Arc::new(JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap());
     let mut connectors = node::Connectors::new();
     connectors.register(Box::new(
-        kudo_node::puppets::PuppetsConnector::new(
-            kudo_node::puppets::PUPPETS_CONNECTOR,
-            registry,
-        )
-        .with_puppet_state_dir(kudo_shim::puppet::state_dir(&parent(&store))),
+        kudo_node::puppets::PuppetsConnector::new(kudo_node::puppets::PUPPETS_CONNECTOR, registry)
+            .with_puppet_state_dir(kudo_shim::puppet::state_dir(&parent(&store))),
     ));
     let connectors = Arc::new(connectors);
     let cfg = node::NodeConfig::new(
@@ -1884,8 +1895,8 @@ async fn puppet_line_fetches_progress_caches_and_handles_errors_without_failing(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let rec = kudo_worker::puppet_progress::ProgressRecord {
-        version: kudo_worker::puppet_progress::PROGRESS_VERSION,
+    let rec = kudo_agent::puppet_progress::ProgressRecord {
+        version: kudo_agent::puppet_progress::PROGRESS_VERSION,
         session: target.to_owned(),
         seq: 4,
         in_flight: true,
@@ -1896,7 +1907,7 @@ async fn puppet_line_fetches_progress_caches_and_handles_errors_without_failing(
         diff_hash: Some("d1".into()),
         diff_changed_at: now.saturating_sub(12 * 60),
         calls: (0..4)
-            .map(|i| kudo_worker::puppet_progress::CallSample {
+            .map(|i| kudo_agent::puppet_progress::CallSample {
                 ts: now.saturating_sub((6 - i) * 60),
                 fingerprint: "samefp".into(),
                 diff_hash: Some("d1".into()),
@@ -1973,7 +1984,10 @@ async fn puppet_line_fetches_progress_caches_and_handles_errors_without_failing(
         .output()
         .unwrap();
     assert!(out_err.status.success());
-    assert_eq!(String::from_utf8_lossy(&out_err.stdout).trim(), "puppets: ?");
+    assert_eq!(
+        String::from_utf8_lossy(&out_err.stdout).trim(),
+        "puppets: ?"
+    );
 }
 
 #[test]
@@ -2013,9 +2027,16 @@ fn wait_message_records_started_seq_and_progress_idempotently_for_authenticated_
 
     // Wrong sender does not advance started_seq or create .progress.
     mailbox
-        .deliver(&message("m-stranger", "hub::stranger", "PUPPET 654321 #2: spoofed"))
+        .deliver(&message(
+            "m-stranger",
+            "hub::stranger",
+            "PUPPET 654321 #2: spoofed",
+        ))
         .unwrap();
-    let out = shim(&store, &["wait-message", "--session", session, "--window", "2"]);
+    let out = shim(
+        &store,
+        &["wait-message", "--session", session, "--window", "2"],
+    );
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(
         kudo_shim::puppet::load(&parent(&store), session)
@@ -2027,9 +2048,16 @@ fn wait_message_records_started_seq_and_progress_idempotently_for_authenticated_
 
     // Authenticated controller prompt #2 advances started_seq=2 and initializes .progress.
     mailbox
-        .deliver(&message("m-auth-2", "hub::ctrl-agy", "PUPPET 654321 #2: do work"))
+        .deliver(&message(
+            "m-auth-2",
+            "hub::ctrl-agy",
+            "PUPPET 654321 #2: do work",
+        ))
         .unwrap();
-    let out = shim(&store, &["wait-message", "--session", session, "--window", "2"]);
+    let out = shim(
+        &store,
+        &["wait-message", "--session", session, "--window", "2"],
+    );
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(
         kudo_shim::puppet::load(&parent(&store), session)
@@ -2118,9 +2146,16 @@ fn puppet_notify_post_tool_use_handles_agy_camel_case_payload_and_prints_empty_j
     // Deliver prompt #1 via wait-message to mark prompt in flight.
     let mailbox = SessionMailbox::new(&parent(&store), session);
     mailbox
-        .deliver(&message("m-agy-1", "hub::ctrl-1", "PUPPET 111222 #1: edit file"))
+        .deliver(&message(
+            "m-agy-1",
+            "hub::ctrl-1",
+            "PUPPET 111222 #1: edit file",
+        ))
         .unwrap();
-    let out = shim(&store, &["wait-message", "--session", session, "--window", "2"]);
+    let out = shim(
+        &store,
+        &["wait-message", "--session", session, "--window", "2"],
+    );
     assert_eq!(out.status.code(), Some(2));
 
     let run_agy_hook = |tool_name: &str, args: serde_json::Value| -> Output {

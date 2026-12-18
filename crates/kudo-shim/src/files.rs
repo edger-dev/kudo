@@ -82,7 +82,7 @@ pub async fn send_file(
 
     let transfer_id = match request.id {
         Some(id) => id,
-        None => kudo_worker::new_lease_id().map_err(|error| ShimError::Hub(error.to_string()))?,
+        None => kudo_agent::new_lease_id().map_err(|error| ShimError::Hub(error.to_string()))?,
     };
     let header = FileHeader {
         transfer_id: transfer_id.clone(),

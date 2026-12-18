@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use hub_protocol::{HubError, SessionInfo, SessionMessage, SessionService};
-use kudo_worker::{SessionMailbox, WorkerSetup};
+use kudo_agent::{SessionMailbox, SessionSetup};
 
 #[derive(Default)]
 struct Memory {
@@ -21,11 +21,11 @@ enum Storage {
 }
 
 /// The directory that holds every session's mailbox for this shim: the store's
-/// leases directory for a worker, else the per-user session state.
-pub fn mailbox_parent(worker: Option<&WorkerSetup>) -> std::path::PathBuf {
-    match worker {
+/// leases directory for a context-bound session, else the per-user session state.
+pub fn mailbox_parent(setup: Option<&SessionSetup>) -> std::path::PathBuf {
+    match setup {
         Some(setup) => setup.leases_dir(),
-        None => std::env::var(kudo_worker::env::STORE_ENV)
+        None => std::env::var(kudo_agent::env::STORE_ENV)
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| {
                 std::env::var("XDG_STATE_HOME")
@@ -66,8 +66,8 @@ impl SessionInbox {
         }
     }
 
-    pub fn shared(worker: Option<&WorkerSetup>, info: &SessionInfo) -> Self {
-        let parent = mailbox_parent(worker);
+    pub fn shared(setup: Option<&SessionSetup>, info: &SessionInfo) -> Self {
+        let parent = mailbox_parent(setup);
         Self {
             storage: Storage::Files(SessionMailbox::new(&parent, &info.id)),
             info: Some(info.clone()),

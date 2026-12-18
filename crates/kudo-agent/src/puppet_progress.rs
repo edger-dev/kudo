@@ -284,8 +284,7 @@ fn write_canonical_json(hasher: &mut Sha256, value: &Value) {
             hasher.update(b"]");
         }
         Value::Object(map) => {
-            let sorted: BTreeMap<&str, &Value> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             hasher.update(b"{");
             for (idx, (k, v)) in sorted.into_iter().enumerate() {
                 if idx > 0 {
@@ -477,11 +476,17 @@ mod tests {
     #[test]
     fn extract_target_picks_path_or_truncated_command() {
         assert_eq!(
-            extract_target("Edit", &json!({"file_path": "crates/kudo-node/src/puppets.rs"})),
+            extract_target(
+                "Edit",
+                &json!({"file_path": "crates/kudo-node/src/puppets.rs"})
+            ),
             Some("crates/kudo-node/src/puppets.rs".into())
         );
         assert_eq!(
-            extract_target("edit_file", &json!({"Path": "/home/yj/edger/kudo/Cargo.toml"})),
+            extract_target(
+                "edit_file",
+                &json!({"Path": "/home/yj/edger/kudo/Cargo.toml"})
+            ),
             Some("/home/yj/edger/kudo/Cargo.toml".into())
         );
         assert_eq!(
@@ -491,7 +496,8 @@ mod tests {
             ),
             Some("kudo/session_send".into())
         );
-        let long_cmd = "cargo test -p kudo-node -- --nocapture some-very-long-test-name-exceeding-sixty-chars";
+        let long_cmd =
+            "cargo test -p kudo-node -- --nocapture some-very-long-test-name-exceeding-sixty-chars";
         let target = extract_target("Bash", &json!({"command": long_cmd})).unwrap();
         assert!(target.chars().count() <= MAX_TARGET_CHARS);
         assert!(target.starts_with("cargo test -p kudo-node"));
@@ -610,7 +616,10 @@ mod tests {
 
         // Never called any tool since started_at=1000, now=1300 -> Hung.
         let hung_no_tools = sample_record(true, 1000);
-        assert_eq!(derive_signal(&hung_no_tools, 1300, &t), ProgressSignal::Hung);
+        assert_eq!(
+            derive_signal(&hung_no_tools, 1300, &t),
+            ProgressSignal::Hung
+        );
     }
 
     #[test]

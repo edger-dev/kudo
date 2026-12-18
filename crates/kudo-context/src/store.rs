@@ -390,7 +390,11 @@ impl ContextStore {
         let birth = format!("<!-- kudo repos {} -->\n# Repos\n", ctx.0);
         let id = Hash::of_content(birth.as_bytes()).as_hex().to_owned();
         let tips: Vec<String> = match view.contains_id(&id) {
-            true => view.tips_of(&id).iter().map(|e| e.version.clone()).collect(),
+            true => view
+                .tips_of(&id)
+                .iter()
+                .map(|e| e.version.clone())
+                .collect(),
             false => vec![
                 self.put(
                     "markdown",
@@ -1980,19 +1984,17 @@ fn ensure_kudo_schema(kinora: &Path) -> Result<(), Error> {
     // Reuse the existing `kudo-schema` identity if one is already present, so
     // future schema evolutions version the same identity rather than minting a
     // second schema identity for namespace `kudo`.
-    let existing_id = Resolver::load(kinora)
-        .ok()
-        .and_then(|r| {
-            r.identities()
-                .values()
-                .find(|ident| {
-                    ident.heads.iter().any(|h| {
-                        h.kind == SCHEMA_KIND
-                            && h.metadata.get("name").map(String::as_str) == Some(KUDO_SCHEMA_NAME)
-                    })
+    let existing_id = Resolver::load(kinora).ok().and_then(|r| {
+        r.identities()
+            .values()
+            .find(|ident| {
+                ident.heads.iter().any(|h| {
+                    h.kind == SCHEMA_KIND
+                        && h.metadata.get("name").map(String::as_str) == Some(KUDO_SCHEMA_NAME)
                 })
-                .map(|ident| ident.id.clone())
-        });
+            })
+            .map(|ident| ident.id.clone())
+    });
 
     store_if_changed(
         kinora,
@@ -2135,8 +2137,10 @@ impl View {
     fn head_chain(&self, ctx: &ContextId) -> Result<Vec<&IndexedEvent>, Error> {
         self.require_context(ctx)?;
         let events = self.index.versions(&ctx.0);
-        let by_hash: HashMap<&str, &IndexedEvent> =
-            events.into_iter().map(|e| (e.version.as_str(), e)).collect();
+        let by_hash: HashMap<&str, &IndexedEvent> = events
+            .into_iter()
+            .map(|e| (e.version.as_str(), e))
+            .collect();
         // On a fork, follow the newest tip; a merge's first parent is the
         // newest tip it closed.
         let mut chain = Vec::new();
@@ -2420,10 +2424,7 @@ impl View {
         if origin.is_empty() {
             return true;
         }
-        let pred = Pred::and(vec![
-            Pred::eq(KIND, "item"),
-            Pred::eq(SNOOZED_FROM, origin),
-        ]);
+        let pred = Pred::and(vec![Pred::eq(KIND, "item"), Pred::eq(SNOOZED_FROM, origin)]);
         self.index
             .query(&pred, PredScope::Birth)
             .into_iter()
@@ -3121,10 +3122,8 @@ mod tests {
 
     #[test]
     fn due_and_downgraded_metadata_match_kudo_schema_with_zero_diagnostics() {
-        let dir = std::env::temp_dir().join(format!(
-            "kudo-context-schema-clean-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kudo-context-schema-clean-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

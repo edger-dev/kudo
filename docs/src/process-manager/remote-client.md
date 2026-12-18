@@ -18,9 +18,8 @@ the address.
 - A hub address reachable over `ws://` or `wss://`.
 - An identity: this machine's own Ed25519 key (preferred), or the shared
   `HUB_AUTH_TOKEN` while migration keeps it enabled.
-- For the worker tools, a context store and its mirror (see [The context store
-  mirror](../contexts/mirror.md)); a bare client does not get those tools —
-  the table below says which ones it does.
+- For context tools, a context store and its mirror (see [The context store
+  mirror](../contexts/mirror.md)); a bare client does not get those tools.
 
 ## Install the shim
 
@@ -79,8 +78,7 @@ sources it. Enroll the key before the token is removed from the hubs.
 
 ## Configure the agent
 
-Register the wrapper as a **user-level** MCP server; a worker's node decides
-its servers, but a bare session on this machine is the user's own. For Claude
+Register the wrapper as a **user-level** MCP server for Claude
 Code:
 
 ```sh
@@ -107,10 +105,9 @@ the wrapper sources them, and the file can stay at mode `0600` with the token.
 | `nodes`, `job_*`, `recipes` | work with the hub alone |
 | `session_*` | work with the hub; sessions are live, there is no offline history |
 | `send_note`, `intake_list` | work when a home node runs the `kudo-intake` receiver |
-| `context_read`, `pull`, `submit`, `release`, `inbox`, `evidence` | **not listed**: these are worker tools and need `KUDO_CONTEXT` and `KUDO_LEASE` |
+| `context_read`, `inbox`, `evidence` | **not listed**: these need `KUDO_CONTEXT` and `KUDO_LEASE` |
 
-A bare client does not become a worker by pointing it at the mirror. The job
-and session tools need nothing local; the context tools need a worker launch.
+The job and session tools need nothing local; context tools need a context-bound session.
 
 The hub qualifies a peer hub's nodes. With private hubs named `pc` and `edger`,
 their nodes are `pc::<node>` and `edger::<node>` — `send_note` to the receiver

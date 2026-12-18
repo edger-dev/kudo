@@ -9,9 +9,7 @@ use std::time::Duration;
 use hub::{HubListener, ServedHub};
 use hub_protocol::HubEvent;
 use hub_protocol::service::ConsumerApiClient;
-use kudo_context::ContextStore;
-use kudo_shim::{events, hook};
-use kudo_worker::WorkerSetup;
+use kudo_shim::events;
 
 const T0: i64 = 1_792_500_000;
 
@@ -89,45 +87,6 @@ fn a_hub_that_is_not_there_costs_under_a_second() {
     );
 }
 
-/// A hook publishes the event it traces.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_session_start_hook_publishes_lease_start() {
-    let addr = hub().await;
-    let dir = std::env::temp_dir().join(format!("kudo-shim-events-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = ContextStore::init(&dir).unwrap();
-    let ctx = store.create_context("evented", "# e\n", T0).unwrap();
-    let setup = WorkerSetup {
-        store_dir: dir.clone(),
-        context: ctx.clone(),
-        lease: "lease-9".into(),
-        claim_ttl: 600,
-        max_turns: 10,
-        idle_limit: 0,
-    };
-    let mut rx = subscribed(&addr, &format!("kudo/context/{}/", ctx.0)).await;
-    let observer = events::observer(addr.clone());
-    let setup2 = setup.clone();
-    tokio::task::spawn_blocking(move || {
-        hook::run_with(
-            "session-start",
-            r#"{"hook_event_name":"SessionStart","source":"startup"}"#,
-            &setup2,
-            T0,
-            Some(observer),
-        )
-    })
-    .await
-    .unwrap();
-    let got = next(&mut rx).await;
-    assert_eq!(
-        got.topic,
-        format!("kudo/context/{}/lease-9/lease-start", ctx.0)
-    );
-    assert_eq!(got.payload, b"lease-start");
-}
-
 /// Enqueueing from the CLI publishes too, though no lease made it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_enqueue_is_published() {
@@ -147,45 +106,4 @@ async fn an_enqueue_is_published() {
     .unwrap();
     let got = next(&mut rx).await;
     assert_eq!(got.topic, format!("kudo/context/{ctx}/enqueue/enqueued"));
-}
-
-/// A hub that accepts the connection and never answers costs a hook about the
-/// budget per event, not the session.
-#[test]
-fn a_hub_that_hangs_costs_a_hook_about_the_budget() {
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = silent.local_addr().unwrap().to_string();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for socket in silent.incoming().flatten() {
-            held.push(socket); // accept, never answer
-        }
-    });
-    let dir = std::env::temp_dir().join(format!("kudo-shim-events-hang-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let store = ContextStore::init(&dir).unwrap();
-    let ctx = store.create_context("hung", "# h\n", T0).unwrap();
-    let setup = WorkerSetup {
-        store_dir: dir,
-        context: ctx,
-        lease: "lease-h".into(),
-        claim_ttl: 600,
-        max_turns: 10,
-        idle_limit: 0,
-    };
-    let started = std::time::Instant::now();
-    let reply = hook::run_with(
-        "session-start",
-        r#"{"hook_event_name":"SessionStart"}"#,
-        &setup,
-        T0,
-        Some(events::observer(addr)),
-    );
-    assert_eq!(reply.code, 0);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
 }

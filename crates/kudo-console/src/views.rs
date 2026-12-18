@@ -3,98 +3,29 @@
 //!
 //! implements: d7562b1ac2f15d346f0a98561dc3da3351fabcd807f4ce4bbcd614f2f2a73c1f@9ac5369cd207a2da44b4ac1698c0b6725ef7ab4d94798e3411253a0c60d32c29
 
-use kudo_context::{ContextStore, Error, Now, TraceEvent};
+use kudo_context::{ContextStore, Error, Now};
 
-use crate::model::{
-    ConsoleData, ContextCard, ContextDetail, MeasuresView, PaneRef, TraceRow, WorkerView,
-};
+use crate::model::{ConsoleData, ContextCard, ContextDetail, MeasuresView, TraceRow};
 
-/// A lease silent for longer than a claim lives is likely dead (killed,
-/// crashed, its machine asleep): shown as quiet, never as working.
-const QUIET_AFTER: i64 = kudo_worker::DEFAULT_CLAIM_TTL;
-/// A pane that never traced: quiet after this (stuck at a prompt, or dead)…
-// implements: 0c4e36f264b2b4fbc6fcfee93bc02ad5b8419a1d21a8638bf080623ab942a37d@0c4e36f264b2b4fbc6fcfee93bc02ad5b8419a1d21a8638bf080623ab942a37d
-const STARTING_QUIET_AFTER: i64 = 600;
-/// …and no longer listed after this.
-const STARTING_GONE_AFTER: i64 = 86_400;
-
-/// Every context, newest first, with its counts and the leases still running
-/// under it (a lease whose last traced event is not its end).
+/// Every context, newest first, with its queue counts.
 pub fn contexts(store: &ContextStore, now: Now) -> Result<Vec<ContextCard>, Error> {
     store
         .contexts()?
         .into_iter()
         .map(|c| {
-            let mut last: Vec<(String, TraceEvent, String)> = Vec::new();
-            // A lease that ended stays ended, whatever it traces after (a
-            // job a human-driven session ran, say).
-            let mut ended: Vec<String> = Vec::new();
-            for entry in store.trace(&c.id)? {
-                if matches!(entry.event, TraceEvent::LeaseEnd(_)) {
-                    ended.push(entry.lease.clone());
-                }
-                match last.iter_mut().find(|(lease, _, _)| *lease == entry.lease) {
-                    Some(slot) => {
-                        slot.1 = entry.event;
-                        slot.2 = entry.at;
-                    }
-                    None => last.push((entry.lease, entry.event, entry.at)),
-                }
-            }
-            let panes = store.panes(&c.id)?;
-            let mut starting: Vec<(String, bool)> = Vec::new();
-            let pane_of = |lease: &str| {
-                panes.iter().rfind(|p| p.lease == lease).map(|p| PaneRef {
-                    node: p.node.clone(),
-                    job: p.job.clone(),
-                })
-            };
-            // A pane started but not traced yet (its CLI at a startup
-            // prompt) is a worker too: starting, and reachable to take over.
-            // Silent for minutes it is stuck or dead: quiet, then gone.
-            for pane in &panes {
-                let age = now - pane.at;
-                if !last.iter().any(|(lease, _, _)| *lease == pane.lease)
-                    && age < STARTING_GONE_AFTER
-                {
-                    starting.push((pane.lease.clone(), age >= STARTING_QUIET_AFTER));
-                }
-            }
-            let workers = last
-                .into_iter()
-                .filter(|(lease, event, _)| {
-                    !matches!(event, TraceEvent::LeaseEnd(_)) && !ended.contains(lease)
-                })
-                .map(|(lease, event, at)| WorkerView {
-                    last: event.to_line(),
-                    quiet: at
-                        .parse::<jiff::Timestamp>()
-                        .map(|t| now - t.as_second() > QUIET_AFTER)
-                        .unwrap_or(false),
-                    pane: pane_of(&lease),
-                    lease,
-                })
-                .chain(starting.iter().map(|(lease, quiet)| WorkerView {
-                    lease: lease.clone(),
-                    last: "starting".to_owned(),
-                    quiet: *quiet,
-                    pane: pane_of(lease),
-                }))
-                .collect();
             let later = store.not_yet_due(&c.id, now)?;
             Ok(ContextCard {
                 later: later.len(),
                 next_due: later
                     .first()
-                    .and_then(|i| i.due)
-                    .and_then(|d| jiff::Timestamp::from_second(d).ok())
-                    .map(|t| t.to_string()),
+                    .and_then(|item| item.due)
+                    .and_then(|due| jiff::Timestamp::from_second(due).ok())
+                    .map(|time| time.to_string()),
                 ready: store.ready_count(&c.id, now)?,
                 waiting: store.waiting_count(&c.id, now)?,
                 submitted: store.submitted_count(&c.id)?,
                 id: c.id.0,
                 title: c.title,
-                workers,
             })
         })
         .collect()
