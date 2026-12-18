@@ -19,6 +19,7 @@
 - [Remote inbox notes](./contexts/intake.md)
 - [The console](./contexts/console.md)
 - [Due items and checks](./contexts/checks.md)
+- [Case workflow](./contexts/cases.md)
 
 # RFCs
 

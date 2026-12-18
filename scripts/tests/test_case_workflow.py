@@ -132,6 +132,18 @@ class CaseWorkflowTest(unittest.TestCase):
         self.assertEqual(rows[0]["kino_id"], OPEN_ID)
         self.assertEqual(rows[0]["title"], "Open kino")
 
+    def test_brief_orders_newest_ready_cases_first(self):
+        self.beans_repo()
+        records = json.loads(self.env["FAKE_BEANS_JSON"])["beans"]
+        newer = dict(records[0])
+        newer["id"] = "flakes-new1"
+        newer["title"] = "Newer case"
+        newer["body"] = state("Newer case").replace("2026-12-18", "2026-12-19")
+        records.append(newer)
+        self.env["FAKE_BEANS_JSON"] = json.dumps({"beans": records})
+        result = run(PICKUP, self.root, "--brief", env=self.env)
+        self.assertLess(result.stdout.index("flakes-new1"), result.stdout.index("flakes-abcd"))
+
     def test_kinora_banner(self):
         self.kinora_repo()
         payload = json.dumps({"cwd": str(self.root)})

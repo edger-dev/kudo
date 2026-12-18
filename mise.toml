@@ -18,6 +18,10 @@ description = "Type-check workspace"
 run = "cargo fmt --all"
 description = "Format all Rust code"
 
+[tasks.test-case-workflow]
+run = "python3 -m unittest discover -s scripts/tests -p 'test_*.py'"
+description = "Test beans and kinora case workflow helpers"
+
 [tasks._bacon-claude-diagnostics]
 run = "bacon --headless claude-diagnostics"
 description = "⭐ Run bacon background checker (exports diagnostics to .bacon-claude-diagnostics)"

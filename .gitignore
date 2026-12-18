@@ -4,6 +4,10 @@ target
 **/*.rs.bk
 *.pdb
 
+# Python helper tests
+__pycache__/
+*.pyc
+
 # Cargo mutants
 **/mutants.out*/
 
