@@ -16,7 +16,6 @@
 //!   sections (established lines whose evidence did not resolve land as
 //!   claimed), linked to its claim, item, head and cited kinos.
 //!
-//! implements: b9ef8909cadf0092e9b9d01eb3fc3edbe9db4f2af17f80753571d9434628b1af@8fed628ae04360b98226c2ca157efd02ab98a1636e00ac9dab6d4384f2ad593e
 //! implements: 6f2cfc2264e8f880d1300d1d79b96c597b995b36b756a03d6871a945b986f2dd@6f2cfc2264e8f880d1300d1d79b96c597b995b36b756a03d6871a945b986f2dd
 //! implements: 3a472b4021f7b7496dd37779f3d0c76cafe1c95e8e80b1b236786a81e4c7d0ab@aaddfc2e7ee067ea5780ce6ee2dfe4587bfb47b0c067b2670a31308c019a7e21
 //! implements: 4e67251bc978f34e7d6ce4278eb1503f9e803e51f0057d4d5954c701830f22b9@8962f87f281eae287580211f68aadf1d069e1c0709d60e5ddbe1281f41599de4
@@ -739,7 +738,6 @@ impl ContextStore {
 
     /// Record a pane, naming who started it (`console` or `waker`): the
     /// waker stops only the panes it started.
-    // implements: 43643bef4da543e855bafcb2308401df3c7b2f1c5a4ef03ac69c06b7a4bd2d2a
     pub fn record_pane_by(
         &self,
         ctx: &ContextId,
@@ -1040,7 +1038,6 @@ impl ContextStore {
 
     /// How many items with a due time are ready now: what the waker wakes
     /// for (an item with no due time waits for a person).
-    // implements: 43643bef4da543e855bafcb2308401df3c7b2f1c5a4ef03ac69c06b7a4bd2d2a@f76f4215e264261e284792a84ffb31b5fbc7f3498b04b00dccf45aa79cac60a2
     pub fn due_ready_count(&self, ctx: &ContextId, now: Now) -> Result<usize, Error> {
         let view = self.view()?;
         view.require_context(ctx)?;
