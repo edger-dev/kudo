@@ -1978,7 +1978,11 @@ fn kudo_schema_doc() -> SchemaDoc {
 /// `kinora::kino::store_if_changed`. A restart with an unchanged schema writes
 /// zero staged events.
 fn ensure_kudo_schema(kinora: &Path) -> Result<(), Error> {
-    let content = kudo_schema_doc().to_styx().map_err(kin)?.into_bytes();
+    ensure_schema_doc(kinora, kudo_schema_doc())
+}
+
+fn ensure_schema_doc(kinora: &Path, doc: SchemaDoc) -> Result<(), Error> {
+    let content = doc.to_styx().map_err(kin)?.into_bytes();
     let metadata = BTreeMap::from([("name".to_owned(), KUDO_SCHEMA_NAME.to_owned())]);
 
     // Reuse the existing `kudo-schema` identity if one is already present, so
@@ -3196,6 +3200,143 @@ mod tests {
         let legacy_ev = view.birth_of(&legacy_item.id).unwrap();
         assert_eq!(due_of(legacy_ev), Some(T0 + 120));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn schema_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kudo-context-schema-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        kinora::init::init(&dir, "kudo-context-test").unwrap();
+        dir
+    }
+
+    fn schema_with(key: Option<&str>) -> SchemaDoc {
+        let mut doc = kudo_schema_doc();
+        if let Some(key) = key {
+            doc.keys.insert(key.to_owned(), "bool".to_owned());
+        }
+        doc
+    }
+
+    fn write_schema_version(
+        root: &Path,
+        doc: SchemaDoc,
+        id: Option<String>,
+        parents: Vec<String>,
+        timestamp: &str,
+    ) {
+        store_kino(
+            root,
+            StoreKinoParams {
+                kind: SCHEMA_KIND.to_owned(),
+                content: doc.to_styx().unwrap().into_bytes(),
+                author: "kudo".to_owned(),
+                provenance: "kudo-context:schema-test".to_owned(),
+                ts: timestamp.to_owned(),
+                metadata: BTreeMap::from([("name".to_owned(), KUDO_SCHEMA_NAME.to_owned())]),
+                id,
+                parents,
+            },
+        )
+        .unwrap();
+    }
+
+    fn schema_event_count(root: &Path) -> usize {
+        kinora::ledger::Ledger::new(root)
+            .read_all_events()
+            .unwrap()
+            .into_iter()
+            .filter(|event| {
+                event.kind == SCHEMA_KIND
+                    && event.metadata.get("name").map(String::as_str) == Some(KUDO_SCHEMA_NAME)
+            })
+            .count()
+    }
+
+    #[test]
+    fn schema_upgrade_downgrade_upgrade_converges_without_new_events() {
+        let dir = schema_dir("roundtrip");
+        let root = kinora_root(&dir);
+        let base = kudo_schema_doc();
+        let upgraded = schema_with(Some("archived"));
+
+        ensure_schema_doc(&root, base.clone()).unwrap();
+        ensure_schema_doc(&root, upgraded.clone()).unwrap();
+        assert_eq!(schema_event_count(&root), 2);
+
+        ensure_schema_doc(&root, base.clone()).unwrap();
+        ensure_schema_doc(&root, upgraded).unwrap();
+        assert_eq!(
+            schema_event_count(&root),
+            2,
+            "reverting to known schema bytes must not write another version"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_convergence_handles_legacy_duplicate_and_headless_identities() {
+        let dir = schema_dir("legacy-duplicates");
+        let root = kinora_root(&dir);
+        let mut older = kudo_schema_doc();
+        older.keys.remove("downgraded");
+        let base = kudo_schema_doc();
+        let upgraded = schema_with(Some("archived"));
+        let older_hash = Hash::of_content(older.clone().to_styx().unwrap().as_bytes())
+            .as_hex()
+            .to_owned();
+        let base_hash = Hash::of_content(base.clone().to_styx().unwrap().as_bytes())
+            .as_hex()
+            .to_owned();
+        let upgraded_hash = Hash::of_content(upgraded.clone().to_styx().unwrap().as_bytes())
+            .as_hex()
+            .to_owned();
+
+        write_schema_version(&root, older, None, vec![], "2026-12-15T00:00:00Z");
+        write_schema_version(
+            &root,
+            base.clone(),
+            Some(older_hash.clone()),
+            vec![older_hash.clone()],
+            "2026-12-16T00:00:00Z",
+        );
+        write_schema_version(
+            &root,
+            upgraded.clone(),
+            Some(older_hash.clone()),
+            vec![base_hash.clone()],
+            "2026-12-17T00:00:00Z",
+        );
+        write_schema_version(
+            &root,
+            base.clone(),
+            Some(older_hash),
+            vec![upgraded_hash.clone()],
+            "2026-12-17T01:00:00Z",
+        );
+        write_schema_version(
+            &root,
+            base.clone(),
+            None,
+            vec![],
+            "2026-12-17T02:00:00Z",
+        );
+        write_schema_version(
+            &root,
+            upgraded.clone(),
+            Some(base_hash.clone()),
+            vec![base_hash],
+            "2026-12-17T03:00:00Z",
+        );
+        assert_eq!(schema_event_count(&root), 6);
+
+        ensure_schema_doc(&root, upgraded).unwrap();
+        ensure_schema_doc(&root, base).unwrap();
+        assert_eq!(schema_event_count(&root), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
