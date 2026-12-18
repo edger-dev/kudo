@@ -1,6 +1,7 @@
 ---
 name: kudo-puppet-prompt
-description: Enter single-target pass-through prompt mode — connect to one remote puppet-mode session with its six-digit code, forward every prompt YJ types verbatim to it, escape with local: to run one prompt locally, and end with /kudo-puppet-release. Use on "/kudo-puppet-prompt <session> <code>" or "prompt that session". For orchestrating multiple puppets without hijacking prompts, use /kudo-puppet-drive instead.
+description: >-
+  Enter single-target pass-through prompt mode — connect to one remote puppet-mode session with its six-digit code, forward every prompt YJ types verbatim to it, escape with local: to run one prompt locally, and end with /kudo-puppet-release. Use on "/kudo-puppet-prompt <session> <code>" or "prompt that session". For orchestrating multiple puppets without hijacking prompts, use /kudo-puppet-drive instead.
 ---
 
 # kudo-puppet-prompt — pass every prompt to one remote session

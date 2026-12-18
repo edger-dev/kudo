@@ -1,6 +1,7 @@
 ---
 name: wrapup
-description: Light handoff for work that is finished or will not need resuming. Same as handoff (rewrite State of every bean touched, append a stage note, commit and push only those files) but writes `next_action: none`, so the case stays out of the default `/pickup` list. Still loadable with `/pickup <id>` and visible in `pickup-list.py --all`. Use on "/wrapup", "wrap this up", "done for now, no need to resume", "close this out". Use `handoff` instead when the next session should continue the work.
+description: >-
+  Light handoff for work that is finished or will not need resuming. Same as handoff (rewrite State of every bean touched, append a stage note, commit and push only those files) but writes `next_action: none`, so the case stays out of the default `/pickup` list. Still loadable with `/pickup <id>` and visible in `pickup-list.py --all`. Use on "/wrapup", "wrap this up", "done for now, no need to resume", "close this out". Use `handoff` instead when the next session should continue the work.
 ---
 
 # wrapup — close the stage, keep the record, skip the pickup list

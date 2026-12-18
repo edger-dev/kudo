@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+SKILLS = SCRIPTS.parent / ".claude" / "skills"
 PICKUP = SCRIPTS / "pickup-list.py"
 CONTEXT = SCRIPTS / "case-context.py"
 OPEN_ID = "a" * 64
@@ -172,6 +173,13 @@ class CaseWorkflowTest(unittest.TestCase):
         payload = json.dumps({"cwd": str(self.root), "session_id": "two", "prompt": f"continue kino://{OPEN_ID}"})
         hooked = run(CONTEXT, self.root, stdin=payload, env=self.env)
         self.assertIn("Open kino", hooked.stdout)
+
+    def test_skill_descriptions_have_no_unquoted_mapping_colons(self):
+        for path in SKILLS.glob("*/SKILL.md"):
+            frontmatter = path.read_text().split("---", 2)[1]
+            for line in frontmatter.splitlines():
+                if line.startswith("description:"):
+                    self.assertNotIn(": ", line.removeprefix("description:"), path)
 
     def test_hooks_are_quiet_without_a_tracker(self):
         hooked = run(CONTEXT, self.root, stdin="{}", env=self.env)
