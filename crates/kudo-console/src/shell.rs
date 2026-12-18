@@ -11,7 +11,7 @@
 use dioxus::prelude::*;
 
 use crate::badge::{Badge, badge};
-use crate::confirm::{CONFIRM_MS, kill_text, second_tap, verdict_hint};
+use crate::confirm::{CONFIRM_MS, clear_finished_text, kill_text, second_tap, verdict_hint};
 use crate::connection::{ConnectionView, LinkState, age_label};
 use crate::layout::{Direction, Layout, Narrow, PaneKind};
 use crate::model::ConsoleData;
@@ -333,6 +333,25 @@ fn WherePane(data: ConsoleData, selection: Selection) -> Element {
                 }
             }
         }
+        if !data.archived.is_empty() {
+            details { class: "archived",
+                summary { "archived ({data.archived.len()})" }
+                for card in data.archived.iter() {
+                    div {
+                        key: "{card.id}",
+                        class: "item",
+                        "data-archived": "true",
+                        "data-selected": (selection.context.as_ref() == Some(&card.id)).then_some("true"),
+                        onclick: {
+                            let id = card.id.clone();
+                            move |_| select(|s| s.select_context(id.clone()))
+                        },
+                        div { span { class: "title", "{card.title}" } span { class: "muted", " {short(&card.id)}" } }
+                        ArchiveButton { context: card.id.clone(), archived: true }
+                    }
+                }
+            }
+        }
         h3 { "nodes" }
         if data.nodes.is_empty() {
             p { class: "muted", "no nodes (is the hub up?)" }
@@ -350,6 +369,44 @@ fn WherePane(data: ConsoleData, selection: Selection) -> Element {
                 "{node_icon(&node.id)} {node.id} "
                 span { class: "muted", "{node.links.join(\", \")}" }
             }
+        }
+    }
+}
+
+/// Archive a context, or restore an archived one. Archiving is append-only
+/// and reversible, so it acts on the first tap.
+// implements: 59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53@59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53
+#[component]
+fn ArchiveButton(context: String, archived: bool) -> Element {
+    let mut busy = use_signal(|| false);
+    let mut result = use_signal(|| None::<(bool, String)>);
+    let label = if archived { "unarchive" } else { "archive" };
+    rsx! {
+        div { class: "row",
+            button {
+                disabled: busy(),
+                onclick: move |e: MouseEvent| {
+                    e.stop_propagation();
+                    busy.set(true);
+                    let context = context.clone();
+                    spawn(async move {
+                        let asked = if archived {
+                            crate::api::unarchive_context(context).await
+                        } else {
+                            crate::api::archive_context(context).await
+                        };
+                        result.set(Some(match asked {
+                            Ok(done) => (false, done),
+                            Err(e) => (true, e.to_string()),
+                        }));
+                        busy.set(false);
+                    });
+                },
+                "{label}"
+            }
+        }
+        if let Some((failed, said)) = result() {
+            p { class: if failed { "result failed" } else { "result" }, "{said}" }
         }
     }
 }
@@ -396,7 +453,8 @@ fn detail_for<'d>(
 #[component]
 fn NoDetail(data: ConsoleData, selection: Selection) -> Element {
     let context = selection.context.clone().unwrap_or_default();
-    let listed = data.contexts.iter().any(|c| c.id.starts_with(&context));
+    let listed = data.contexts.iter().any(|c| c.id.starts_with(&context))
+        || data.archived.iter().any(|c| c.id.starts_with(&context));
     rsx! {
         Tabs { tab: selection.tab }
         if listed {
@@ -416,9 +474,13 @@ fn HeadPane(data: ConsoleData, selection: Selection) -> Element {
         None => rsx! { NoDetail { data: data.clone(), selection: selection.clone() } },
         Some(detail) => {
             let context = detail.id.clone();
+            let archived = data.archived.iter().any(|card| card.id == detail.id);
             rsx! {
                 Tabs { tab }
-                h3 { "{detail.title}" }
+                div { class: "row",
+                    h3 { "{detail.title}" }
+                    ArchiveButton { context: detail.id.clone(), archived }
+                }
                 form {
                     class: "row",
                     onsubmit: move |e: FormEvent| {
@@ -507,8 +569,14 @@ fn JobsPane(data: ConsoleData, selection: Selection) -> Element {
             p { class: "muted", "reading the jobs on {node}…" }
         };
     };
+    let finished = jobs.jobs.iter().filter(|job| !job.live).count();
     rsx! {
-        h3 { "{node_icon(&node)} {node} · jobs" }
+        div { class: "row",
+            h3 { "{node_icon(&node)} {node} · jobs" }
+            if finished > 0 {
+                ClearFinishedButton { node: node.clone(), finished }
+            }
+        }
         if let Some(rules) = &jobs.rules {
             div { class: "rules",
                 div { class: "muted",
@@ -557,6 +625,49 @@ fn JobsPane(data: ConsoleData, selection: Selection) -> Element {
                 }
                 div { class: "muted", "{job.cwd} · {job.verdict} · {job.phase}" }
             }
+        }
+    }
+}
+
+/// Clear a node's finished jobs after a second tap; live jobs stay.
+// implements: b4838abb92efdb79d662adacd417a651f19f0c0322e767683653d8584aee4e02@b4838abb92efdb79d662adacd417a651f19f0c0322e767683653d8584aee4e02
+#[component]
+fn ClearFinishedButton(node: String, finished: usize) -> Element {
+    let mut busy = use_signal(|| false);
+    let mut result = use_signal(|| None::<(bool, String)>);
+    let id = format!("clear-finished:{node}");
+    let armed = is_armed(&id);
+    let text = clear_finished_text(&node);
+    rsx! {
+        div { class: "row",
+            button {
+                class: if armed { "armed" } else { "bad" },
+                disabled: busy(),
+                onclick: move |e: MouseEvent| {
+                    e.stop_propagation();
+                    if !is_armed(&id) {
+                        arm(id.clone());
+                        return;
+                    }
+                    disarm();
+                    busy.set(true);
+                    let node = node.clone();
+                    spawn(async move {
+                        result.set(Some(match crate::api::clear_finished(node).await {
+                            Ok(done) => (false, done),
+                            Err(e) => (true, e.to_string()),
+                        }));
+                        busy.set(false);
+                    });
+                },
+                "clear finished ({finished})"
+            }
+        }
+        if armed {
+            p { class: "confirm", "{text}" }
+        }
+        if let Some((failed, said)) = result() {
+            p { class: if failed { "result failed" } else { "result" }, "{said}" }
         }
     }
 }

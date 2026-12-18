@@ -111,3 +111,23 @@ fn a_card_counts_what_is_not_yet_due() {
     assert_eq!(card.later, 2);
     assert_eq!(card.next_due.as_deref(), Some("2026-10-20T12:50:00Z"));
 }
+
+#[test]
+fn an_archived_context_leaves_the_active_list_but_stays_readable() {
+    let store = store("archived");
+    let ctx = store
+        .create_context("archived detail", "# archived detail\n", T0)
+        .unwrap();
+    store.archive_context(&ctx, T0 + 1).unwrap();
+
+    assert!(views::contexts(&store, T0 + 2).unwrap().is_empty());
+    let data = views::console(&store, Some(ctx.0.clone()), T0 + 2);
+    assert!(data.contexts.is_empty());
+    assert_eq!(data.archived.len(), 1);
+    assert_eq!(data.archived[0].id, ctx.0);
+    let selected = data
+        .selected
+        .expect("the selected archived context still reads");
+    assert_eq!(selected.title, "archived detail");
+    assert_eq!(selected.id, ctx.0);
+}

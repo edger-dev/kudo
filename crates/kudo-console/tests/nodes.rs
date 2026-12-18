@@ -80,6 +80,32 @@ fn a_node_lists_its_jobs() {
     }
 }
 
+/// A node with ended jobs offers clear finished; a node with only live jobs
+/// does not.
+#[test]
+fn a_node_offers_to_clear_its_finished_jobs() {
+    let html = render_with(THREE_PANES, data(), on_node(None));
+    assert!(html.contains("clear finished (1)"), "{html}");
+
+    let mut live_only = data();
+    if let Some(jobs) = &mut live_only.jobs {
+        jobs.jobs.retain(|job| job.live);
+    }
+    let html = render_with(THREE_PANES, live_only, on_node(None));
+    assert!(!html.contains("clear finished"), "{html}");
+}
+
+/// Clearing finished jobs takes a second tap that names the node and says
+/// running jobs stay.
+#[test]
+fn clearing_finished_jobs_takes_a_second_tap() {
+    let text = kudo_console::confirm::clear_finished_text("pc");
+    assert!(text.contains("pc"), "{text}");
+    assert!(text.contains("finished"), "{text}");
+    assert!(text.contains("running jobs stay"), "{text}");
+    assert_eq!(kudo_console::confirm::CONFIRM_MS, 10_000);
+}
+
 fn rules() -> NodeRulesView {
     NodeRulesView {
         allowed_root: "/srv".into(),

@@ -97,3 +97,30 @@ pub async fn kill_job(node: String, job: String) -> Result<String, ServerFnError
         .await
         .map_err(ServerFnError::new)
 }
+
+/// Forget the finished jobs on `node`; live jobs are left alone.
+#[server]
+pub async fn clear_finished(node: String) -> Result<String, ServerFnError> {
+    crate::server::guarded().await?;
+    crate::server::clear_finished(node)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+/// Archive a context without deleting its history or queued work.
+#[server]
+pub async fn archive_context(context: String) -> Result<String, ServerFnError> {
+    crate::server::guarded().await?;
+    crate::server::archive_context(context)
+        .await
+        .map_err(ServerFnError::new)
+}
+
+/// Restore an archived context to active listings.
+#[server]
+pub async fn unarchive_context(context: String) -> Result<String, ServerFnError> {
+    crate::server::guarded().await?;
+    crate::server::unarchive_context(context)
+        .await
+        .map_err(ServerFnError::new)
+}

@@ -3,9 +3,11 @@
 //!
 //! implements: d7562b1ac2f15d346f0a98561dc3da3351fabcd807f4ce4bbcd614f2f2a73c1f@9ac5369cd207a2da44b4ac1698c0b6725ef7ab4d94798e3411253a0c60d32c29
 
-use kudo_context::{ContextStore, Error, Now};
+use kudo_context::{ContextStore, Error, Now, TraceEvent};
 
-use crate::model::{ConsoleData, ContextCard, ContextDetail, MeasuresView, TraceRow};
+use crate::model::{
+    ArchivedContextCard, ConsoleData, ContextCard, ContextDetail, MeasuresView, TraceRow,
+};
 
 /// Every context, newest first, with its queue counts.
 pub fn contexts(store: &ContextStore, now: Now) -> Result<Vec<ContextCard>, Error> {
@@ -31,6 +33,20 @@ pub fn contexts(store: &ContextStore, now: Now) -> Result<Vec<ContextCard>, Erro
         .collect()
 }
 
+/// Archived contexts, newest first, without their work or trace counts: the
+/// list only needs enough to restore one.
+// implements: 59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53@59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53
+pub fn archived_contexts(store: &ContextStore) -> Result<Vec<ArchivedContextCard>, Error> {
+    Ok(store
+        .archived_contexts()?
+        .into_iter()
+        .map(|card| ArchivedContextCard {
+            id: card.id.0,
+            title: card.title,
+        })
+        .collect())
+}
+
 /// Contexts and the selected one (the newest when none is), never failing as
 /// a whole: what could not be read is said in `error`, and the rest still
 /// shows — so the *where* pane, the way to a different selection, stays.
@@ -38,6 +54,10 @@ pub fn console(store: &ContextStore, selected: Option<String>, now: Now) -> Cons
     let mut data = ConsoleData::default();
     match contexts(store, now) {
         Ok(contexts) => data.contexts = contexts,
+        Err(e) => data.error = Some(e.to_string()),
+    }
+    match archived_contexts(store) {
+        Ok(archived) => data.archived = archived,
         Err(e) => data.error = Some(e.to_string()),
     }
     if let Some(id) = selected.or_else(|| data.contexts.first().map(|c| c.id.clone())) {
@@ -57,6 +77,7 @@ pub fn detail(store: &ContextStore, id: &str) -> Result<ContextDetail, Error> {
     let title = store
         .contexts()?
         .into_iter()
+        .chain(store.archived_contexts()?)
         .find(|c| c.id == ctx)
         .map(|c| c.title)
         .unwrap_or_default();
@@ -268,7 +289,11 @@ pub fn job_contexts(
     store: &ContextStore,
 ) -> Result<std::collections::HashMap<String, String>, Error> {
     let mut asked = std::collections::HashMap::new();
-    for card in store.contexts()? {
+    for card in store
+        .contexts()?
+        .into_iter()
+        .chain(store.archived_contexts()?)
+    {
         let name = format!(
             "{} {}",
             card.title,

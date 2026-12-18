@@ -16,6 +16,12 @@ The selection lives in the URL fragment (`#c=<context>&t=trace`, `#n=<node>&j=<j
 
 The theme follows the system unless you pick one: **◐** cycles system → dark → light → system, remembered in that browser only. A downward drag at the top of a pane scrolls the pane rather than reloading the page.
 
+## Cleanup and archived contexts
+
+**Archive** hides a context from the active list without deleting its history or queued work. Archiving and unarchiving append records to the context store. Archived contexts remain selectable for their head, trace, and measures, and offer **unarchive** when you want them back in the active list.
+
+**Clear finished** on a node asks the node to forget terminal job records. Live jobs are preserved and never signaled. The action requires a second tap and reports how many finished records were removed.
+
 ## Live updates and reconnection
 
 The top bar carries the page's connection state: **live**, **checking**, **reconnecting**, or **offline**, with the age of the last successful read where relevant. The state comes from completed reads, not from a request being in flight.

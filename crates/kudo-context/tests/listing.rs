@@ -86,3 +86,30 @@ fn two_contexts_with_one_title_born_in_one_second_are_two() {
     assert_eq!(store.head_history(&a).unwrap().len(), 1, "no fork");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn archiving_hides_a_context_without_deleting_its_history_or_work() {
+    let (dir, store) = store("archive");
+    let ctx = store
+        .create_context("archived", "# archived\n", T0)
+        .unwrap();
+    store.enqueue(&ctx, "kept while archived", T0 + 1).unwrap();
+    let heads = store.head_history(&ctx).unwrap().len();
+
+    store.archive_context(&ctx, T0 + 2).unwrap();
+    assert!(store.is_archived(&ctx).unwrap());
+    assert!(store.contexts().unwrap().is_empty());
+    let archived = store.archived_contexts().unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].id, ctx);
+    assert_eq!(archived[0].title, "archived");
+    assert_eq!(store.resolve_context(&ctx.0).unwrap(), ctx);
+    assert_eq!(store.head_history(&ctx).unwrap().len(), heads);
+    assert_eq!(store.ready_count(&ctx, T0 + 3).unwrap(), 1);
+
+    store.unarchive_context(&ctx, T0 + 4).unwrap();
+    assert!(!store.is_archived(&ctx).unwrap());
+    assert_eq!(store.contexts().unwrap().len(), 1);
+    assert!(store.archived_contexts().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

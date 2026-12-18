@@ -328,6 +328,60 @@ pub(crate) async fn kill_job(node: String, job: String) -> Result<String, String
     Ok(format!("job {} on {node}: asked to stop", reply.id))
 }
 
+/// Forget a node's terminal jobs, as the console. The node's clear verb
+/// removes only terminal entries and never signals a live job.
+// implements: b4838abb92efdb79d662adacd417a651f19f0c0322e767683653d8584aee4e02@b4838abb92efdb79d662adacd417a651f19f0c0322e767683653d8584aee4e02
+pub(crate) async fn clear_finished(node: String) -> Result<String, String> {
+    let hub = hub().await?;
+    let reply = kudo_shim::jobs::clear(
+        &hub,
+        kudo_shim::route::Target::node(node.clone()),
+        kudo_shim::jobs::DEFAULT_JOB_CONNECTOR,
+        crate::cleanup::clear_request(),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    bump();
+    Ok(crate::cleanup::clear_message(&node, reply.removed))
+}
+
+/// Archive a context without deleting it.
+// implements: 59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53@59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53
+pub(crate) async fn archive_context(context: String) -> Result<String, String> {
+    set_archived(context, true).await
+}
+
+/// Restore an archived context to active listings.
+// implements: 59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53@59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53
+pub(crate) async fn unarchive_context(context: String) -> Result<String, String> {
+    set_archived(context, false).await
+}
+
+async fn set_archived(context: String, archived: bool) -> Result<String, String> {
+    let said = tokio::task::spawn_blocking(move || {
+        let store = store()?;
+        let ctx = store.resolve_context(&context).map_err(|e| e.to_string())?;
+        if archived {
+            store
+                .archive_context(&ctx, now())
+                .map_err(|e| e.to_string())?;
+        } else {
+            store
+                .unarchive_context(&ctx, now())
+                .map_err(|e| e.to_string())?;
+        }
+        let short = ctx.0.get(..12).unwrap_or(&ctx.0);
+        Ok::<_, String>(format!(
+            "{} context {short}",
+            if archived { "archived" } else { "unarchived" }
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    bump();
+    Ok(said)
+}
+
 /// The process's hub, dialled within two seconds and reused until it redials itself.
 async fn hub() -> Result<Arc<kudo_shim::HubClient>, String> {
     let addr = kudo_shim::hub_addr_from_env().ok_or("no hub: set KUDO_HUB_ADDR")?;

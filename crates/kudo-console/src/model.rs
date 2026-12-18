@@ -23,6 +23,13 @@ pub struct ContextCard {
     pub next_due: Option<String>,
 }
 
+/// An archived context, shown apart from the active list so it can be restored.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedContextCard {
+    pub id: String,
+    pub title: String,
+}
+
 /// One trace event, as the trace pane shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceRow {
@@ -79,6 +86,9 @@ pub struct ConsoleData {
     pub intake: Vec<IntakeNoteView>,
     pub nodes: Vec<NodeView>,
     pub contexts: Vec<ContextCard>,
+    /// Contexts hidden from active listings, newest first.
+    #[serde(default)]
+    pub archived: Vec<ArchivedContextCard>,
     pub selected: Option<ContextDetail>,
     /// What went wrong reading the selection, said beside the panes.
     pub error: Option<String>,

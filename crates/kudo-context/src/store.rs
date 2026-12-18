@@ -75,6 +75,7 @@ const TOOL: &str = "kudo::tool";
 const REQUEST: &str = "kudo::request";
 const DOWNGRADED: &str = "kudo::downgraded";
 const DERIVED_FROM: &str = "kudo::derived-from";
+const ARCHIVED: &str = "kudo::archived";
 
 const SUBMITTED: &str = "submitted";
 const RELEASED: &str = "released";
@@ -329,10 +330,21 @@ impl ContextStore {
         Ok(ctx)
     }
 
-    /// Every context in the store, newest first.
+    /// Every active (not archived) context in the store, newest first.
     pub fn contexts(&self) -> Result<Vec<ContextSummary>, Error> {
+        self.contexts_with_archived(false)
+    }
+
+    /// Every archived context in the store, newest first.
+    // implements: 59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53@59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53
+    pub fn archived_contexts(&self) -> Result<Vec<ContextSummary>, Error> {
+        self.contexts_with_archived(true)
+    }
+
+    fn contexts_with_archived(&self, archived: bool) -> Result<Vec<ContextSummary>, Error> {
         let view = self.view()?;
         let mut cards = view.cards();
+        cards.retain(|card| view.is_archived_id(&card.id) == archived);
         cards.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| a.id.cmp(&b.id)));
         cards
             .into_iter()
@@ -351,6 +363,56 @@ impl ContextStore {
                 })
             })
             .collect()
+    }
+
+    /// Archive a context without deleting it. The record is append-only and
+    /// the latest archive/unarchive record wins.
+    // implements: 59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53@59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53
+    pub fn archive_context(&self, ctx: &ContextId, now: Now) -> Result<(), Error> {
+        self.set_archived(ctx, true, now)
+    }
+
+    /// Restore an archived context to active listings by appending a record.
+    // implements: 59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53@59cb963717611b52e04fcf77a182d3fa3b63ea488878ba0018bd7c48e1714d53
+    pub fn unarchive_context(&self, ctx: &ContextId, now: Now) -> Result<(), Error> {
+        self.set_archived(ctx, false, now)
+    }
+
+    /// Whether the context's latest archive record says it is archived.
+    pub fn is_archived(&self, ctx: &ContextId) -> Result<bool, Error> {
+        let view = self.view()?;
+        view.require_context(ctx)?;
+        Ok(view.is_archived_id(&ctx.0))
+    }
+
+    fn set_archived(&self, ctx: &ContextId, archived: bool, now: Now) -> Result<(), Error> {
+        self.sync(true)?;
+        let view = self.view()?;
+        view.require_context(ctx)?;
+        if view.is_archived_id(&ctx.0) == archived {
+            return Ok(());
+        }
+        let seq = (view.of_kind_in("archive", ctx).len() + 1).to_string();
+        let state = if archived { "true" } else { "false" };
+        let content = format!(
+            "<!-- kudo archive {} {} {} -->\narchived: {state}\n",
+            ctx.0,
+            seq,
+            nonce()?
+        );
+        self.put(
+            "text",
+            content.into_bytes(),
+            meta([
+                (KIND, "archive"),
+                (CONTEXT, &ctx.0),
+                (SEQ, &seq),
+                (ARCHIVED, state),
+            ]),
+            None,
+            now,
+        )?;
+        Ok(())
     }
 
     /// Whether this context gives each lease its own worktree.
@@ -1966,6 +2028,7 @@ fn kudo_schema_doc() -> SchemaDoc {
             ("attempt".into(), "int".into()),
             ("seq".into(), "int".into()),
             ("check".into(), "bool".into()),
+            ("archived".into(), "bool".into()),
             ("downgraded".into(), "int".into()),
         ]),
     }
@@ -2176,6 +2239,20 @@ impl View {
         } else {
             Err(Error::UnknownContext(ctx.0.clone()))
         }
+    }
+
+    fn is_archived_id(&self, id: &str) -> bool {
+        let ctx = ContextId(id.to_owned());
+        self.of_kind_in("archive", &ctx)
+            .into_iter()
+            .max_by(|a, b| {
+                (seq_of(a), a.ts.as_str(), a.id.as_str()).cmp(&(
+                    seq_of(b),
+                    b.ts.as_str(),
+                    b.id.as_str(),
+                ))
+            })
+            .is_some_and(|event| field(event, ARCHIVED) == "true")
     }
 
     /// The head versions of a context, oldest first (the card excluded).
@@ -3301,7 +3378,7 @@ mod tests {
         let dir = schema_dir("roundtrip");
         let root = kinora_root(&dir);
         let base = kudo_schema_doc();
-        let upgraded = schema_with(Some("archived"));
+        let upgraded = schema_with(Some("cleanup"));
 
         ensure_schema_doc(&root, base.clone()).unwrap();
         ensure_schema_doc(&root, upgraded.clone()).unwrap();
@@ -3324,7 +3401,7 @@ mod tests {
         let mut older = kudo_schema_doc();
         older.keys.remove("downgraded");
         let base = kudo_schema_doc();
-        let upgraded = schema_with(Some("archived"));
+        let upgraded = schema_with(Some("cleanup"));
         let older_hash = Hash::of_content(older.clone().to_styx().unwrap().as_bytes())
             .as_hex()
             .to_owned();

@@ -6,6 +6,8 @@
 pub mod api;
 pub mod app;
 pub mod badge;
+#[cfg(feature = "server")]
+pub mod cleanup;
 pub mod confirm;
 pub mod connection;
 #[cfg(feature = "server")]
