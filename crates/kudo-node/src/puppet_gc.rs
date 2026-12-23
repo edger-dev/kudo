@@ -293,6 +293,8 @@ pub struct GcEntry {
     pub controller: Option<String>,
     pub spawned_at: u64,
     pub missing_since: Option<u64>,
+    #[serde(default)]
+    pub pooled: bool,
 }
 
 /// Read-only view of puppet GC state.
@@ -300,6 +302,7 @@ pub struct GcEntry {
 pub struct GcStatusReply {
     pub grace_secs: u64,
     pub unpaired_grace_secs: u64,
+    pub pool_idle_grace_secs: u64,
     pub tracked: Vec<GcEntry>,
 }
 
@@ -362,6 +365,25 @@ impl PuppetGc {
         controller_file: PathBuf,
         now: u64,
     ) -> Result<(), String> {
+        self.register_kind_at(job_id, controller_file, now, false)
+    }
+
+    pub fn register_pooled_at(
+        &self,
+        job_id: String,
+        controller_file: PathBuf,
+        now: u64,
+    ) -> Result<(), String> {
+        self.register_kind_at(job_id, controller_file, now, true)
+    }
+
+    fn register_kind_at(
+        &self,
+        job_id: String,
+        controller_file: PathBuf,
+        now: u64,
+        pooled: bool,
+    ) -> Result<(), String> {
         let mut guard = self
             .entries
             .lock()
@@ -372,22 +394,22 @@ impl PuppetGc {
             controller: None,
             spawned_at: now,
             missing_since: None,
+            pooled,
         });
         save_state_atomic(&self.state_dir, &guard)
-    }
-
-    pub fn register_pooled_at(
-        &self,
-        job_id: String,
-        controller_file: PathBuf,
-        now: u64,
-    ) -> Result<(), String> {
-        self.register_at(job_id, controller_file, now)
     }
 
     /// Record a newly spawned puppet job at the current wall-clock time.
     pub fn register(&self, job_id: String, controller_file: PathBuf) -> Result<(), String> {
         self.register_at(job_id, controller_file, unix_now())
+    }
+
+    pub fn register_pooled(
+        &self,
+        job_id: String,
+        controller_file: PathBuf,
+    ) -> Result<(), String> {
+        self.register_pooled_at(job_id, controller_file, unix_now())
     }
 
     /// Snapshot of currently tracked GC entries.
@@ -403,6 +425,7 @@ impl PuppetGc {
         GcStatusReply {
             grace_secs: self.config.grace_secs,
             unpaired_grace_secs: self.config.unpaired_grace_secs,
+            pool_idle_grace_secs: self.config.pool_idle_grace_secs,
             tracked: self.tracked(),
         }
     }
@@ -462,9 +485,14 @@ impl PuppetGc {
 
             match entry.controller.clone() {
                 None => {
-                    if self.config.unpaired_grace_secs > 0 {
+                    let grace = if entry.pooled {
+                        self.config.pool_idle_grace_secs
+                    } else {
+                        self.config.unpaired_grace_secs
+                    };
+                    if grace > 0 {
                         let elapsed = now.saturating_sub(entry.spawned_at);
-                        if elapsed >= self.config.unpaired_grace_secs {
+                        if elapsed >= grace {
                             match registry.kill(&JobId(entry.job_id.clone()), &Caller::Console) {
                                 Ok(()) => {
                                     eprintln!(

@@ -37,6 +37,8 @@ pub struct StartChoiceRequest {
     pub caller_cwd: String,
     #[serde(default)]
     pub worktree: bool,
+    #[serde(default)]
+    pub pooled: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -72,6 +74,8 @@ pub struct GcEntry {
     pub controller: Option<String>,
     pub spawned_at: u64,
     pub missing_since: Option<u64>,
+    #[serde(default)]
+    pub pooled: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -259,6 +263,7 @@ pub async fn start_node_recipe(
                 cwd,
                 caller_cwd,
                 worktree,
+                pooled: false,
             },
         )
         .await?;

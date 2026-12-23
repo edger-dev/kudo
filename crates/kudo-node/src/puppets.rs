@@ -66,6 +66,8 @@ pub struct StartChoiceRequest {
     pub caller_cwd: String,
     #[serde(default)]
     pub worktree: bool,
+    #[serde(default)]
+    pub pooled: bool,
 }
 
 /// Wire reply for `puppets-0` `start`.
@@ -624,8 +626,15 @@ impl PuppetsConnector {
         );
         if is_denied {
             let _ = std::fs::remove_file(&controller_file);
-        } else if let Err(e) = self.gc.register(id.0.clone(), controller_file) {
-            eprintln!("puppet-gc: failed to record job {}: {e}", id.0);
+        } else {
+            let registered = if req.pooled {
+                self.gc.register_pooled(id.0.clone(), controller_file)
+            } else {
+                self.gc.register(id.0.clone(), controller_file)
+            };
+            if let Err(e) = registered {
+                eprintln!("puppet-gc: failed to record job {}: {e}", id.0);
+            }
         }
         let (worktree, branch) = match created {
             Some(wt) => {
@@ -1013,6 +1022,7 @@ recipes (
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
                 worktree: false,
+                pooled: false,
             })
             .unwrap();
         let tail = registry
@@ -1027,6 +1037,7 @@ recipes (
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
                 worktree: false,
+                pooled: false,
             })
             .unwrap();
         let tail = registry
@@ -1041,6 +1052,7 @@ recipes (
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
                 worktree: false,
+                pooled: false,
             })
             .unwrap();
         let tail = registry
@@ -1099,6 +1111,7 @@ recipes (
                 cwd: Some(link_repo.display().to_string()),
                 caller_cwd: String::new(),
                 worktree: false,
+                pooled: false,
             })
             .unwrap_err();
         assert!(
@@ -1130,6 +1143,7 @@ recipes (
                 cwd: Some(link_repo.display().to_string()),
                 caller_cwd: String::new(),
                 worktree: false,
+                pooled: false,
             })
             .unwrap();
         let tail = registry
@@ -1217,6 +1231,7 @@ recipes (
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
                 worktree: false,
+                pooled: false,
             })
             .unwrap_err();
         assert!(err.contains("declared in both"), "{err}");
@@ -1291,6 +1306,7 @@ recipes (
                 cwd: Some(repo.display().to_string()),
                 caller_cwd: "/tmp".into(),
                 worktree: true,
+                pooled: false,
             })
             .unwrap();
         let wt_path = PathBuf::from(started.worktree.as_deref().unwrap());
@@ -1350,6 +1366,7 @@ recipes (
                 cwd: Some("/tmp".into()),
                 caller_cwd: "/tmp".into(),
                 worktree: false,
+                pooled: false,
             })
             .unwrap();
 

@@ -71,6 +71,7 @@ pub struct Peer {
     pub node: Option<String>,
     pub worktree: Option<String>,
     pub branch: Option<String>,
+    pub owner: Option<String>,
 }
 
 /// The state one session keeps while in puppet mode.
@@ -127,14 +128,15 @@ impl State {
                 (code.or(fallback), seq.unwrap_or(0))
             }
         };
-        let (job, node, worktree, branch) = match existing {
+        let (job, node, worktree, branch, owner) = match existing {
             Some(index) => (
                 self.peers[index].job.clone(),
                 self.peers[index].node.clone(),
                 self.peers[index].worktree.clone(),
                 self.peers[index].branch.clone(),
+                self.peers[index].owner.clone(),
             ),
-            None => (None, None, None, None),
+            None => (None, None, None, None, None),
         };
         let peer = Peer {
             id: id.to_owned(),
@@ -144,6 +146,7 @@ impl State {
             node,
             worktree,
             branch,
+            owner,
         };
         if let Some(index) = existing {
             self.peers[index] = peer;
@@ -186,6 +189,12 @@ impl State {
 
     /// Remove one target and re-mirror the last remaining one, or clear the
     /// mirrored fields when none remain.
+    pub fn set_peer_owner(&mut self, id: &str, owner: Option<String>) {
+        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.id == id) {
+            peer.owner = owner;
+        }
+    }
+
     pub fn remove_peer(&mut self, id: &str) -> Option<Peer> {
         let index = self.peers.iter().position(|peer| peer.id == id)?;
         let removed = self.peers.remove(index);
@@ -273,6 +282,7 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
                 let node = fields.next();
                 let worktree = fields.next();
                 let branch = fields.next();
+                let owner = fields.next();
                 if !id.is_empty() && fields.next().is_none() {
                     state.peers.push(Peer {
                         id: id.to_owned(),
@@ -282,6 +292,7 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
                         node: node.filter(|s| !s.is_empty()).map(str::to_owned),
                         worktree: worktree.filter(|s| !s.is_empty()).map(str::to_owned),
                         branch: branch.filter(|s| !s.is_empty()).map(str::to_owned),
+                        owner: owner.filter(|s| !s.is_empty()).map(str::to_owned),
                     });
                 }
             }
@@ -303,6 +314,7 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
             node: None,
             worktree: None,
             branch: None,
+            owner: None,
         });
     }
     Some(state)
@@ -338,34 +350,17 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
         one_line(state.nonce.as_deref().unwrap_or(""))
     );
     for peer in &state.peers {
-        if peer.worktree.is_some() || peer.branch.is_some() {
-            text.push_str(&format!(
-                "peer={}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                one_line(&peer.id),
-                one_line(peer.code.as_deref().unwrap_or("")),
-                peer.seq,
-                one_line(peer.job.as_deref().unwrap_or("")),
-                one_line(peer.node.as_deref().unwrap_or("")),
-                one_line(peer.worktree.as_deref().unwrap_or("")),
-                one_line(peer.branch.as_deref().unwrap_or(""))
-            ));
-        } else if peer.job.is_some() || peer.node.is_some() {
-            text.push_str(&format!(
-                "peer={}\t{}\t{}\t{}\t{}\n",
-                one_line(&peer.id),
-                one_line(peer.code.as_deref().unwrap_or("")),
-                peer.seq,
-                one_line(peer.job.as_deref().unwrap_or("")),
-                one_line(peer.node.as_deref().unwrap_or(""))
-            ));
-        } else {
-            text.push_str(&format!(
-                "peer={}\t{}\t{}\n",
-                one_line(&peer.id),
-                one_line(peer.code.as_deref().unwrap_or("")),
-                peer.seq
-            ));
-        }
+        text.push_str(&format!(
+            "peer={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            one_line(&peer.id),
+            one_line(peer.code.as_deref().unwrap_or("")),
+            peer.seq,
+            one_line(peer.job.as_deref().unwrap_or("")),
+            one_line(peer.node.as_deref().unwrap_or("")),
+            one_line(peer.worktree.as_deref().unwrap_or("")),
+            one_line(peer.branch.as_deref().unwrap_or("")),
+            one_line(peer.owner.as_deref().unwrap_or(""))
+        ));
     }
     let tmp = dir.join(format!(
         ".{}.{}.tmp",

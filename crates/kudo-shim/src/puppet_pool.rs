@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     pub node: String,
     pub variant: String,
@@ -25,6 +25,8 @@ pub struct PoolEntry {
     pub config: String,
     pub owner: String,
     pub created_at: u64,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
 }
 
 #[derive(Debug)]
@@ -33,14 +35,299 @@ pub struct Claimed {
     pub record: PathBuf,
 }
 
+pub const MAX_IDLE_SECS: u64 = 20 * 60 * 60;
+
 pub fn claim_idle(
-    _pool: &Path,
-    _key: &PoolKey,
-    _shim: &str,
-    _config: &str,
-    _now: u64,
+    pool: &Path,
+    key: &PoolKey,
+    shim: &str,
+    config: &str,
+    now: u64,
 ) -> Result<Option<Claimed>, String> {
+    let entries = match std::fs::read_dir(pool) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot read {}: {error}", pool.display())),
+    };
+    for item in entries {
+        let path = item
+            .map_err(|error| format!("cannot read {}: {error}", pool.display()))?
+            .path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let entry: PoolEntry = serde_json::from_slice(
+            &std::fs::read(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
+        )
+        .map_err(|error| format!("invalid pool record {}: {error}", path.display()))?;
+        if &entry.key != key
+            || entry.shim != shim
+            || entry.config != config
+            || now.saturating_sub(entry.created_at) >= MAX_IDLE_SECS
+        {
+            continue;
+        }
+        let claimed = path.with_extension(format!(
+            "{}.claimed",
+            kudo_agent::new_lease_id().map_err(|error| error.to_string())?
+        ));
+        match std::fs::rename(&path, &claimed) {
+            Ok(()) => {
+                return Ok(Some(Claimed {
+                    entry,
+                    record: claimed,
+                }));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot claim {}: {error}", path.display())),
+        }
+    }
     Ok(None)
+}
+
+pub fn publish_idle(pool: &Path, entry: &PoolEntry) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(pool).map_err(|error| error.to_string())?;
+    let id = kudo_agent::new_lease_id().map_err(|error| error.to_string())?;
+    let path = pool.join(format!("{id}.json"));
+    let tmp = pool.join(format!(".{id}.tmp"));
+    let text = serde_json::to_vec(entry).map_err(|error| error.to_string())?;
+    std::fs::write(&tmp, text).map_err(|error| error.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
+pub fn discard(claimed: &Claimed) {
+    let _ = std::fs::remove_file(&claimed.record);
+}
+
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("KUDO_PUPPET_POOL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::env::var("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|_| std::env::temp_dir())
+                        .join(".local/state")
+                })
+                .join("kudo/puppet-pool")
+        })
+}
+
+pub fn current_shim() -> String {
+    std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("kudo-shim"))
+                .find(|path| path.is_file())
+        })
+        .and_then(|path| std::fs::canonicalize(&path).ok())
+        .or_else(|| std::env::current_exe().ok())
+        .map(|path| path.display().to_string())
+        .unwrap_or_default()
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn request_for(key: &PoolKey, pool: &Path, timeout: std::time::Duration) -> crate::puppet_spawn::SpawnRequest {
+    crate::puppet_spawn::SpawnRequest {
+        node: key.node.clone(),
+        variant: key.variant.clone(),
+        cwd: key.cwd.clone(),
+        worktree: key.worktree,
+        timeout,
+        owner: Some(pool.display().to_string()),
+        pooled: true,
+    }
+}
+
+async fn expected_config(
+    hub: &crate::HubClient,
+    key: &PoolKey,
+) -> Result<String, crate::ShimError> {
+    let recipes = crate::puppets::list_best_effort(
+        hub,
+        crate::Target::node(&key.node),
+        crate::puppets::DEFAULT_PUPPETS_CONNECTOR,
+    )
+    .await?;
+    recipes
+        .recipes
+        .iter()
+        .find(|recipe| recipe.name == "puppet")
+        .and_then(|recipe| recipe.variants.get(&key.variant))
+        .map(|argv| argv.join(" "))
+        .ok_or_else(|| crate::ShimError::Hub("unknown puppet variant".into()))
+}
+
+pub async fn claim(
+    hub: &crate::HubClient,
+    parent: &Path,
+    pool: &Path,
+    key: &PoolKey,
+    timeout: std::time::Duration,
+) -> Result<crate::puppet_spawn::Spawned, crate::ShimError> {
+    std::fs::create_dir_all(pool)
+        .map_err(|error| crate::ShimError::Hub(format!("cannot create pool: {error}")))?;
+    let request = request_for(key, pool, timeout);
+    let config = expected_config(hub, key).await?;
+    if let Some(claimed) = claim_idle(pool, key, &current_shim(), &config, now())
+        .map_err(crate::ShimError::Hub)?
+    {
+        let live = hub
+            .sessions()
+            .await?
+            .into_iter()
+            .any(|session| session.id == claimed.entry.target);
+        if live {
+            let started = crate::jobs::Started {
+                id: claimed.entry.job.clone(),
+                waiting: false,
+                status: moco_job::JobStatus::Running,
+                worktree: claimed.entry.worktree_path.clone(),
+                branch: claimed.entry.branch.clone(),
+            };
+            let ready = kudo_agent::puppet_ready::ReadyRecord {
+                session: claimed.entry.target.clone(),
+                code: claimed.entry.code.clone(),
+                shim: claimed.entry.shim.clone(),
+                config: claimed.entry.config.clone(),
+                entered_at: claimed.entry.created_at,
+            };
+            match crate::puppet_spawn::pair_existing(
+                hub,
+                parent,
+                &request,
+                &started,
+                ready,
+                claimed.entry.target.clone(),
+            )
+            .await
+            {
+                Ok(spawned) => {
+                    discard(&claimed);
+                    return Ok(spawned);
+                }
+                Err(error) => {
+                    crate::puppet_spawn::kill_with_owner(
+                        hub,
+                        &key.node,
+                        &claimed.entry.job,
+                        Some(&claimed.entry.owner),
+                    )
+                    .await?;
+                    discard(&claimed);
+                    return Err(error);
+                }
+            }
+        }
+        crate::puppet_spawn::kill_with_owner(
+            hub,
+            &key.node,
+            &claimed.entry.job,
+            Some(&claimed.entry.owner),
+        )
+        .await?;
+        discard(&claimed);
+    }
+    crate::puppet_spawn::spawn(hub, parent, request).await
+}
+
+struct FillGuard {
+    path: PathBuf,
+}
+
+impl Drop for FillGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn fill_guard(pool: &Path, key: &PoolKey) -> Result<FillGuard, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hash);
+    current_shim().hash(&mut hash);
+    let path = pool.join(format!(".{:016x}.fill", hash.finish()));
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| error.to_string())?;
+    Ok(FillGuard { path })
+}
+
+fn has_idle(pool: &Path, key: &PoolKey, shim: &str, config: &str) -> bool {
+    std::fs::read_dir(pool).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|item| {
+            let path = item.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                return false;
+            }
+            std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<PoolEntry>(&bytes).ok())
+                .is_some_and(|entry| {
+                    &entry.key == key && entry.shim == shim && entry.config == config
+                })
+        })
+    })
+}
+
+pub async fn fill(
+    hub: &crate::HubClient,
+    pool: &Path,
+    key: &PoolKey,
+    timeout: std::time::Duration,
+) -> Result<bool, crate::ShimError> {
+    std::fs::create_dir_all(pool)
+        .map_err(|error| crate::ShimError::Hub(error.to_string()))?;
+    let _guard = match fill_guard(pool, key) {
+        Ok(guard) => guard,
+        Err(_) => return Ok(false),
+    };
+    let config = expected_config(hub, key).await?;
+    if has_idle(pool, key, &current_shim(), &config) {
+        return Ok(false);
+    }
+    let request = request_for(key, pool, timeout);
+    let started = crate::puppet_spawn::start(hub, &request).await?;
+    match crate::puppet_spawn::wait_ready(hub, &request, &started).await {
+        Ok((ready, target)) => {
+            let entry = PoolEntry {
+                key: key.clone(),
+                job: started.id,
+                target,
+                code: ready.code,
+                shim: ready.shim,
+                config: ready.config,
+                owner: pool.display().to_string(),
+                created_at: now(),
+                worktree_path: started.worktree,
+                branch: started.branch,
+            };
+            publish_idle(pool, &entry).map_err(crate::ShimError::Hub)?;
+            Ok(true)
+        }
+        Err(error) => {
+            crate::puppet_spawn::kill_with_owner(
+                hub,
+                &key.node,
+                &started.id,
+                request.owner.as_deref(),
+            )
+            .await?;
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -64,6 +351,8 @@ mod tests {
             config: "launcher-v1".into(),
             owner: pool.display().to_string(),
             created_at: 100,
+            worktree_path: None,
+            branch: None,
         };
         let text = serde_json::to_vec(&entry).unwrap();
         std::fs::write(pool.join(format!("{target}.json")), text).unwrap();

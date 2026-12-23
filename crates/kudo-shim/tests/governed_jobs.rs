@@ -557,6 +557,7 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
             cwd: Some("/tmp".into()),
             caller_cwd: "/tmp".into(),
             worktree: false,
+            pooled: false,
         },
     )
     .await
@@ -574,6 +575,7 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
             cwd: Some("/etc".into()),
             caller_cwd: "/tmp".into(),
             worktree: false,
+            pooled: false,
         },
     )
     .await
@@ -592,6 +594,7 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
             cwd: Some("/tmp".into()),
             caller_cwd: "/tmp".into(),
             worktree: false,
+            pooled: false,
         },
     )
     .await
@@ -612,6 +615,7 @@ async fn choice_recipes_list_validate_and_pass_the_rule_gate_over_the_hub() {
             cwd: Some("/tmp".into()),
             caller_cwd: "/tmp".into(),
             worktree: false,
+            pooled: false,
         },
     )
     .await

@@ -117,6 +117,13 @@ pub struct PuppetSpawnArgs {
     pub timeout_s: Option<u64>,
 }
 
+/// Release a claimed pool job through its recorded fixed owner.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct PoolReleaseArgs {
+    /// The claimed target's exact session id.
+    pub target: String,
+}
+
 /// Restart a declared job.
 #[derive(Deserialize, schemars::JsonSchema, Debug)]
 pub struct RestartArgs {
@@ -980,6 +987,8 @@ impl ShimServer {
             cwd: args.cwd,
             worktree: args.worktree,
             timeout: std::time::Duration::from_secs(args.timeout_s.unwrap_or(90).max(1)),
+            owner: None,
+            pooled: false,
         };
         let result = crate::puppet_spawn::spawn(
             &hub,
@@ -991,6 +1000,101 @@ impl ShimServer {
             serde_json::to_string(&spawned)
                 .map_err(|error| crate::ShimError::Hub(error.to_string()))
         });
+        reply(result)
+    }
+
+    #[tool(
+        name = "puppet_claim",
+        description = "Atomically claim a fresh single-use warm puppet on the local node, or fall back to puppet_spawn. Returns after authenticated PUPPET OK and starts one replacement in the background. Pool storage is local to the node."
+    )]
+    async fn puppet_claim(
+        &self,
+        Parameters(args): Parameters<PuppetSpawnArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let key = crate::puppet_pool::PoolKey {
+            node: args.node,
+            variant: args.variant,
+            cwd: args.cwd,
+            worktree: args.worktree,
+        };
+        let timeout = std::time::Duration::from_secs(args.timeout_s.unwrap_or(90).max(1));
+        let parent = crate::session::mailbox_parent(self.context.as_ref());
+        let pool = crate::puppet_pool::default_dir();
+        let result = if key.node == kudo_agent::env::node_name() {
+            crate::puppet_pool::claim(&hub, &parent, &pool, &key, timeout).await
+        } else {
+            crate::puppet_spawn::spawn(
+                &hub,
+                &parent,
+                crate::puppet_spawn::SpawnRequest {
+                    node: key.node.clone(),
+                    variant: key.variant.clone(),
+                    cwd: key.cwd.clone(),
+                    worktree: key.worktree,
+                    timeout,
+                    owner: None,
+                    pooled: false,
+                },
+            )
+            .await
+        };
+        if result.is_ok() {
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::puppet_pool::fill(&hub, &pool, &key, timeout).await {
+                    eprintln!("puppet pool replacement: {error}");
+                }
+            });
+        }
+        reply(result.and_then(|claimed| {
+            serde_json::to_string(&claimed)
+                .map_err(|error| crate::ShimError::Hub(error.to_string()))
+        }))
+    }
+
+    #[tool(
+        name = "puppet_pool_release",
+        description = "Kill a claimed pool puppet's recorded job using its fixed pool owner. The release skill handles QUIT and peer-state release; this tool supplies the cwd-independent kill."
+    )]
+    async fn puppet_pool_release(
+        &self,
+        Parameters(args): Parameters<PoolReleaseArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let parent = crate::session::mailbox_parent(self.context.as_ref());
+        let result = async {
+            let driver = hub
+                .session_info()
+                .ok_or_else(|| crate::ShimError::Hub("no registered driver session".into()))?;
+            let state = crate::puppet::load(&parent, &driver.id)
+                .ok_or_else(|| crate::ShimError::Hub("puppet drive is off".into()))?;
+            let peer = state
+                .peers
+                .iter()
+                .find(|peer| peer.id == args.target)
+                .ok_or_else(|| crate::ShimError::Hub("target is not recorded".into()))?;
+            let owner = peer.owner.as_deref().ok_or_else(|| {
+                crate::ShimError::Hub("target is not pool-owned; use job_kill".into())
+            })?;
+            let job = peer
+                .job
+                .as_deref()
+                .ok_or_else(|| crate::ShimError::Hub("target has no recorded job".into()))?;
+            let node = peer
+                .node
+                .as_deref()
+                .ok_or_else(|| crate::ShimError::Hub("target has no recorded node".into()))?;
+            crate::puppet_spawn::kill_with_owner(&hub, node, job, Some(owner)).await?;
+            Ok(format!("killed pool job {job}"))
+        }
+        .await;
         reply(result)
     }
 

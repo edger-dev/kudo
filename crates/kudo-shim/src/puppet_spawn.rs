@@ -13,6 +13,7 @@ use crate::jobs::{self, DEFAULT_JOB_CONNECTOR};
 use crate::puppet::Role;
 use crate::puppets::{self, DEFAULT_PUPPETS_CONNECTOR, StartChoiceRequest};
 use crate::route::Target;
+use kudo_agent::puppet_ready::ReadyRecord;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnRequest {
@@ -21,6 +22,8 @@ pub struct SpawnRequest {
     pub cwd: String,
     pub worktree: bool,
     pub timeout: Duration,
+    pub owner: Option<String>,
+    pub pooled: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -32,6 +35,8 @@ pub struct Spawned {
     pub worktree: Option<String>,
     pub branch: Option<String>,
     pub ready_ms: u64,
+    pub pooled: bool,
+    pub owner: Option<String>,
 }
 
 fn error(text: impl Into<String>) -> ShimError {
@@ -54,29 +59,22 @@ fn resolve_target(sessions: &[hub_protocol::SessionInfo], raw: &str) -> Option<S
     }
 }
 
-async fn kill_owned(hub: &HubClient, node: &str, job: &str, caller: moco_job::wire::WireCaller) {
-    let _ = jobs::kill(
-        hub,
-        Target::node(node),
-        DEFAULT_JOB_CONNECTOR,
-        moco_job::wire::KillRequest {
-            id: job.to_owned(),
-            caller,
-        },
-    )
-    .await;
+fn caller_for(owner: Option<&str>) -> Result<moco_job::wire::WireCaller, ShimError> {
+    match owner {
+        Some(cwd) => Ok(moco_job::wire::WireCaller::Session {
+            cwd: cwd.to_owned(),
+        }),
+        None => Ok(jobs::session_caller()),
+    }
 }
 
-pub async fn spawn(
+pub async fn start(
     hub: &HubClient,
-    parent: &Path,
-    request: SpawnRequest,
-) -> Result<Spawned, ShimError> {
-    let started_at = Instant::now();
-    let driver = hub
-        .session_info()
-        .ok_or_else(|| error("puppet spawn needs a registered driver session"))?
-        .clone();
+    request: &SpawnRequest,
+) -> Result<jobs::Started, ShimError> {
+    if hub.session_info().is_none() {
+        return Err(error("puppet spawn needs a registered driver session"));
+    }
     let target_node = Target::node(&request.node);
     let choices = puppets::list_best_effort(hub, target_node.clone(), DEFAULT_PUPPETS_CONNECTOR)
         .await?;
@@ -108,10 +106,12 @@ pub async fn spawn(
         )));
     }
 
-    let caller = jobs::session_caller();
-    let caller_cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
+    let caller_cwd = match &request.owner {
+        Some(owner) => owner.clone(),
+        None => std::env::current_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+    };
     let reply = puppets::start(
         hub,
         target_node.clone(),
@@ -122,16 +122,22 @@ pub async fn spawn(
             cwd: Some(request.cwd.clone()),
             caller_cwd,
             worktree: request.worktree,
+            pooled: request.pooled,
         },
     )
     .await?;
     let started = jobs::probe_started(
         hub,
-        target_node.clone(),
+        target_node,
         DEFAULT_JOB_CONNECTOR,
         reply.id.clone(),
     )
     .await?;
+    let mut started = jobs::Started {
+        worktree: reply.worktree,
+        branch: reply.branch,
+        ..started
+    };
     if started.waiting {
         return Err(error(format!(
             "pending approval: job {} needs approval in the console",
@@ -145,29 +151,132 @@ pub async fn spawn(
             started.id
         )));
     }
+    started.status = moco_job::JobStatus::Running;
+    Ok(started)
+}
 
-    let previous = crate::puppet::load(parent, &driver.id);
+pub async fn kill_with_owner(
+    hub: &HubClient,
+    node: &str,
+    job: &str,
+    owner: Option<&str>,
+) -> Result<(), ShimError> {
+    jobs::kill(
+        hub,
+        Target::node(node),
+        DEFAULT_JOB_CONNECTOR,
+        moco_job::wire::KillRequest {
+            id: job.to_owned(),
+            caller: caller_for(owner)?,
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+pub async fn wait_ready(
+    hub: &HubClient,
+    request: &SpawnRequest,
+    started: &jobs::Started,
+) -> Result<(ReadyRecord, String), ShimError> {
+    let deadline = Instant::now() + request.timeout;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(error(format!(
+                "timeout: puppet job {} was not ready within {}s",
+                started.id,
+                request.timeout.as_secs()
+            )));
+        }
+        let ready = puppets::ready(
+            hub,
+            Target::node(&request.node),
+            DEFAULT_PUPPETS_CONNECTOR,
+            started.id.clone(),
+        )
+        .await?
+        .ready;
+        if let Some(ready) = ready {
+            let sessions = hub.sessions().await?;
+            if let Some(target) = resolve_target(&sessions, &ready.session) {
+                return Ok((ready, target));
+            }
+        }
+        let status = jobs::tail(
+            hub,
+            Target::node(&request.node),
+            DEFAULT_JOB_CONNECTOR,
+            moco_job::wire::TailRequest {
+                id: started.id.clone(),
+                offset: u64::MAX,
+            },
+        )
+        .await?
+        .status;
+        if status.is_terminal() {
+            return Err(error(format!(
+                "spawn exited before readiness: {}",
+                jobs::status_word(&status)
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+pub async fn spawn(
+    hub: &HubClient,
+    parent: &Path,
+    request: SpawnRequest,
+) -> Result<Spawned, ShimError> {
+    let started_at = Instant::now();
+    let driver = hub
+        .session_info()
+        .ok_or_else(|| error("puppet spawn needs a registered driver session"))?
+        .id
+        .clone();
+    let started = start(hub, &request).await?;
     match pair(
         hub,
         parent,
-        &driver.id,
+        &driver,
         &request,
         &started,
         started_at,
+        None,
     )
     .await
     {
         Ok(spawned) => Ok(spawned),
         Err(failure) => {
-            if let Some(state) = previous {
-                let _ = crate::puppet::save(parent, &driver.id, &state);
-            } else {
-                crate::puppet::disable(parent, &driver.id);
-            }
-            kill_owned(hub, &request.node, &started.id, caller).await;
+            kill_with_owner(hub, &request.node, &started.id, request.owner.as_deref()).await?;
             Err(failure)
         }
     }
+}
+
+pub async fn pair_existing(
+    hub: &HubClient,
+    parent: &Path,
+    request: &SpawnRequest,
+    started: &jobs::Started,
+    ready: ReadyRecord,
+    target: String,
+) -> Result<Spawned, ShimError> {
+    let driver = hub
+        .session_info()
+        .ok_or_else(|| error("puppet claim needs a registered driver session"))?
+        .id
+        .clone();
+    pair(
+        hub,
+        parent,
+        &driver,
+        request,
+        started,
+        Instant::now(),
+        Some((ready, target)),
+    )
+    .await
 }
 
 async fn pair(
@@ -177,6 +286,37 @@ async fn pair(
     request: &SpawnRequest,
     started: &jobs::Started,
     started_at: Instant,
+    preloaded: Option<(ReadyRecord, String)>,
+) -> Result<Spawned, ShimError> {
+    let previous = crate::puppet::load(parent, driver);
+    let result = pair_inner(
+        hub,
+        parent,
+        driver,
+        request,
+        started,
+        started_at,
+        preloaded,
+    )
+    .await;
+    if result.is_err() {
+        if let Some(state) = previous {
+            let _ = crate::puppet::save(parent, driver, &state);
+        } else {
+            crate::puppet::disable(parent, driver);
+        }
+    }
+    result
+}
+
+async fn pair_inner(
+    hub: &HubClient,
+    parent: &Path,
+    driver: &str,
+    request: &SpawnRequest,
+    started: &jobs::Started,
+    started_at: Instant,
+    preloaded: Option<(ReadyRecord, String)>,
 ) -> Result<Spawned, ShimError> {
     let mut state = match crate::puppet::load(parent, driver) {
         Some(state) if state.role == Some(Role::Drive) => state,
@@ -191,48 +331,57 @@ async fn pair(
         .ok_or_else(|| error("cannot create a pairing nonce"))?;
     let _pairing = crate::puppet::pair_mailbox(parent, driver)
         .map_err(|e| error(format!("another puppet pairing is already active: {e}")))?;
+    let (ready, target) = match preloaded {
+        Some(ready) => ready,
+        None => wait_ready(hub, request, started).await?,
+    };
+    let short: String = target.chars().take(8).collect();
+    let hello_id = format!("puppet-hello-{nonce}-{short}-1");
+    state.record_peer(&target, Some(ready.code.clone()), Some(0));
+    state.set_peer_spawn(&target, Some(started.id.clone()), Some(request.node.clone()));
+    state.set_peer_worktree(&target, started.worktree.clone(), started.branch.clone());
+    state.set_peer_owner(&target, request.owner.clone());
+    crate::puppet::save(parent, driver, &state)
+        .map_err(|e| error(format!("cannot record puppet target: {e}")))?;
+    hub.send_session(
+        target.clone(),
+        hello_id.clone(),
+        format!("PUPPET HELLO {} FROM {driver}", ready.code),
+    )
+    .await?;
     let deadline = Instant::now() + request.timeout;
-    let mut hello: Option<(String, String)> = None;
-    let mut spawned: Option<Spawned> = None;
     loop {
         if Instant::now() >= deadline {
             return Err(error(format!(
-                "timeout: puppet job {} was not paired within {}s",
+                "timeout: puppet job {} did not acknowledge pairing within {}s",
                 started.id,
                 request.timeout.as_secs()
             )));
         }
-        let ready = puppets::ready(
-            hub,
-            Target::node(&request.node),
-            DEFAULT_PUPPETS_CONNECTOR,
-            started.id.clone(),
-        )
-        .await?
-        .ready;
-        if hello.is_none() && let Some(ready) = ready {
-            let sessions = hub.sessions().await?;
-            let target = resolve_target(&sessions, &ready.session)
-                .ok_or_else(|| error(format!("no unique live session for {}", ready.session)))?;
-            let short: String = target.chars().take(8).collect();
-            let hello_id = format!("puppet-hello-{nonce}-{short}-1");
-            state.record_peer(&target, Some(ready.code.clone()), Some(0));
-            state.set_peer_spawn(&target, Some(started.id.clone()), Some(request.node.clone()));
-            state.set_peer_worktree(
-                &target,
-                started.worktree.clone(),
-                started.branch.clone(),
-            );
-            crate::puppet::save(parent, driver, &state)
-                .map_err(|e| error(format!("cannot record puppet target: {e}")))?;
-            hub.send_session(
-                target.clone(),
-                hello_id.clone(),
-                format!("PUPPET HELLO {} FROM {driver}", ready.code),
-            )
-            .await?;
-            hello = Some((target.clone(), hello_id));
-            spawned = Some(Spawned {
+        let messages = hub.take_session_messages()?;
+        let mut handled = false;
+        let mut denied = false;
+        let mut rest = Vec::new();
+        for message in messages {
+            if message.from.id == target
+                && message.id == format!("puppet-ok-{hello_id}")
+                && message.body == "PUPPET OK"
+            {
+                handled = true;
+            } else if message.from.id == target
+                && message.id == format!("puppet-denied-{hello_id}")
+            {
+                denied = true;
+            } else {
+                rest.push(message);
+            }
+        }
+        hub.put_session_messages(&rest)?;
+        if denied {
+            return Err(error("the target denied the puppet code"));
+        }
+        if handled {
+            return Ok(Spawned {
                 target,
                 code: ready.code,
                 job: started.id.clone(),
@@ -240,37 +389,9 @@ async fn pair(
                 worktree: started.worktree.clone(),
                 branch: started.branch.clone(),
                 ready_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                pooled: request.pooled,
+                owner: request.owner.clone(),
             });
-        }
-        if let Some((target, hello_id)) = &hello {
-            let messages = hub.take_session_messages()?;
-            let mut handled = false;
-            let mut denied = false;
-            let mut rest = Vec::new();
-            for message in messages {
-                if message.from.id == *target
-                    && message.id == format!("puppet-ok-{hello_id}")
-                    && message.body == "PUPPET OK"
-                {
-                    handled = true;
-                } else if message.from.id == *target
-                    && message.id == format!("puppet-denied-{hello_id}")
-                {
-                    denied = true;
-                } else {
-                    rest.push(message);
-                }
-            }
-            hub.put_session_messages(&rest)?;
-            if denied {
-                return Err(error("the target denied the puppet code"));
-            }
-            if handled {
-                let mut result = spawned.take().ok_or_else(|| error("missing spawn result"))?;
-                result.ready_ms =
-                    u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                return Ok(result);
-            }
         }
         let status = jobs::tail(
             hub,

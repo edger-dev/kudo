@@ -42,10 +42,12 @@ usage:
   kudo-shim puppet spawn [--session <id>] --node <node> --variant <variant> --cwd <path>
                                  [--worktree] [--timeout-s 90]
                                  start, discover and pair in one call
-  kudo-shim puppet state --target <id> [--code <code>] [--seq <n>] [--job <id>] [--node <node>] [--worktree <path>] [--branch <branch>]
+  kudo-shim puppet state --target <id> [--code <code>] [--seq <n>] [--job <id>] [--node <node>] [--worktree <path>] [--branch <branch>] [--owner <path>]
                                  record a driven target's code, prompt seq, and optional spawned job
   kudo-shim puppet release [--target <id>] [--session <id>]
                                  release one target; disable when none remain
+  kudo-shim puppet pool-release [--session <id>] --target <id>
+                                 kill a claimed job through its fixed pool owner
   kudo-shim puppet hook [--session <id>] [--settings <file>] [--remove]
                                  merge or remove the wake and status hooks
   kudo-shim puppet notify <user-prompt-submit|notification> [--session <id>]
@@ -363,10 +365,70 @@ async fn run_puppet_spawn(args: &[String]) -> i32 {
         cwd: cwd.to_owned(),
         worktree: args.iter().any(|arg| arg == "--worktree"),
         timeout,
+        owner: None,
+        pooled: false,
     };
     match kudo_shim::puppet_spawn::spawn(&hub, &parent, request).await {
         Ok(spawned) => {
             println!("{}", serde_json::to_string(&spawned).unwrap_or_default());
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
+// implements: 0d505789e49721bb84971f8439603433d16efe380c372c7f271c39fed640338f
+async fn run_puppet_pool_release(args: &[String]) -> i32 {
+    let (session, parent) = match puppet_target(args) {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    let Some(target) = arg_value(args, "--target") else {
+        eprintln!("puppet pool-release needs --target <session-id>");
+        return 2;
+    };
+    let hub = match dial_recorded_session(&parent, &session).await {
+        Ok(hub) => hub,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    let result = async {
+        let state = kudo_shim::puppet::load(&parent, &session)
+            .ok_or_else(|| "puppet drive is off".to_owned())?;
+        let peer = state
+            .peers
+            .iter()
+            .find(|peer| peer.id == target)
+            .ok_or_else(|| "target is not recorded".to_owned())?;
+        let owner = peer
+            .owner
+            .as_deref()
+            .ok_or_else(|| "target is not pool-owned; use job_kill".to_owned())?;
+        let job = peer
+            .job
+            .as_deref()
+            .ok_or_else(|| "target has no recorded job".to_owned())?;
+        let node = peer
+            .node
+            .as_deref()
+            .ok_or_else(|| "target has no recorded node".to_owned())?;
+        kudo_shim::puppet_spawn::kill_with_owner(&hub, node, job, Some(owner))
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<String, String>(format!("killed pool job {job}"))
+    }
+    .await;
+    match result {
+        Ok(text) => {
+            println!("{text}");
             0
         }
         Err(error) => {
@@ -929,6 +991,9 @@ async fn run_puppet(args: &[String]) -> i32 {
     if command == "spawn" {
         return run_puppet_spawn(&args[1..]).await;
     }
+    if command == "pool-release" {
+        return run_puppet_pool_release(&args[1..]).await;
+    }
     if command == "enter" {
         return run_puppet_enter(&args[1..]);
     }
@@ -1034,6 +1099,9 @@ async fn run_puppet(args: &[String]) -> i32 {
                     if let Some(branch) = &peer.branch {
                         line.push_str(&format!(" branch={branch}"));
                     }
+                    if let Some(owner) = &peer.owner {
+                        line.push_str(&format!(" owner={owner}"));
+                    }
                     println!("{line}");
                 }
                 0
@@ -1105,6 +1173,14 @@ async fn run_puppet(args: &[String]) -> i32 {
                 };
                 node = Some(value.to_owned());
             }
+            let mut owner = None;
+            if args.iter().any(|arg| arg == "--owner") {
+                let Some(value) = arg_value(args, "--owner").filter(|v| !v.trim().is_empty()) else {
+                    eprintln!("--owner needs a path");
+                    return 2;
+                };
+                owner = Some(value.to_owned());
+            }
             let mut worktree = None;
             if args.iter().any(|arg| arg == "--worktree") {
                 let Some(value) = arg_value(args, "--worktree").filter(|v| !v.trim().is_empty())
@@ -1136,6 +1212,9 @@ async fn run_puppet(args: &[String]) -> i32 {
                     }
                     if worktree.is_some() || branch.is_some() {
                         state.set_peer_worktree(target, worktree, branch);
+                    }
+                    if owner.is_some() {
+                        state.set_peer_owner(target, owner);
                     }
                 } else {
                     state.target = Some(target.to_owned());
