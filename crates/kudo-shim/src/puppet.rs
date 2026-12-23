@@ -1172,7 +1172,9 @@ fn short_id_part(id: &str) -> String {
 
 /// Compute the target zellij session name when a target puppet pairs with
 /// `controller`. Returns `None` when not inside a `puppet.*` zellij session,
-/// when `KUDO_PUPPET_LABEL` is unset, or when the name is already unchanged.
+/// when `KUDO_PUPPET_LABEL` is unset, or when the environment or durable name
+/// file already records the computed name.
+// implements: 78596d9e4dec7d76906140f5a45ffd022835690833c4b2453b78a7a561f8f208@78596d9e4dec7d76906140f5a45ffd022835690833c4b2453b78a7a561f8f208
 pub fn zellij_session_name(
     controller: &str,
     self_id: &str,
@@ -1203,6 +1205,13 @@ pub fn zellij_session_name(
     if name == current {
         return None;
     }
+    if env("KUDO_PUPPET_NAME_FILE")
+        .filter(|path| !path.is_empty())
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|recorded| recorded == name)
+    {
+        return None;
+    }
     Some(name)
 }
 
@@ -1228,32 +1237,64 @@ pub fn write_controller_file_best_effort(controller: &str) {
 
 /// Best-effort rename of the enclosing `puppet.*` zellij session when a target
 /// records its controller. Never fails the caller; logs one line to stderr on
-/// error. On success, if `KUDO_PUPPET_NAME_FILE` is set, atomically writes the
-/// new session name there so the wrapper's cleanup trap can delete it by name.
+/// error. A child still running after five seconds is killed and reaped. On
+/// success, if `KUDO_PUPPET_NAME_FILE` is set, atomically writes the new session
+/// name there so the wrapper's cleanup trap can delete it by name.
+// implements: cf29a23e5ca2cb0b35adb84a7ff9b03e74e920cf0d3d983c504b92f754fff219@cf29a23e5ca2cb0b35adb84a7ff9b03e74e920cf0d3d983c504b92f754fff219
 pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const POLL: Duration = Duration::from_millis(20);
+
     let Some(name) = zellij_session_name(controller, self_id, |k| std::env::var(k).ok()) else {
         return;
     };
-    match std::process::Command::new("zellij")
+    let mut child = match std::process::Command::new("zellij")
         .args(["action", "rename-session", &name])
-        .status()
+        .spawn()
     {
-        Ok(status) if status.success() => {
-            if let Ok(path) = std::env::var("KUDO_PUPPET_NAME_FILE")
-                && !path.is_empty()
-                && let Err(error) = write_file_atomic(Path::new(&path), &name)
-            {
-                eprintln!(
-                    "kudo-shim puppet state: failed to update KUDO_PUPPET_NAME_FILE {path}: {error}"
-                );
-            }
-        }
-        Ok(status) => {
-            eprintln!("kudo-shim puppet state: zellij rename-session exited with {status}");
-        }
+        Ok(child) => child,
         Err(error) => {
             eprintln!("kudo-shim puppet state: zellij rename-session failed: {error}");
+            return;
         }
+    };
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= TIMEOUT => {
+                if let Err(error) = child.kill() {
+                    eprintln!(
+                        "kudo-shim puppet state: zellij rename-session timed out; kill failed: {error}"
+                    );
+                    return;
+                }
+                let _ = child.wait();
+                eprintln!(
+                    "kudo-shim puppet state: zellij rename-session timed out after 5s; killed"
+                );
+                return;
+            }
+            Ok(None) => std::thread::sleep(POLL),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("kudo-shim puppet state: zellij rename-session failed: {error}");
+                return;
+            }
+        }
+    };
+    if status.success() {
+        if let Ok(path) = std::env::var("KUDO_PUPPET_NAME_FILE")
+            && !path.is_empty()
+            && let Err(error) = write_file_atomic(Path::new(&path), &name)
+        {
+            eprintln!(
+                "kudo-shim puppet state: failed to update KUDO_PUPPET_NAME_FILE {path}: {error}"
+            );
+        }
+    } else {
+        eprintln!("kudo-shim puppet state: zellij rename-session exited with {status}");
     }
 }
 
