@@ -34,6 +34,7 @@ pub struct Spawned {
     pub node: String,
     pub worktree: Option<String>,
     pub branch: Option<String>,
+    /// Elapsed time from job start through authenticated `PUPPET OK`.
     pub ready_ms: u64,
     pub pooled: bool,
     pub owner: Option<String>,
