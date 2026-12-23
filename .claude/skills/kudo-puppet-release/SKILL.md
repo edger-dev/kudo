@@ -16,7 +16,7 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    ```
    session_send {
      "target": "<target>",
-     "id": "puppet-quit-<nonce>-<target-short>",
+     "id": "puppet-quit-<nonce>-<target>",
      "body": "PUPPET <code> QUIT"
    }
    ```

@@ -316,6 +316,18 @@ pub async fn fill(
     let started = crate::puppet_spawn::start(hub, &request).await?;
     match crate::puppet_spawn::wait_ready(hub, &request, &started).await {
         Ok((ready, target)) => {
+            if ready.shim != current_shim() || ready.config != config {
+                crate::puppet_spawn::kill_with_owner(
+                    hub,
+                    &key.node,
+                    &started.id,
+                    request.owner.as_deref(),
+                )
+                .await?;
+                return Err(crate::ShimError::Hub(
+                    "ready record does not match the current shim and launcher configuration".into(),
+                ));
+            }
             let entry = PoolEntry {
                 key: key.clone(),
                 job: started.id,
@@ -328,7 +340,16 @@ pub async fn fill(
                 worktree_path: started.worktree,
                 branch: started.branch,
             };
-            publish_idle(pool, &entry).map_err(crate::ShimError::Hub)?;
+            if let Err(error) = publish_idle(pool, &entry) {
+                crate::puppet_spawn::kill_with_owner(
+                    hub,
+                    &key.node,
+                    &entry.job,
+                    request.owner.as_deref(),
+                )
+                .await?;
+                return Err(crate::ShimError::Hub(error));
+            }
             Ok(true)
         }
         Err(error) => {

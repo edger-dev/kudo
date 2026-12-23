@@ -126,13 +126,20 @@ pub async fn start(
         },
     )
     .await?;
-    let started = jobs::probe_started(
+    let started = match jobs::probe_started(
         hub,
         target_node,
         DEFAULT_JOB_CONNECTOR,
         reply.id.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = kill_with_owner(hub, &request.node, &reply.id, request.owner.as_deref()).await;
+            return Err(error);
+        }
+    };
     let mut started = jobs::Started {
         worktree: reply.worktree,
         branch: reply.branch,
@@ -288,6 +295,8 @@ async fn pair(
     started_at: Instant,
     preloaded: Option<(ReadyRecord, String)>,
 ) -> Result<Spawned, ShimError> {
+    let _pairing = crate::puppet::pair_mailbox(parent, driver)
+        .map_err(|e| error(format!("another puppet pairing is already active: {e}")))?;
     let previous = crate::puppet::load(parent, driver);
     let result = pair_inner(
         hub,
@@ -336,14 +345,11 @@ async fn pair_inner(
         .clone()
         .or_else(|| kudo_agent::new_lease_id().ok())
         .ok_or_else(|| error("cannot create a pairing nonce"))?;
-    let _pairing = crate::puppet::pair_mailbox(parent, driver)
-        .map_err(|e| error(format!("another puppet pairing is already active: {e}")))?;
     let (ready, target) = match preloaded {
         Some(ready) => ready,
         None => wait_ready(hub, request, started).await?,
     };
-    let short: String = target.chars().take(8).collect();
-    let hello_id = format!("puppet-hello-{nonce}-{short}-1");
+    let hello_id = format!("puppet-hello-{nonce}-{target}-1");
     state.record_peer(&target, Some(ready.code.clone()), Some(0));
     state.set_peer_spawn(&target, Some(started.id.clone()), Some(request.node.clone()));
     state.set_peer_worktree(&target, started.worktree.clone(), started.branch.clone());

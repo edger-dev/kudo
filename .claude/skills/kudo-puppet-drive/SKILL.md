@@ -61,13 +61,13 @@ Repeat this section for each target you want to drive.
    ```
    session_send {
      "target": "<target>",
-     "id": "puppet-hello-<nonce>-<target-short>-<attempt>",
+     "id": "puppet-hello-<nonce>-<target>-<attempt>",
      "body": "PUPPET HELLO <code> FROM <this-session-id>"
    }
    ```
 
-   `<target-short>` is a short readable prefix of the target id (e.g. its
-   first 8 hex characters).
+   `<target>` is the full exact session id, so two targets cannot collide on a
+   short prefix.
 
 6. Arm the wake (agy / kimi: start the background waiter unless one is running)
    and end the turn. The wake brings the reply.
@@ -98,7 +98,7 @@ then:
    ```
    session_send {
      "target": "<target>",
-     "id": "drive-<nonce>-<target-short>-<n>",
+     "id": "drive-<nonce>-<target>-<n>",
      "body": "PUPPET <code> #<n>: <prompt>"
    }
    ```

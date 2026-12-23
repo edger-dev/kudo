@@ -1042,7 +1042,7 @@ impl ShimServer {
             )
             .await
         };
-        if result.is_ok() {
+        if result.is_ok() && key.node == kudo_agent::env::node_name() {
             let hub = hub.clone();
             tokio::spawn(async move {
                 if let Err(error) = crate::puppet_pool::fill(&hub, &pool, &key, timeout).await {
