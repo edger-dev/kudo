@@ -54,6 +54,11 @@ impl SessionEndpoint {
         Self { info, inbox }
     }
 
+    fn recorded(info: SessionInfo, parent: std::path::PathBuf) -> Self {
+        let inbox = SessionInbox::shared_at(parent, &info);
+        Self { info, inbox }
+    }
+
     fn current() -> Result<Self, ShimError> {
         let setup = SessionSetup::from_env();
         let session = setup.as_ref().map(|setup| setup.lease.clone()).or_else(|| {
@@ -443,6 +448,25 @@ impl HubClient {
         .await
     }
 
+    /// Dial a recorded identity with its existing file-backed mailbox.
+    pub async fn dial_recorded_session_with_credentials(
+        addr: &str,
+        token: Option<String>,
+        info: SessionInfo,
+        parent: std::path::PathBuf,
+        signing_key: Option<Arc<SigningKey>>,
+        access: Option<(String, String)>,
+    ) -> Result<Self, ShimError> {
+        Self::dial_with_endpoint(
+            addr,
+            token,
+            Some(SessionEndpoint::recorded(info, parent)),
+            signing_key,
+            access,
+        )
+        .await
+    }
+
     /// Dial with explicit session metadata and credential.
     pub async fn dial_session_with_token(
         addr: &str,
@@ -685,6 +709,19 @@ impl HubClient {
             .ok_or_else(|| ShimError::Hub("this connection is not a session".into()))?
             .inbox
             .take()
+            .map_err(ShimError::Hub)
+    }
+
+    /// Return messages a selective consumer did not handle.
+    pub fn put_session_messages(
+        &self,
+        messages: &[SessionMessage],
+    ) -> Result<(), ShimError> {
+        self.session
+            .as_ref()
+            .ok_or_else(|| ShimError::Hub("this connection is not a session".into()))?
+            .inbox
+            .put_back(messages)
             .map_err(ShimError::Hub)
     }
 

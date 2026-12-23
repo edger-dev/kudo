@@ -27,6 +27,7 @@ pub mod jobs;
 pub mod mesh;
 mod process;
 pub mod puppet;
+pub mod puppet_spawn;
 pub mod puppets;
 pub mod route;
 pub mod rules;

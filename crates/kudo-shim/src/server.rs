@@ -101,6 +101,22 @@ pub struct StartNamedArgs {
     pub worktree: bool,
 }
 
+/// Start and pair a ready puppet in one bounded call.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct PuppetSpawnArgs {
+    /// The node offering the `puppet` choice recipe.
+    pub node: String,
+    /// A variant listed by that recipe.
+    pub variant: String,
+    /// A working directory listed by that recipe.
+    pub cwd: String,
+    /// Isolate the puppet in a fresh node-derived worktree.
+    #[serde(default)]
+    pub worktree: bool,
+    /// Pairing deadline in seconds (default 90).
+    pub timeout_s: Option<u64>,
+}
+
 /// Restart a declared job.
 #[derive(Deserialize, schemars::JsonSchema, Debug)]
 pub struct RestartArgs {
@@ -944,6 +960,38 @@ impl ShimServer {
                 puppets::render_combined_recipes(&plain_reply, choices.as_ref())
             }),
         )
+    }
+
+    #[tool(
+        name = "puppet_spawn",
+        description = "Start a node's puppet choice recipe, wait for structured readiness and authenticated PUPPET OK, and return the paired target, code and job. No screen polling or caller sleeps. Returns pending approval, denial, exit or timeout as an error."
+    )]
+    async fn puppet_spawn(
+        &self,
+        Parameters(args): Parameters<PuppetSpawnArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let request = crate::puppet_spawn::SpawnRequest {
+            node: args.node,
+            variant: args.variant,
+            cwd: args.cwd,
+            worktree: args.worktree,
+            timeout: std::time::Duration::from_secs(args.timeout_s.unwrap_or(90).max(1)),
+        };
+        let result = crate::puppet_spawn::spawn(
+            &hub,
+            &crate::session::mailbox_parent(self.context.as_ref()),
+            request,
+        )
+        .await
+        .and_then(|spawned| {
+            serde_json::to_string(&spawned)
+                .map_err(|error| crate::ShimError::Hub(error.to_string()))
+        });
+        reply(result)
     }
 
     #[tool(

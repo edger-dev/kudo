@@ -67,7 +67,10 @@ impl SessionInbox {
     }
 
     pub fn shared(setup: Option<&SessionSetup>, info: &SessionInfo) -> Self {
-        let parent = mailbox_parent(setup);
+        Self::shared_at(mailbox_parent(setup), info)
+    }
+
+    pub fn shared_at(parent: std::path::PathBuf, info: &SessionInfo) -> Self {
         Self {
             storage: Storage::Files(SessionMailbox::new(&parent, &info.id)),
             info: Some(info.clone()),
@@ -83,6 +86,20 @@ impl SessionInbox {
                     .pending,
             )),
             Storage::Files(mailbox) => mailbox.take().map_err(|error| error.to_string()),
+        }
+    }
+
+    pub fn put_back(&self, messages: &[SessionMessage]) -> Result<(), String> {
+        match &self.storage {
+            Storage::Memory(pending) => {
+                pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .extend_from_slice(messages);
+                Ok(())
+            }
+            Storage::Files(mailbox) => mailbox.put_back(messages).map_err(|error| error.to_string()),
         }
     }
 }

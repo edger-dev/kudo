@@ -136,6 +136,20 @@ pub async fn start(
         .map_err(|e| ShimError::Hub(format!("could not decode choice start reply: {e}")))
 }
 
+/// Fetch the structured readiness record for one spawned job.
+pub async fn ready(
+    hub: &HubClient,
+    target: Target,
+    connector: &str,
+    job_id: String,
+) -> Result<kudo_agent::puppet_ready::ReadyReply, ShimError> {
+    let request = kudo_agent::puppet_ready::ReadyRequest { job_id };
+    let payload = serde_json::to_vec(&request).map_err(|e| ShimError::Hub(e.to_string()))?;
+    let bytes = route(hub, target, connector, "ready", payload).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ShimError::Hub(format!("could not decode ready reply: {e}")))
+}
+
 /// Report orphan worktrees under `KUDO_NODE_WORKTREE_ROOT` (read-only).
 pub async fn orphans(
     hub: &HubClient,

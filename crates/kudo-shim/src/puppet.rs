@@ -788,6 +788,33 @@ pub fn resolve_with_parent_at(
         })
 }
 
+fn pairing_path(parent: &Path, session: &str) -> PathBuf {
+    state_dir(parent).join(format!("{}.pairing", token(session)))
+}
+
+/// Holds off the normal mail waiter while a synchronous spawn waits for OK.
+pub struct PairingGuard {
+    path: PathBuf,
+}
+
+impl Drop for PairingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn pair_mailbox(parent: &Path, session: &str) -> std::io::Result<PairingGuard> {
+    let path = pairing_path(parent, session);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)?;
+    Ok(PairingGuard { path })
+}
+
 /// Wait for mail on `session`, if it is in puppet mode. `None` waits forever.
 pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std::io::Result<Wait> {
     if load(parent, session).is_none() {
@@ -811,7 +838,7 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
     };
     loop {
         let current = std::fs::read_to_string(&generation).unwrap_or_default();
-        if current.trim() != mine {
+        if current.trim() != mine || pairing_path(parent, session).exists() {
             return Ok(Wait::Superseded);
         }
         let mut messages = mailbox.take()?;
@@ -822,6 +849,7 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
                 .unwrap_or_default()
                 .trim()
                 != mine
+                || pairing_path(parent, session).exists()
             {
                 mailbox.put_back(&messages)?;
                 return Ok(Wait::Superseded);

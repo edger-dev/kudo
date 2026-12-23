@@ -39,6 +39,9 @@ usage:
                                  enter, leave or inspect puppet mode
   kudo-shim puppet enter [--session <id>] --harness <name> [--code 123456]
                                  perform launcher setup and publish readiness
+  kudo-shim puppet spawn [--session <id>] --node <node> --variant <variant> --cwd <path>
+                                 [--worktree] [--timeout-s 90]
+                                 start, discover and pair in one call
   kudo-shim puppet state --target <id> [--code <code>] [--seq <n>] [--job <id>] [--node <node>] [--worktree <path>] [--branch <branch>]
                                  record a driven target's code, prompt seq, and optional spawned job
   kudo-shim puppet release [--target <id>] [--session <id>]
@@ -320,6 +323,59 @@ fn install_wake_hook(args: &[String]) -> i32 {
     }
 }
 
+// implements: 53bec0e7e328968fe76a65c9c77c36cf5bbba241a5f14c9e6606fd8f1cec12d0
+async fn run_puppet_spawn(args: &[String]) -> i32 {
+    let (session, parent) = match puppet_target(args) {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    let (Some(node), Some(variant), Some(cwd)) = (
+        arg_value(args, "--node"),
+        arg_value(args, "--variant"),
+        arg_value(args, "--cwd"),
+    ) else {
+        eprintln!("usage: kudo-shim puppet spawn [--session <id>] --node <node> --variant <variant> --cwd <path> [--worktree] [--timeout-s 90]");
+        return 2;
+    };
+    let timeout = match arg_value(args, "--timeout-s") {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(seconds) if seconds > 0 => Duration::from_secs(seconds),
+            _ => {
+                eprintln!("--timeout-s takes a positive number of seconds");
+                return 2;
+            }
+        },
+        None => Duration::from_secs(90),
+    };
+    let hub = match dial_recorded_session(&parent, &session).await {
+        Ok(hub) => hub,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    let request = kudo_shim::puppet_spawn::SpawnRequest {
+        node: node.to_owned(),
+        variant: variant.to_owned(),
+        cwd: cwd.to_owned(),
+        worktree: args.iter().any(|arg| arg == "--worktree"),
+        timeout,
+    };
+    match kudo_shim::puppet_spawn::spawn(&hub, &parent, request).await {
+        Ok(spawned) => {
+            println!("{}", serde_json::to_string(&spawned).unwrap_or_default());
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
 // implements: 535549be98266c055385281f0aff1911fcc3da7131229923650f348ca2325be5
 fn run_puppet_enter(args: &[String]) -> i32 {
     let (session, parent) = match puppet_target(args) {
@@ -571,13 +627,10 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
 }
 
 // implements: 807bd4db135f1dc426af8d8bb4847e371411820155fcacfd4ddbd0d79a294d0f
-async fn send_recorded_session(
+async fn dial_recorded_session(
     parent: &std::path::Path,
     session: &str,
-    target: String,
-    message_id: String,
-    body: String,
-) -> Result<(), String> {
+) -> Result<kudo_shim::HubClient, String> {
     use hub_protocol::SigningKey;
     use kudo_shim::puppet::load_hub_hint;
 
@@ -619,16 +672,27 @@ async fn send_recorded_session(
             .unwrap_or_default(),
         context: None,
     });
+    kudo_shim::HubClient::dial_recorded_session_with_credentials(
+        &addr,
+        token,
+        info,
+        parent.to_path_buf(),
+        signing_key,
+        access,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+async fn send_recorded_session(
+    parent: &std::path::Path,
+    session: &str,
+    target: String,
+    message_id: String,
+    body: String,
+) -> Result<(), String> {
     let exchange = async {
-        let hub = kudo_shim::HubClient::dial_session_with_credentials(
-            &addr,
-            token,
-            info,
-            signing_key,
-            access,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let hub = dial_recorded_session(parent, session).await?;
         hub.send_session(target, message_id, body)
             .await
             .map_err(|error| error.to_string())
@@ -862,6 +926,9 @@ async fn run_puppet(args: &[String]) -> i32 {
         );
         return 2;
     };
+    if command == "spawn" {
+        return run_puppet_spawn(&args[1..]).await;
+    }
     if command == "enter" {
         return run_puppet_enter(&args[1..]);
     }
