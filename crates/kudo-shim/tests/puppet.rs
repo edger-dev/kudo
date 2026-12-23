@@ -84,6 +84,61 @@ fn finish(mut child: std::process::Child, limit: Duration) -> (ExitStatus, Strin
     }
 }
 
+/// Launcher enter performs setup once and publishes a per-job ready record.
+/// implements: 535549be98266c055385281f0aff1911fcc3da7131229923650f348ca2325be5
+#[test]
+fn puppet_enter_sets_up_drains_and_publishes_readiness_atomically() {
+    let store = store();
+    let mailbox = SessionMailbox::new(&parent(&store), "target");
+    mailbox
+        .deliver(&message("old", "driver", "old mail"))
+        .unwrap();
+    let controller = store.join("controller");
+    std::fs::write(&controller, "").unwrap();
+
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+            .args([
+                "puppet", "enter", "--session", "target", "--harness", "claude", "--code",
+                "123456",
+            ])
+            .current_dir(&store)
+            .env("KUDO_CONTEXT_STORE", &store)
+            .env("KUDO_PUPPET_CONTROLLER_FILE", &controller)
+            .env("KUDO_PUPPET_CONFIG", "launcher-v1")
+            .env_remove("KUDO_SESSION_ID")
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "puppet on. id: target  code: 123456\n"
+    );
+    assert!(!mailbox.has_messages().unwrap());
+    let ready: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(controller.with_extension("ready.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ready["session"], "target");
+    assert_eq!(ready["code"], "123456");
+    assert_eq!(ready["config"], "launcher-v1");
+    assert!(!ready["shim"].as_str().unwrap().is_empty());
+    assert!(store.join(".claude/settings.local.json").is_file());
+
+    mailbox
+        .deliver(&message("hello", "driver", "PUPPET HELLO 123456 FROM driver"))
+        .unwrap();
+    let again = run();
+    assert!(again.status.success(), "{again:?}");
+    assert!(mailbox.has_messages().unwrap(), "re-entry drained HELLO");
+    assert_eq!(
+        std::fs::read_to_string(controller.with_extension("ready.json")).unwrap(),
+        serde_json::to_string_pretty(&ready).unwrap() + "\n"
+    );
+}
+
 /// Enable/status/state/disable round-trip the role, code, controller and seq.
 #[test]
 fn puppet_state_round_trips() {

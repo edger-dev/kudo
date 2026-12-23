@@ -917,6 +917,37 @@ recipes (
         assert!(connector.list().is_err());
     }
 
+    /// The node returns the ready record belonging to the requested job.
+    /// implements: 535549be98266c055385281f0aff1911fcc3da7131229923650f348ca2325be5
+    #[test]
+    fn ready_lookup_is_scoped_to_the_job_controller_record() {
+        let registry = Arc::new(
+            JobRegistry::with_policy(NodePolicy::new(RuleSet::default(), "/")).unwrap(),
+        );
+        let gc = Arc::new(PuppetGc::new(registry.dir().join("gc"), GcConfig::default()));
+        let controller = gc.allocate_controller_file().unwrap();
+        gc.register_at("job-1".into(), controller.clone(), 10)
+            .unwrap();
+        std::fs::write(
+            controller.with_extension("ready.json"),
+            r#"{"session":"target-1","code":"123456","shim":"/nix/store/shim","config":"v1","entered_at":10}"#,
+        )
+        .unwrap();
+        let connector = PuppetsConnector::new(PUPPETS_CONNECTOR, registry).with_gc(gc);
+
+        let bytes = connector
+            .call("ready", br#"{"job_id":"job-1"}"#)
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["ready"]["session"], "target-1");
+        assert_eq!(reply["ready"]["code"], "123456");
+        let missing = connector
+            .call("ready", br#"{"job_id":"other"}"#)
+            .unwrap();
+        let missing: serde_json::Value = serde_json::from_slice(&missing).unwrap();
+        assert_eq!(missing["ready"], serde_json::Value::Null);
+    }
+
     #[test]
     fn choice_start_goes_through_exact_argv_gate_and_uses_terminal_view() {
         let seed = RuleSet::from_seed(SeedConfig {
