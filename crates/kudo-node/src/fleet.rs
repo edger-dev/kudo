@@ -414,15 +414,17 @@ pub fn mount_fleet(
     let (trigger, trigger_rx) = status_trigger_channel();
     let mut publisher = FleetStatusPublisher::new(node_id.to_string());
 
-    let repo_engine = RepoEngine::new(cfg.repos.clone())
-        .with_proxy_env(cfg.proxy_env.clone())
-        .with_jobs(Arc::clone(&jobs));
-    let repo: Arc<dyn Connector> = Arc::new(
-        RepoConnector::new(REPO_CONNECTOR, Arc::new(repo_engine))
-            .with_status_trigger(trigger.clone()),
-    );
-    connectors.register(Box::new(SharedConnector(Arc::clone(&repo))));
-    publisher.register(REPO_CELL, repo);
+    if !cfg.repos.is_empty() {
+        let repo_engine = RepoEngine::new(cfg.repos.clone())
+            .with_proxy_env(cfg.proxy_env.clone())
+            .with_jobs(Arc::clone(&jobs));
+        let repo: Arc<dyn Connector> = Arc::new(
+            RepoConnector::new(REPO_CONNECTOR, Arc::new(repo_engine))
+                .with_status_trigger(trigger.clone()),
+        );
+        connectors.register(Box::new(SharedConnector(Arc::clone(&repo))));
+        publisher.register(REPO_CELL, repo);
+    }
 
     if let Some(nix_cfg) = &cfg.nix {
         let nix_engine = NixEngine::new(nix_cfg.clone()).with_jobs(Arc::clone(&jobs));
@@ -540,6 +542,47 @@ proxy_env {
             incus.self_node_ids.get("yolo").map(String::as_str),
             Some("node-yolo")
         );
+    }
+
+    #[test]
+    fn enabled_flag_mounts_nix_only_without_repo_or_incus() {
+        let cfg = FleetConfig::from_env_with(|k| match k {
+            "KUDO_FLEET_ENABLED" => Some("1".to_string()),
+            _ => None,
+        })
+        .unwrap()
+        .expect("fleet enabled");
+        let jobs = std::sync::Arc::new(moco_job::JobRegistry::ungoverned().unwrap());
+        let mut connectors = node::Connectors::new();
+        let mounted = mount_fleet(&cfg, "alpha", jobs, &mut connectors).unwrap();
+        let ids: Vec<String> = connectors.descriptors().into_iter().map(|d| d.id).collect();
+        assert_eq!(ids, vec!["nix-0".to_string()]);
+        assert_eq!(mounted.publisher.cell_names(), vec!["nix"]);
+    }
+
+    #[test]
+    fn mount_fleet_mounts_configured_repo_nix_and_incus() {
+        let cfg = FleetConfig::from_styx(
+            r#"
+repos ( { name "fleet-repo", path "/srv/fleet-repo", branch "main" } )
+nix { enabled true }
+incus { enabled true }
+"#,
+        )
+        .unwrap();
+        let jobs = std::sync::Arc::new(moco_job::JobRegistry::ungoverned().unwrap());
+        let mut connectors = node::Connectors::new();
+        let mounted = mount_fleet(&cfg, "alpha", jobs, &mut connectors).unwrap();
+        let ids: Vec<String> = connectors.descriptors().into_iter().map(|d| d.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "incus-0".to_string(),
+                "nix-0".to_string(),
+                "repo-0".to_string()
+            ]
+        );
+        assert_eq!(mounted.publisher.cell_names(), vec!["repo", "nix", "incus"]);
     }
 
     #[test]

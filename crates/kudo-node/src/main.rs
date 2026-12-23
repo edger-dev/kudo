@@ -24,14 +24,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hub_protocol::{Connector as ConnectorDescriptor, ConnectorKind, LinkLabel, NodeId};
-use node::connector::Connector as _;
+use hub_protocol::service::ConsumerApiClient;
+use hub_protocol::{LinkLabel, NodeId};
 use node::reconnect::{Backoff, DialOutcome};
 use node::{Connectors, HubEndpoint, NodeConfig};
 
 use kudo_node::JobConnector;
 use kudo_node::files::FilesConnector;
-use kudo_node::intake::{INTAKE_CONNECTOR, IntakeConnector};
+use kudo_node::intake::IntakeConnector;
 
 fn install_ring_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -84,30 +84,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let files = FilesConnector::from_env(&state)?;
     let intake = IntakeConnector::from_env()?;
-    let mut descriptors = vec![
-        ConnectorDescriptor {
-            id: connector_id.clone(),
-            kind: ConnectorKind::ProcessManager,
-        },
-        ConnectorDescriptor {
-            id: rules_id.clone(),
-            kind: ConnectorKind::Other("job-rules".into()),
-        },
-        ConnectorDescriptor {
-            id: kudo_node::puppets::PUPPETS_CONNECTOR.to_string(),
-            kind: ConnectorKind::Other("choice-recipes".into()),
-        },
-        files.descriptor(),
-    ];
-    if intake.is_some() {
-        descriptors.push(ConnectorDescriptor {
-            id: INTAKE_CONNECTOR.into(),
-            kind: ConnectorKind::Other("intake".into()),
-        });
-    }
-    // `NodeConfig` is created below, once every connector (job, rules,
-    // puppets, files, intake, and the optional fleet cells) is registered, so
-    // the descriptors it advertises are exactly what the link actually serves.
 
     // The registry is created here and lives as long as the daemon. Jobs
     // outlive any one client, which is the property the whole substrate exists
@@ -226,9 +202,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?),
         None => None,
     };
-    // The advertised descriptors are exactly what the link serves, including
-    // the fleet cells when they are mounted.
-    descriptors.extend(connectors.descriptors());
+    // The advertised descriptors are exactly what the link serves: the four
+    // core connectors (job, rules, puppets, files), the optional intake
+    // connector, and the fleet cells when they are mounted.
+    let descriptors = connectors.descriptors();
     let config = NodeConfig::new(
         NodeId(node.clone()),
         LinkLabel(link),
@@ -432,18 +409,26 @@ async fn run_reconnect_with_fleet(
         match connected {
             Ok(connection) => {
                 failures = 0;
-                if let Err(err) = moco_hub::run_connected_session(
-                    &connection,
-                    config,
-                    &mounted.publisher,
-                    mounted.interval,
-                    &mut mounted.trigger_rx,
-                )
-                .await
-                {
-                    eprintln!("kudo-node fleet session error: {err}");
-                    let _ = connection.shutdown();
-                    connection.closed().await;
+                // `run_with` runs a periodic `local_topology` self-check while
+                // a connection is held, so a registration the hub forgets
+                // (without the transport dropping) still triggers a clean
+                // re-register. The fleet path holds the connection the same
+                // way, so it runs the same check beside the publisher session.
+                tokio::select! {
+                    session = moco_hub::run_connected_session(
+                        &connection,
+                        config,
+                        &mounted.publisher,
+                        mounted.interval,
+                        &mut mounted.trigger_rx,
+                    ) => {
+                        if let Err(err) = session {
+                            eprintln!("kudo-node fleet session error: {err}");
+                            let _ = connection.shutdown();
+                            connection.closed().await;
+                        }
+                    }
+                    () = hold_registration_self_check(&connection, config) => {}
                 }
                 if let Some(line) = reconnect_log.format(&DialOutcome::ConnectedThenDropped) {
                     eprintln!("{line}");
@@ -453,6 +438,75 @@ async fn run_reconnect_with_fleet(
                 failures = failures.saturating_add(1);
                 if let Some(line) = reconnect_log.format(&DialOutcome::Failed(err)) {
                     eprintln!("{line}");
+                }
+            }
+        }
+    }
+}
+
+/// The registration self-check `node::reconnect::run_with` performs while a
+/// connection is held: every `SelfCheck::interval`, ask the hub for its local
+/// topology and, after `max_misses` confirmed absences of this `(node, link)`,
+/// shut the connection down so the reconnect loop re-registers cleanly.
+///
+/// Transient RPC errors and timeouts count as unknown (they do not advance the
+/// miss counter and do not tear down a healthy link); vox's connection
+/// keepalive catches a dead transport. Returns when the connection closes or
+/// this check has shut it down.
+async fn hold_registration_self_check(connection: &vox::ConnectionHandle, config: &NodeConfig) {
+    let self_check = node::SelfCheck::default();
+    let threshold = self_check.max_misses.max(1);
+    let mut consumer: Option<ConsumerApiClient> = None;
+    let mut misses: u32 = 0;
+    let mut ticker = tokio::time::interval(self_check.interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick so we wait one full interval after register.
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = connection.closed() => return,
+            _ = ticker.tick() => {
+                if consumer.is_none() {
+                    match tokio::time::timeout(
+                        self_check.timeout,
+                        connection.open_lane::<ConsumerApiClient>(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(client)) => consumer = Some(client),
+                        Ok(Err(_)) | Err(_) => continue,
+                    }
+                }
+                let Some(client) = consumer.as_ref() else {
+                    continue;
+                };
+                match tokio::time::timeout(self_check.timeout, client.local_topology()).await {
+                    Ok(Ok(snapshot)) => {
+                        let present = snapshot.nodes.iter().any(|n| {
+                            n.node == config.node
+                                && n.links.iter().any(|l| l.link == config.link)
+                        });
+                        if present {
+                            misses = 0;
+                        } else {
+                            misses = misses.saturating_add(1);
+                            if misses >= threshold {
+                                let _ = connection.shutdown();
+                                let _ = tokio::time::timeout(
+                                    self_check.timeout,
+                                    connection.closed(),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        // Transient failure or timeout: treat as unknown so a
+                        // healthy link is not torn down.
+                        consumer = None;
+                    }
                 }
             }
         }
