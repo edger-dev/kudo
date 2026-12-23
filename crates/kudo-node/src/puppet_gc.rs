@@ -30,6 +30,8 @@ pub const GC_GRACE_ENV: &str = "KUDO_PUPPET_GC_GRACE_SECS";
 
 /// Env var for never-paired puppet grace period in seconds (`0` disables).
 pub const UNPAIRED_GRACE_ENV: &str = "KUDO_PUPPET_UNPAIRED_GRACE_SECS";
+/// Env var for pooled idle puppet replacement age in seconds (`0` disables).
+pub const POOL_IDLE_GRACE_ENV: &str = "KUDO_PUPPET_POOL_IDLE_GRACE_SECS";
 
 /// Default grace period for a paired controller disappearing (30 minutes).
 pub const DEFAULT_GC_GRACE_SECS: u64 = 1800;
@@ -247,6 +249,7 @@ impl HubLivenessClient {
 pub struct GcConfig {
     pub grace_secs: u64,
     pub unpaired_grace_secs: u64,
+    pub pool_idle_grace_secs: u64,
 }
 
 impl Default for GcConfig {
@@ -254,6 +257,7 @@ impl Default for GcConfig {
         Self {
             grace_secs: DEFAULT_GC_GRACE_SECS,
             unpaired_grace_secs: DEFAULT_UNPAIRED_GRACE_SECS,
+            pool_idle_grace_secs: 20 * 60 * 60,
         }
     }
 }
@@ -263,6 +267,7 @@ impl GcConfig {
         Self {
             grace_secs: parse_env_u64(GC_GRACE_ENV, DEFAULT_GC_GRACE_SECS),
             unpaired_grace_secs: parse_env_u64(UNPAIRED_GRACE_ENV, DEFAULT_UNPAIRED_GRACE_SECS),
+            pool_idle_grace_secs: parse_env_u64(POOL_IDLE_GRACE_ENV, 20 * 60 * 60),
         }
     }
 }
@@ -369,6 +374,15 @@ impl PuppetGc {
             missing_since: None,
         });
         save_state_atomic(&self.state_dir, &guard)
+    }
+
+    pub fn register_pooled_at(
+        &self,
+        job_id: String,
+        controller_file: PathBuf,
+        now: u64,
+    ) -> Result<(), String> {
+        self.register_at(job_id, controller_file, now)
     }
 
     /// Record a newly spawned puppet job at the current wall-clock time.
@@ -716,6 +730,7 @@ mod tests {
             GcConfig {
                 grace_secs: 1800,
                 unpaired_grace_secs: 600,
+                pool_idle_grace_secs: 20 * 60 * 60,
             },
         );
         let ctrl_file = gc.allocate_controller_file().unwrap();
@@ -743,6 +758,7 @@ mod tests {
             GcConfig {
                 grace_secs: 1800,
                 unpaired_grace_secs: 600,
+                pool_idle_grace_secs: 20 * 60 * 60,
             },
         );
         let ctrl_file = gc.allocate_controller_file().unwrap();
@@ -796,6 +812,7 @@ mod tests {
             GcConfig {
                 grace_secs: 1800,
                 unpaired_grace_secs: 600,
+                pool_idle_grace_secs: 20 * 60 * 60,
             },
         );
         let ctrl_file = gc.allocate_controller_file().unwrap();
@@ -831,6 +848,7 @@ mod tests {
             GcConfig {
                 grace_secs: 1800,
                 unpaired_grace_secs: 600,
+                pool_idle_grace_secs: 20 * 60 * 60,
             },
         );
         let ctrl_file = gc.allocate_controller_file().unwrap();
@@ -869,6 +887,7 @@ mod tests {
             GcConfig {
                 grace_secs: 1800,
                 unpaired_grace_secs: 600,
+                pool_idle_grace_secs: 20 * 60 * 60,
             },
         );
         let ctrl_file = gc.allocate_controller_file().unwrap();
@@ -889,6 +908,28 @@ mod tests {
         assert_ne!(reg.status_of(&job_id), Some(JobStatus::Running));
     }
 
+    /// implements: 0d505789e49721bb84971f8439603433d16efe380c372c7f271c39fed640338f
+    #[test]
+    fn pooled_unpaired_survives_normal_grace_but_expires_at_twenty_hours() {
+        let reg = make_registry();
+        let gc = PuppetGc::new(reg.dir(), GcConfig::default());
+        let ctrl_file = gc.allocate_controller_file().unwrap();
+        let job_id = spawn_sleeper(&reg, &reg.dir());
+        gc.register_pooled_at(job_id.0.clone(), ctrl_file, 1000)
+            .unwrap();
+
+        let liveness = MockLiveness::all(Liveness::Unknown);
+        assert!(gc.tick_at(&reg, &liveness, 1600).is_empty());
+        assert_eq!(reg.status_of(&job_id), Some(JobStatus::Running));
+        assert!(gc.tick_at(&reg, &liveness, 72_999).is_empty());
+        assert_eq!(reg.status_of(&job_id), Some(JobStatus::Running));
+
+        let kills = gc.tick_at(&reg, &liveness, 73_000);
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].job_id, job_id.0);
+        assert!(gc.tracked().is_empty());
+    }
+
     #[test]
     fn unknown_never_advances_timer_or_kills() {
         let reg = make_registry();
@@ -897,6 +938,7 @@ mod tests {
             GcConfig {
                 grace_secs: 1800,
                 unpaired_grace_secs: 600,
+                pool_idle_grace_secs: 20 * 60 * 60,
             },
         );
         let ctrl_file = gc.allocate_controller_file().unwrap();
@@ -927,6 +969,7 @@ mod tests {
         let config = GcConfig {
             grace_secs: 1800,
             unpaired_grace_secs: 600,
+                pool_idle_grace_secs: 20 * 60 * 60,
         };
         let gc1 = PuppetGc::new(reg.dir(), config);
         let ctrl_file = gc1.allocate_controller_file().unwrap();
@@ -985,6 +1028,7 @@ mod tests {
             GcConfig {
                 grace_secs: 0,
                 unpaired_grace_secs: 0,
+                pool_idle_grace_secs: 0,
             },
         );
         let f_unpaired = gc.allocate_controller_file().unwrap();
