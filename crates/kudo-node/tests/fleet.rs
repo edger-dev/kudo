@@ -7,6 +7,7 @@
 //! and the real retained publisher over the node's own connection.
 //!
 //! implements: kudo-node-embeds-fleet-cells
+//! task: hub-fleet-slice-4-kudo
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::symlink;
@@ -51,7 +52,11 @@ fn init_repo(dir: &Path) -> (PathBuf, PathBuf) {
     run_git(&bare, &["init", "--bare", "--initial-branch=main"]);
     run_git(
         dir,
-        &["clone", bare.to_str().expect("utf8"), local.to_str().expect("utf8")],
+        &[
+            "clone",
+            bare.to_str().expect("utf8"),
+            local.to_str().expect("utf8"),
+        ],
     );
     run_git(&local, &["checkout", "-B", "main"]);
     std::fs::write(local.join("README.md"), "fleet\n").expect("write readme");
@@ -63,7 +68,8 @@ fn init_repo(dir: &Path) -> (PathBuf, PathBuf) {
 
 /// A NixOS-looking profile symlink tree (no real nix required — only `readlink`).
 fn init_nix_tree(dir: &Path) -> (PathBuf, PathBuf) {
-    let store_path = "/nix/store/wygfia4srpscy67q3ih1dn5n1b4gbqwl-nixos-system-yolo-lxc-27.05.20261209.a349d4b";
+    let store_path =
+        "/nix/store/wygfia4srpscy67q3ih1dn5n1b4gbqwl-nixos-system-yolo-lxc-27.05.20261209.a349d4b";
     let current_system = dir.join("current-system");
     symlink(store_path, &current_system).expect("symlink current-system");
     let profiles = dir.join("nix-profiles");
@@ -75,14 +81,9 @@ fn init_nix_tree(dir: &Path) -> (PathBuf, PathBuf) {
 fn fleet_config(local_repo: &Path, current_system: &Path, profiles: &Path) -> FleetConfig {
     let styx = format!(
         r#"
-repos [
-  {{
-    name "fleet-repo"
-    path "{}"
-    branch "main"
-    auto_sync true
-  }}
-]
+repos (
+  {{ name "fleet-repo", path "{}", branch "main", auto_sync true }}
+)
 nix {{
   enabled true
   platform "nixos"
@@ -152,13 +153,12 @@ async fn kudo_node_serves_fleet_cells_and_jobs_on_one_node_and_one_registry() {
         moco_job::RuleSet::from_seed(moco_job::SeedConfig::default()),
         dir.path(),
     );
-    let registry = Arc::new(
-        kudo_node::open_registry(policy, dir.path(), node_id).expect("registry"),
-    );
+    let registry =
+        Arc::new(kudo_node::open_registry(policy, dir.path(), node_id).expect("registry"));
     let mut connectors = Connectors::new();
     connectors.register(Box::new(JobConnector::new("jobs-0", registry.clone())));
-    let mut mounted = mount_fleet(&config, node_id, registry.clone(), &mut connectors)
-        .expect("mount fleet");
+    let mut mounted =
+        mount_fleet(&config, node_id, registry.clone(), &mut connectors).expect("mount fleet");
     let descriptors = connectors.descriptors();
     let connectors = Arc::new(connectors);
 
@@ -234,7 +234,11 @@ async fn kudo_node_serves_fleet_cells_and_jobs_on_one_node_and_one_registry() {
     let peer = dir.path().join("peer");
     run_git(
         dir.path(),
-        &["clone", bare.to_str().expect("utf8"), peer.to_str().expect("utf8")],
+        &[
+            "clone",
+            bare.to_str().expect("utf8"),
+            peer.to_str().expect("utf8"),
+        ],
     );
     std::fs::write(peer.join("fleet.txt"), "one\n").expect("write");
     run_git(&peer, &["add", "fleet.txt"]);
@@ -364,7 +368,10 @@ async fn kudo_node_serves_fleet_cells_and_jobs_on_one_node_and_one_registry() {
     let mut by_topic: BTreeMap<String, HubEvent> = BTreeMap::new();
     for _ in 0..2 {
         let ev = recv_event(&mut rx2).await;
-        assert!(ev.retained, "a replay-on-subscribe snapshot has retained == true");
+        assert!(
+            ev.retained,
+            "a replay-on-subscribe snapshot has retained == true"
+        );
         assert_eq!(ev.publisher.as_deref(), Some(node_id));
         by_topic.insert(ev.topic.clone(), ev);
     }

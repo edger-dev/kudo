@@ -9,6 +9,16 @@
 //! `KUDO_JOB_CONNECTOR` (default `jobs-0`), and the governance settings
 //! (`KUDO_NODE_RULES`, `KUDO_NODE_ALLOWED_ROOT`, `KUDO_APPROVAL_TIMEOUT`; see
 //! `kudo_node::governance`).
+//!
+//! The embedded fleet (RFC-0008 Slice 4B) is opt-in: `KUDO_FLEET_CONFIG`
+//! (a Styx fleet config file) or `KUDO_FLEET_ENABLED=1` (auto-detect Nix
+//! profile generations, no repos/incus) mounts `repo-0`, `nix-0`, and optional
+//! `incus-0` onto the same `Arc<JobRegistry>` as `jobs-0` and drives the
+//! retained status publisher on the node's own connection. With neither set,
+//! the node behaves exactly as before.
+//!
+//! implements: kudo-node-embeds-fleet-cells
+//! task: hub-fleet-slice-4-kudo
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,10 +47,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| kudo_node::rules::RULES_CONNECTOR.to_string());
     let seed_path = std::env::var("KUDO_NODE_RULES").ok();
 
-    let hub = std::env::args()
+    let hub_addr = std::env::args()
         .nth(1)
-        .or_else(|| std::env::var("HUB_ADDR").ok())
-        .map(HubEndpoint);
+        .or_else(|| std::env::var("HUB_ADDR").ok());
+    let hub = hub_addr.clone().map(HubEndpoint);
     // Every node runs governed; a broken policy stops the start, naming why.
     let policy = kudo_node::governance::policy_from(|k| std::env::var(k).ok())?;
     let allowed_root = policy.allowed_root().to_path_buf();
@@ -67,6 +77,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| PathBuf::from("/var/lib/kudo-node"));
     std::fs::create_dir_all(&state)?;
 
+    // The embedded fleet (RFC-0008 Slice 4B) is opt-in: `KUDO_FLEET_CONFIG` or
+    // `KUDO_FLEET_ENABLED=1`. When neither is set this is `None` and the node
+    // comes up exactly as before.
+    let fleet = kudo_node::fleet::FleetConfig::from_env()?;
+
     let files = FilesConnector::from_env(&state)?;
     let intake = IntakeConnector::from_env()?;
     let mut descriptors = vec![
@@ -90,19 +105,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             kind: ConnectorKind::Other("intake".into()),
         });
     }
-    let config = NodeConfig::new(
-        NodeId(node.clone()),
-        LinkLabel(link),
-        hub,
-        descriptors,
-        env!("CARGO_PKG_VERSION").to_string(),
-    )?;
-    let config = match std::env::var("HUB_AUTH_TOKEN") {
-        Ok(token) => config.with_auth_token(token),
-        Err(_) => config,
-    };
-    // Fail fast on an address that could never be dialed, rather than retrying
-    // forever against a typo.
+    // `NodeConfig` is created below, once every connector (job, rules,
+    // puppets, files, intake, and the optional fleet cells) is registered, so
+    // the descriptors it advertises are exactly what the link actually serves.
 
     // The registry is created here and lives as long as the daemon. Jobs
     // outlive any one client, which is the property the whole substrate exists
@@ -192,7 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
     let puppet_gc = Arc::new(kudo_node::puppet_gc::PuppetGc::from_env(state.clone()));
     let liveness_client = Arc::new(kudo_node::puppet_gc::HubLivenessClient::new(
-        config.hub.clone(),
+        HubEndpoint(hub_addr.unwrap_or_default()),
         std::env::var("HUB_AUTH_TOKEN").ok(),
     ));
     connectors.register(Box::new(
@@ -207,6 +212,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         connectors.register(Box::new(connector));
     }
     connectors.register(Box::new(files));
+
+    // Mount the embedded fleet cells (RFC-0008 Slice 4B), sharing the *same*
+    // `Arc<JobRegistry>` as `jobs-0`, so fleet mutations are ordinary governed
+    // jobs with the audit log and live tailing. When neither fleet env var is
+    // set this is `None` and the advertised descriptors are unchanged.
+    let fleet = match fleet {
+        Some(cfg) => Some(kudo_node::fleet::mount_fleet(
+            &cfg,
+            &node,
+            registry.clone(),
+            &mut connectors,
+        )?),
+        None => None,
+    };
+    // The advertised descriptors are exactly what the link serves, including
+    // the fleet cells when they are mounted.
+    descriptors.extend(connectors.descriptors());
+    let config = NodeConfig::new(
+        NodeId(node.clone()),
+        LinkLabel(link),
+        hub,
+        descriptors,
+        env!("CARGO_PKG_VERSION").to_string(),
+    )?;
+    let config = match std::env::var("HUB_AUTH_TOKEN") {
+        Ok(token) => config.with_auth_token(token),
+        Err(_) => config,
+    };
     let connectors = Arc::new(connectors);
 
     println!(
@@ -272,7 +305,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.link.0.clone(),
         backoff.clone(),
     );
-    if matches!(config.hub.0.split_once("://"), Some(("ws" | "wss", _))) {
+    if let Some(mounted) = fleet {
+        // **The embedded fleet path.** The node still dials exactly as it always
+        // has — same backoff, same logger, same TCP/WS transport — but each
+        // established connection also drives the retained status publisher on
+        // the node's own `ConsumerApi` lane, so `fleet.<node>.<cell>` snapshots
+        // and the `jobs-0`/`repo-0`/`nix-0`/`incus-0` RPCs share one link and
+        // one `node_id`.
+        run_reconnect_with_fleet(&config, connectors, &backoff, &mut reconnect_log, mounted).await;
+    } else if matches!(config.hub.0.split_once("://"), Some(("ws" | "wss", _))) {
         node::reconnect::run_with(
             &config,
             connectors,
@@ -332,6 +373,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     supervising.abort();
     Ok(())
+}
+
+/// The reconnect loop for a node with the embedded fleet mounted.
+///
+/// Mirrors `node::reconnect::run_with` (same backoff, same logger, same
+/// TCP/WebSocket dialing) but, on every established and registered connection,
+/// runs [`moco_hub::run_connected_session`] so the retained status publisher
+/// drives `fleet.<node>.<cell>` over the node's own connection until the hub
+/// goes away, then re-dials. `run_with` tears the connection down before its
+/// observer runs, so the fleet path drives the loop directly to keep the
+/// connection open for the publisher session.
+async fn run_reconnect_with_fleet(
+    config: &NodeConfig,
+    connectors: Arc<Connectors>,
+    backoff: &Backoff,
+    reconnect_log: &mut ReconnectLogger,
+    mut mounted: kudo_node::fleet::MountedFleet,
+) {
+    let use_ws = matches!(config.hub.0.split_once("://"), Some(("ws" | "wss", _)));
+    let mut failures: u32 = 0;
+    loop {
+        let delay = backoff.delay(failures);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+
+        let connected = if use_ws {
+            match node::websocket::dial(&config.hub).await {
+                Ok(Some(link)) => {
+                    node::serve_and_register_with(link, config, Arc::clone(&connectors)).await
+                }
+                Ok(None) => {
+                    failures = failures.saturating_add(1);
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("dial target became invalid: {e}");
+                    std::process::exit(1)
+                }
+            }
+        } else {
+            match node::tcp::dial(&config.hub).await {
+                Ok(Some(link)) => {
+                    node::serve_and_register_with(link, config, Arc::clone(&connectors)).await
+                }
+                Ok(None) => {
+                    failures = failures.saturating_add(1);
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("dial target became invalid: {e}");
+                    std::process::exit(1)
+                }
+            }
+        };
+
+        match connected {
+            Ok(connection) => {
+                failures = 0;
+                if let Err(err) = moco_hub::run_connected_session(
+                    &connection,
+                    config,
+                    &mounted.publisher,
+                    mounted.interval,
+                    &mut mounted.trigger_rx,
+                )
+                .await
+                {
+                    eprintln!("kudo-node fleet session error: {err}");
+                    let _ = connection.shutdown();
+                    connection.closed().await;
+                }
+                if let Some(line) = reconnect_log.format(&DialOutcome::ConnectedThenDropped) {
+                    eprintln!("{line}");
+                }
+            }
+            Err(err) => {
+                failures = failures.saturating_add(1);
+                if let Some(line) = reconnect_log.format(&DialOutcome::Failed(err)) {
+                    eprintln!("{line}");
+                }
+            }
+        }
+    }
 }
 
 /// Rate-limited journal formatter for hub reconnect outcomes.

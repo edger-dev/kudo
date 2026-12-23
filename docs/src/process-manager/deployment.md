@@ -95,6 +95,12 @@ remote one.
 
 **`kudo-node`** — `MOCO_DIR` (state directory), `NODE_ID` (defaults to the
 hostname; a shim on the machine reads it too, to know its own node), `NODE_LINK` (default `stable`), `HUB_ADDR` (or argv[1]),
+`KUDO_FLEET_CONFIG` (path to a Styx fleet config file — `repos`, `nix`,
+`incus`, `status_interval_secs`, `proxy_env`, the same shape as `moco-node`'s
+config — to embed the RFC-0008 fleet cells `repo-0`, `nix-0`, `incus-0` under
+this node and publish retained `fleet.<node>.<cell>` snapshots),
+`KUDO_FLEET_ENABLED=1` (auto-detect Nix profile generations only, no repos or
+incus), `KUDO_FLEET_STATUS_INTERVAL_SECS` (default `60`),
 `KUDO_JOB_CONNECTOR` (default `jobs-0`), `KUDO_RULES_CONNECTOR` (default
 `rules-0`; the read-only effective-rules capability), `KUDO_PTY_HOLDER`,
 `MOCO_PORT_RANGE` (default `10000-19999`), `KUDO_FILES_INCOMING` (default
