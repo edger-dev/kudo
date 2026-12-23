@@ -759,6 +759,7 @@ async fn puppet_notify_sends_started_and_deduped_waiting_over_hub() {
     let messages = driver.take_session_messages().unwrap();
     assert_eq!(messages.len(), 3, "{messages:?}");
     assert_eq!(messages[0].body, "PUPPET STATUS #3: started");
+    assert!(messages.iter().all(|message| message.from.id == "tgt"));
     let status = shim(&store, &["puppet", "status", "--session", "tgt"]);
     let status = String::from_utf8(status.stdout).unwrap();
     assert!(
@@ -775,6 +776,74 @@ async fn puppet_notify_sends_started_and_deduped_waiting_over_hub() {
         messages[2].body.chars().count(),
         "PUPPET STATUS #3: waiting — ".chars().count() + 200
     );
+}
+
+/// A CLI send made for a target keeps that target's authenticated identity.
+/// implements: 807bd4db135f1dc426af8d8bb4847e371411820155fcacfd4ddbd0d79a294d0f
+#[tokio::test(flavor = "multi_thread")]
+async fn puppet_send_reuses_the_recorded_target_identity() {
+    let listener = hub::HubListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().to_string();
+    let _server = tokio::spawn(listener.serve(hub::ServedHub::new().with_auth_token("secret")));
+    let driver = kudo_shim::HubClient::dial_session_with_token(
+        &addr,
+        "secret",
+        SessionInfo {
+            id: "driver".into(),
+            node: "n".into(),
+            harness: "test".into(),
+            workspace: "/w".into(),
+            context: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let store = store();
+    let env_file = store.join("hub.env");
+    std::fs::write(
+        &env_file,
+        format!("KUDO_HUB_ADDR={addr}\nHUB_AUTH_TOKEN=secret\n"),
+    )
+    .unwrap();
+    let target = SessionInfo {
+        id: "target-id".into(),
+        node: "yolo".into(),
+        harness: "claude".into(),
+        workspace: "/w".into(),
+        context: None,
+    };
+    kudo_shim::puppet::save_hub_hint(
+        &parent(&store),
+        "target-id",
+        &addr,
+        Some(&env_file),
+        Some(&target),
+    )
+    .unwrap();
+
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "send",
+            "--session",
+            "target-id",
+            "--target",
+            "driver",
+            "--id",
+            "reply-1",
+            "--body",
+            "PUPPET OK",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let messages = driver.take_session_messages().unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].from.id, "target-id");
+    assert_eq!(messages[0].id, "reply-1");
+    assert_eq!(messages[0].body, "PUPPET OK");
 }
 
 #[test]
