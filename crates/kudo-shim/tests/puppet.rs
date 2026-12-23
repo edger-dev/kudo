@@ -1539,6 +1539,31 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
         "puppet.5da9edfc.f9ffe14e.claude-deepseek.kudo"
     );
 
+    // A stale wrapper environment must not repeat a rename already recorded in
+    // the durable name file.
+    // implements: 78596d9e4dec7d76906140f5a45ffd022835690833c4b2453b78a7a561f8f208@78596d9e4dec7d76906140f5a45ffd022835690833c4b2453b78a7a561f8f208
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::5da9edfc-fc26",
+            "--seq",
+            "1",
+        ])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("PATH", &bin_dir)
+        .env("ZELLIJ", "0")
+        .env("ZELLIJ_SESSION_NAME", "puppet.claude-deepseek.kudo.ab12")
+        .env("KUDO_PUPPET_LABEL", "claude-deepseek")
+        .env("KUDO_PUPPET_DIR", "kudo")
+        .env("KUDO_PUPPET_NAME_FILE", &name_file)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
     // Re-pair with a new controller while zellij fails: still exits 0, logs to
     // stderr, and leaves KUDO_PUPPET_NAME_FILE untouched.
     let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
@@ -1585,6 +1610,75 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
             "action rename-session puppet.11223344.f9ffe14e.claude-deepseek.kudo",
         ]
     );
+}
+
+// implements: cf29a23e5ca2cb0b35adb84a7ff9b03e74e920cf0d3d983c504b92f754fff219@cf29a23e5ca2cb0b35adb84a7ff9b03e74e920cf0d3d983c504b92f754fff219
+#[test]
+fn puppet_state_times_out_hanging_zellij_and_still_records_state() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let store = store();
+    let bin_dir = store.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let log_file = store.join("zellij.log");
+    let fake_zellij = bin_dir.join("zellij");
+    std::fs::write(
+        &fake_zellij,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nwhile :; do :; done\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_zellij).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_zellij, perms).unwrap();
+
+    let session = "target-zellij-timeout";
+    enable(&store, session, "target", Some("123456"));
+    let name_file = store.join("zellij-session-name");
+    std::fs::write(&name_file, "puppet.claude-deepseek.kudo.ab12").unwrap();
+
+    let started = Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet",
+            "state",
+            "--session",
+            session,
+            "--controller",
+            "hub::5da9edfc-fc26",
+            "--seq",
+            "7",
+        ])
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("PATH", &bin_dir)
+        .env("ZELLIJ", "0")
+        .env("ZELLIJ_SESSION_NAME", "puppet.claude-deepseek.kudo.ab12")
+        .env("KUDO_PUPPET_LABEL", "claude-deepseek")
+        .env("KUDO_PUPPET_DIR", "kudo")
+        .env("KUDO_PUPPET_NAME_FILE", &name_file)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(15),
+        "rename should time out after about five seconds, took {elapsed:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("zellij rename-session timed out"),
+        "expected timeout warning: {out:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&name_file).unwrap(),
+        "puppet.claude-deepseek.kudo.ab12",
+        "timed-out rename must leave KUDO_PUPPET_NAME_FILE untouched"
+    );
+    let state = kudo_shim::puppet::load(&parent(&store), session).unwrap();
+    assert_eq!(state.controller.as_deref(), Some("hub::5da9edfc-fc26"));
+    assert_eq!(state.seq, 7);
 }
 
 #[test]
