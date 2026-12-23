@@ -45,6 +45,8 @@ usage:
                                  merge or remove the wake and status hooks
   kudo-shim puppet notify <user-prompt-submit|notification> [--session <id>]
                                  report target started/waiting status (hook)
+  kudo-shim puppet send [--session <id>] --target <id> --body <text> [--id <id>]
+                                 send with this session's recorded identity
   kudo-shim --version | --help
 ";
 
@@ -319,10 +321,8 @@ fn install_wake_hook(args: &[String]) -> i32 {
 /// `kudo-shim puppet notify <event>`: best-effort target status to the driver.
 /// Inert (exit 0, no output) without target+controller state or a reachable hub.
 async fn run_puppet_notify(args: &[String]) -> i32 {
-    use hub_protocol::SigningKey;
     use kudo_shim::puppet::{
-        NotifyStatus, classify_notify, load_hub_hint, record_waiting_sent, try_lock_notify,
-        waiting_already_sent,
+        NotifyStatus, classify_notify, record_waiting_sent, try_lock_notify, waiting_already_sent,
     };
 
     let Some(event) = args.first().map(String::as_str) else {
@@ -423,14 +423,42 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
         }
         notify_lock = Some((lock, *seq, message.clone()));
     }
-    let (hint_addr, hint_env, hint_info) = load_hub_hint(&parent, &session);
+    let Ok(message_id) = kudo_agent::new_lease_id() else {
+        return 0;
+    };
+    if send_recorded_session(
+        &parent,
+        &session,
+        controller,
+        format!("puppet-status-{message_id}"),
+        status.body(),
+    )
+    .await
+    .is_ok()
+        && let Some((_lock, seq, message)) = notify_lock
+    {
+        record_waiting_sent(&parent, &session, seq, &message);
+    }
+    0
+}
+
+// implements: 807bd4db135f1dc426af8d8bb4847e371411820155fcacfd4ddbd0d79a294d0f
+async fn send_recorded_session(
+    parent: &std::path::Path,
+    session: &str,
+    target: String,
+    message_id: String,
+    body: String,
+) -> Result<(), String> {
+    use hub_protocol::SigningKey;
+    use kudo_shim::puppet::load_hub_hint;
+
+    let (hint_addr, hint_env, hint_info) = load_hub_hint(parent, session);
     let addr = std::env::var("KUDO_HUB_ADDR")
         .ok()
         .filter(|value| !value.is_empty())
-        .or(hint_addr);
-    let Some(addr) = addr else {
-        return 0;
-    };
+        .or(hint_addr)
+        .ok_or_else(|| "no hub address recorded for this session".to_owned())?;
     let file_vars = hint_env
         .or_else(kudo_shim::puppet::default_hub_env)
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -454,30 +482,15 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
             .map(std::sync::Arc::new)
     });
     let access = file_var("CF_ACCESS_CLIENT_ID").zip(file_var("CF_ACCESS_CLIENT_SECRET"));
-    let info = hint_info.unwrap_or_else(|| {
-        kudo_agent::session_info(
-            Some(&session),
-            kudo_agent::env::node_name(),
-            "claude".into(),
-            std::env::current_dir()
-                .map(|path| path.display().to_string())
-                .unwrap_or_default(),
-            None,
-        )
-        .unwrap_or_else(|_| hub_protocol::SessionInfo {
-            id: session.clone(),
-            node: kudo_agent::env::node_name(),
-            harness: "claude".into(),
-            workspace: String::new(),
-            context: None,
-        })
+    let info = hint_info.unwrap_or_else(|| hub_protocol::SessionInfo {
+        id: session.to_owned(),
+        node: kudo_agent::env::node_name(),
+        harness: "unknown".into(),
+        workspace: std::env::current_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default(),
+        context: None,
     });
-    let Ok(message_id) = kudo_agent::new_lease_id() else {
-        return 0;
-    };
-    let body = status.body();
-    // One budget for the whole exchange — dial, send, and any internal redial.
-    let budget = Duration::from_secs(3);
     let exchange = async {
         let hub = kudo_shim::HubClient::dial_session_with_credentials(
             &addr,
@@ -486,16 +499,53 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
             signing_key,
             access,
         )
-        .await?;
-        hub.send_session(controller, format!("puppet-status-{message_id}"), body)
+        .await
+        .map_err(|error| error.to_string())?;
+        hub.send_session(target, message_id, body)
             .await
+            .map_err(|error| error.to_string())
     };
-    if let Ok(Ok(())) = tokio::time::timeout(budget, exchange).await
-        && let Some((_lock, seq, message)) = notify_lock
+    tokio::time::timeout(Duration::from_secs(3), exchange)
+        .await
+        .map_err(|_| "session send timed out".to_owned())?
+}
+
+async fn run_puppet_send(args: &[String]) -> i32 {
+    let Ok((session, parent)) = puppet_target(args) else {
+        return 2;
+    };
+    let (Some(target), Some(body)) = (arg_value(args, "--target"), arg_value(args, "--body")) else {
+        eprintln!("usage: kudo-shim puppet send [--session <id>] --target <id> --body <text> [--id <id>]");
+        return 2;
+    };
+    let message_id = match arg_value(args, "--id") {
+        Some(id) => id.to_owned(),
+        None => match kudo_agent::new_lease_id() {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("cannot create message id: {error}");
+                return 1;
+            }
+        },
+    };
+    match send_recorded_session(
+        &parent,
+        &session,
+        target.to_owned(),
+        message_id.clone(),
+        body.to_owned(),
+    )
+    .await
     {
-        record_waiting_sent(&parent, &session, seq, &message);
+        Ok(()) => {
+            println!("delivered {message_id}");
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
     }
-    0
 }
 
 /// `kudo-shim puppet line [--session <id>] [--no-cache]`: compact status line
@@ -686,6 +736,9 @@ async fn run_puppet(args: &[String]) -> i32 {
     };
     if command == "notify" {
         return run_puppet_notify(&args[1..]).await;
+    }
+    if command == "send" {
+        return run_puppet_send(&args[1..]).await;
     }
     if command == "line" {
         return run_puppet_line(&args[1..]).await;
