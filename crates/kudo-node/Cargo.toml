@@ -23,6 +23,11 @@ jiff = { workspace = true }
 hub-protocol = { workspace = true }
 node = { workspace = true }
 moco-job = { workspace = true }
+moco-repo = { workspace = true }
+moco-nix = { workspace = true }
+moco-incus = { workspace = true }
+moco-hub = { workspace = true }
+facet-styx = { workspace = true }
 tokio = { workspace = true }
 rustls = { version = "0.23", features = ["ring"] }
 serde = { workspace = true }
@@ -32,3 +37,4 @@ vox = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 hub = { workspace = true }
+tempfile = "3"

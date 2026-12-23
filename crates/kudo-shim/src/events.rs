@@ -35,7 +35,7 @@ pub fn publish(addr: &str, topic: String, payload: Vec<u8>) -> bool {
                 .open_lane()
                 .await
                 .ok()?;
-        client.publish(HubEvent { topic, payload }).await.ok()
+        client.publish(HubEvent::new(topic, payload)).await.ok()
     };
     std::thread::scope(|scope| {
         scope

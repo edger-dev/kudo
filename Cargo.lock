@@ -3567,7 +3567,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 [[package]]
 name = "hub"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=87f26a4#87f26a4ff3714c088cc42cbdfb99d486928c1cc3"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "hub-protocol",
  "rustls",
@@ -3579,7 +3579,7 @@ dependencies = [
 [[package]]
 name = "hub-protocol"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=87f26a4#87f26a4ff3714c088cc42cbdfb99d486928c1cc3"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "facet 0.50.0-rc.5",
  "ring",
@@ -4234,6 +4234,7 @@ version = "0.1.0"
 dependencies = [
  "facet 0.50.0-rc.5",
  "facet-json 0.50.0-rc.5",
+ "facet-styx 1.0.1",
  "hub",
  "hub-protocol",
  "jiff",
@@ -4241,11 +4242,16 @@ dependencies = [
  "kudo-context",
  "kudo-files",
  "kudo-intake",
+ "moco-hub",
+ "moco-incus",
  "moco-job",
+ "moco-nix",
+ "moco-repo",
  "node",
  "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "vox",
 ]
@@ -4514,7 +4520,7 @@ dependencies = [
 [[package]]
 name = "moco-core"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=caa6457#caa6457f42a4547439a8d2699adf28d615e56331"
+source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
 dependencies = [
  "facet 0.43.2",
  "moco-internals",
@@ -4522,9 +4528,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "moco-hub"
+version = "0.1.0-dev"
+source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+dependencies = [
+ "hub-protocol",
+ "moco-incus",
+ "moco-job",
+ "moco-nix",
+ "moco-repo",
+ "node",
+ "tokio",
+ "vox",
+]
+
+[[package]]
+name = "moco-incus"
+version = "0.1.0-dev"
+source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+dependencies = [
+ "facet 0.43.2",
+ "facet-styx 1.0.1",
+ "moco-core",
+ "moco-job",
+ "serde_json",
+]
+
+[[package]]
 name = "moco-internals"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=caa6457#caa6457f42a4547439a8d2699adf28d615e56331"
+source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
 dependencies = [
  "facet 0.43.2",
  "facet-styx 1.0.1",
@@ -4534,9 +4567,11 @@ dependencies = [
 [[package]]
 name = "moco-job"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=caa6457#caa6457f42a4547439a8d2699adf28d615e56331"
+source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
 dependencies = [
  "facet 0.43.2",
+ "facet-format 0.43.2",
+ "facet-reflect 0.43.2",
  "facet-styx 1.0.1",
  "moco-core",
  "nix",
@@ -4546,9 +4581,20 @@ dependencies = [
 [[package]]
 name = "moco-macros"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=caa6457#caa6457f42a4547439a8d2699adf28d615e56331"
+source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
 dependencies = [
  "moco-internals",
+]
+
+[[package]]
+name = "moco-nix"
+version = "0.1.0-dev"
+source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+dependencies = [
+ "facet 0.43.2",
+ "facet-styx 1.0.1",
+ "moco-core",
+ "moco-job",
 ]
 
 [[package]]
@@ -4557,6 +4603,17 @@ version = "0.1.0-dev"
 source = "git+https://github.com/edger-dev/moco?rev=4117c76#4117c764916b0b25b3276c2ffaa194598578a8ea"
 dependencies = [
  "blake3",
+]
+
+[[package]]
+name = "moco-repo"
+version = "0.1.0-dev"
+source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+dependencies = [
+ "facet 0.43.2",
+ "facet-styx 1.0.1",
+ "moco-core",
+ "moco-job",
 ]
 
 [[package]]
@@ -4633,7 +4690,7 @@ dependencies = [
 [[package]]
 name = "node"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=87f26a4#87f26a4ff3714c088cc42cbdfb99d486928c1cc3"
+source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
 dependencies = [
  "facet 0.50.0-rc.5",
  "facet-json 0.50.0-rc.5",
