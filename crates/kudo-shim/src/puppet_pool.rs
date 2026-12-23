@@ -187,7 +187,21 @@ pub async fn claim(
             .await?
             .into_iter()
             .any(|session| session.id == claimed.entry.target);
-        if live {
+        let ready_now = crate::puppets::ready(
+            hub,
+            crate::Target::node(&key.node),
+            crate::puppets::DEFAULT_PUPPETS_CONNECTOR,
+            claimed.entry.job.clone(),
+        )
+        .await?
+        .ready;
+        let still_ready = ready_now.is_some_and(|ready| {
+            ready.session == claimed.entry.target
+                && ready.code == claimed.entry.code
+                && ready.shim == claimed.entry.shim
+                && ready.config == claimed.entry.config
+        });
+        if live && still_ready {
             let started = crate::jobs::Started {
                 id: claimed.entry.job.clone(),
                 waiting: false,
@@ -242,13 +256,7 @@ pub async fn claim(
 }
 
 struct FillGuard {
-    path: PathBuf,
-}
-
-impl Drop for FillGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+    _file: std::fs::File,
 }
 
 fn fill_guard(pool: &Path, key: &PoolKey) -> Result<FillGuard, String> {
@@ -257,12 +265,15 @@ fn fill_guard(pool: &Path, key: &PoolKey) -> Result<FillGuard, String> {
     key.hash(&mut hash);
     current_shim().hash(&mut hash);
     let path = pool.join(format!(".{:016x}.fill", hash.finish()));
-    std::fs::OpenOptions::new()
-        .create_new(true)
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
         .write(true)
+        .truncate(false)
         .open(&path)
         .map_err(|error| error.to_string())?;
-    Ok(FillGuard { path })
+    file.try_lock().map_err(|error| error.to_string())?;
+    Ok(FillGuard { _file: file })
 }
 
 fn has_idle(pool: &Path, key: &PoolKey, shim: &str, config: &str) -> bool {

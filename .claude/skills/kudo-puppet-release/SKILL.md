@@ -5,17 +5,11 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
 
 # kudo-puppet-release — let one target go
 
-1. `kudo-shim puppet status` prints this session's `code`, `target`, `nonce`,
-   and one `peer=<id> code=<code> seq=<n>` line per target (with `job=<job-id>
-   node=<node>` appended for targets started via `/kudo-puppet-spawn`). Always
-   select the target by **session id**, never by node label (a session's
-   reported node need not match the spawning node):
-   - Use the `<session>` argument when YJ gave one.
-   - Otherwise use the top-level `target=` (the most recently recorded target).
-   - If that is empty and there is no `peer=` line, ask YJ which session to
-     release; if `code` is empty, ask for it.
-   - Read that target's six-digit `code` (and any recorded `job=`, `node=`, and
-     `owner=`) from its `peer=` line (falling back to the top-level `code=`).
+1. `kudo-shim puppet status` prints one `peer=<id> code=<code> seq=<n>` line per
+   target, with any `job=`, `node=`, worktree, and `owner=`. Select by exact
+   session id: use `<session>` when given, otherwise the top-level `target=`.
+   If neither identifies a target, ask YJ. Read the target's code and recorded
+   job fields now; pool release needs the peer record.
 
 2. Tell the target:
 
@@ -27,53 +21,32 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    }
    ```
 
-   The target answers `PUPPET BYE`. If it does, end the turn once to let the
-   wake deliver the BYE and show it to YJ (agy / kimi: make sure the background
-   waiter is running first; in agy, if it returns the BYE inline, that is the
-   wake).
-   On that wake, continue with step 3. If no BYE has arrived after **one**
-   turn, do **not** wait any longer: note that no BYE arrived and proceed
-   immediately to steps 3 and 4 (release the peer, `job_kill` the recorded job,
-   and confirm with `job_list`).
+   End one turn so the wake can deliver `PUPPET BYE` (arm the agy/Kimi waiter
+   first). If no BYE arrives after that turn, note it and continue; do not wait
+   longer.
 
-3. Release that target's state (remembering any `job=` and `node=` read in
-   step 1):
+3. Kill the recorded job before releasing its peer state:
+   - With `owner=`, call `puppet_pool_release { "target": "<target>" }`, or
+     without MCP run `kudo-shim puppet pool-release --target <target>`. This
+     uses the fixed pool owner from any driver cwd.
+   - With `job=`/`node=` and no owner, call `job_kill(node, id)`.
+   - With no recorded job, there is nothing to kill.
+   - Confirm terminal state with `job_list(node=...)`, retrying once if needed.
+     Do not call `job_tail` on a puppet job. Killing the wrapper also cleans up
+     its zellij session; QUIT alone leaves the agent process running.
+
+4. Release the peer:
 
    ```
    kudo-shim puppet release --target <target>
    ```
 
-   - If other targets remain, it prints `remaining=…` and keeps puppet mode and
-     the mail wake active for them.
-   - When the last target is released, it prints `puppet off. id=…` and clears
-     puppet mode so the waiter exits.
+   It prints any `remaining=` targets and keeps the wake for them, or clears
+   drive mode when none remain.
 
-4. If the target's `peer=` line recorded a spawned `job=<job-id>` and
-   `node=<node>`, kill that job now and confirm it ended:
+5. Report `released <target>`, whether the job ended, and any remaining targets.
 
-   - With `owner=<path>`, call `puppet_pool_release { "target": "<target>" }`;
-     without MCP, run `kudo-shim puppet pool-release --target <target>`. This
-     kills through the fixed pool owner from any driver cwd.
-   - Otherwise call `job_kill(node="<node>", id="<job-id>")`.
-   - Confirm it reached a terminal state with `job_list(node="<node>")` (retry
-     once after a few seconds if still stopping, and report to YJ if it did not
-     end). Do not call `job_tail` on a puppet job.
-   - Why: `PUPPET QUIT` alone only leaves puppet mode and leaves the spawned
-     agent process — and for a puppet launched through the `zellij-puppet`
-     wrapper, its zellij session — running. `job_kill` stops the job and
-     triggers the `zellij-puppet` wrapper's trap to delete its zellij session.
-   - If no `job=` was recorded (a puppet YJ started manually), skip this step:
-     release behaves exactly as before.
-
-5. Tell YJ `released <target>` (and whether its spawned job ended; plus
-   `still driving <others>`, or `drive off.` when none remain).
-
-If a `PUPPET BYE` arrives without this skill being used, that target left on
-its own: tell YJ, note any recorded `job=`/`node=` from `kudo-shim puppet
-status`, run `kudo-shim puppet release --target <target>` (or `kudo-shim puppet
-disable` if it was not recorded), and kill its recorded job with
-`puppet_pool_release` when `owner=` is present or `job_kill` otherwise. Stop
-forwarding prompts to it. If YJ wants to stop driving **all** targets at
-once, note any recorded `job=`/`node=` pairs, send `QUIT` to each target, run
-`kudo-shim puppet disable`, and release each recorded job with
-`puppet_pool_release` when it has `owner=`, otherwise `job_kill`.
+If `PUPPET BYE` arrives without this skill being used, stop forwarding prompts,
+kill the recorded job using step 3, then release the peer using step 4. To stop
+all targets, send QUIT to each, kill each recorded job while its peer record is
+still available, then run `kudo-shim puppet disable`.

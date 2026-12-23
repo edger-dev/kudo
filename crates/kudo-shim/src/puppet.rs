@@ -406,6 +406,11 @@ pub fn disable(parent: &Path, session: &str) {
     let _ = std::fs::remove_file(notify_lock_path(parent, session));
     let _ = std::fs::remove_file(progress_path(parent, session));
     let _ = std::fs::remove_file(line_cache_path(parent, session));
+    if let Some(controller) = std::env::var_os("KUDO_PUPPET_CONTROLLER_FILE") {
+        let _ = std::fs::remove_file(kudo_agent::puppet_ready::ready_path(
+            &PathBuf::from(controller),
+        ));
+    }
 }
 
 /// A six-digit code: four bytes from the kernel, or the clock as a fallback.

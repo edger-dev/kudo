@@ -235,8 +235,9 @@ back to an ordinary spawn.
 Pool jobs are owned by an explicit fixed pool directory through
 `WireCaller::Session`, without changing the shim process's cwd. The claimed peer
 records `owner=`. Release calls `puppet_pool_release {target}` (or `kudo-shim
-puppet pool-release --target <id>`) after QUIT/state release, so the kill works
-from any driver cwd; ordinary spawned jobs still use `job_kill`.
+puppet pool-release --target <id>`) after QUIT and before releasing the peer
+state, so the kill works from any driver cwd; ordinary spawned jobs still use
+`job_kill`.
 
 Node GC distinguishes pooled idle jobs from abandoned ordinary spawns. Pooled
 unpaired jobs survive the normal ten-minute unpaired timeout but expire after
