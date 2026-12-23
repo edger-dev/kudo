@@ -25,3 +25,5 @@ result-*
 # jig skills symlinked into place by the nix devShell
 .claude/skills/jig
 /.dev
+.claude/.settings.local.json.lock
+.claude/state/
