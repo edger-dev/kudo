@@ -5,6 +5,7 @@
 
 pub mod env;
 pub mod puppet_progress;
+pub mod puppet_ready;
 pub mod session;
 
 pub use env::SessionSetup;

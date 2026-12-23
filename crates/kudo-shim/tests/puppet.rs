@@ -133,10 +133,11 @@ fn puppet_enter_sets_up_drains_and_publishes_readiness_atomically() {
     let again = run();
     assert!(again.status.success(), "{again:?}");
     assert!(mailbox.has_messages().unwrap(), "re-entry drained HELLO");
-    assert_eq!(
-        std::fs::read_to_string(controller.with_extension("ready.json")).unwrap(),
-        serde_json::to_string_pretty(&ready).unwrap() + "\n"
-    );
+    let after: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(controller.with_extension("ready.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after, ready);
 }
 
 /// Enable/status/state/disable round-trip the role, code, controller and seq.

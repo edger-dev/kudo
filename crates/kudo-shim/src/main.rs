@@ -35,8 +35,10 @@ usage:
   kudo-shim wait-message [--session <id>] [--window <secs>]
                                  block until the session has mail, then exit 2
                                  with it (a Stop hook's asyncRewake)
-  kudo-shim puppet <enable|disable|status|state|release> [--session <id>]
+  kudo-shim puppet <enable|enter|disable|status|state|release> [--session <id>]
                                  enter, leave or inspect puppet mode
+  kudo-shim puppet enter [--session <id>] --harness <name> [--code 123456]
+                                 perform launcher setup and publish readiness
   kudo-shim puppet state --target <id> [--code <code>] [--seq <n>] [--job <id>] [--node <node>] [--worktree <path>] [--branch <branch>]
                                  record a driven target's code, prompt seq, and optional spawned job
   kudo-shim puppet release [--target <id>] [--session <id>]
@@ -316,6 +318,132 @@ fn install_wake_hook(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+// implements: 535549be98266c055385281f0aff1911fcc3da7131229923650f348ca2325be5
+fn run_puppet_enter(args: &[String]) -> i32 {
+    let (session, parent) = match puppet_target(args) {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
+    let Some(harness) = arg_value(args, "--harness") else {
+        eprintln!("puppet enter needs --harness <claude|agy|kimi|dsh>");
+        return 2;
+    };
+    let requested_code = match arg_value(args, "--code") {
+        Some(raw) => match normalized_code(raw) {
+            Some(code) => Some(code),
+            None => {
+                eprintln!("a code is six digits, 000000–999999");
+                return 2;
+            }
+        },
+        None => None,
+    };
+    let existing = kudo_shim::puppet::load(&parent, &session);
+    if existing
+        .as_ref()
+        .is_some_and(|state| state.role != Some(kudo_shim::puppet::Role::Target))
+    {
+        eprintln!("this session is already in drive mode");
+        return 2;
+    }
+    if let (Some(state), Some(code)) = (&existing, &requested_code)
+        && state.code.as_ref() != Some(code)
+    {
+        eprintln!("this target already has a different code");
+        return 2;
+    }
+    let state = match existing {
+        Some(state) => state,
+        None => match kudo_shim::puppet::enable(
+            &parent,
+            &session,
+            kudo_shim::puppet::Role::Target,
+            requested_code,
+        ) {
+            Ok(state) => {
+                if let Err(error) = kudo_agent::SessionMailbox::new(&parent, &session).take() {
+                    eprintln!("cannot drain old mail: {error}");
+                    return 1;
+                }
+                state
+            }
+            Err(error) => {
+                eprintln!("cannot enter puppet mode: {error}");
+                return 1;
+            }
+        },
+    };
+    let Some(code) = state.code.clone() else {
+        eprintln!("target state has no code");
+        return 1;
+    };
+    if harness == "claude" {
+        let settings = std::env::current_dir()
+            .unwrap_or_default()
+            .join(".claude/settings.local.json");
+        if let Err(error) = kudo_shim::puppet::install_puppet_hooks(&settings, None) {
+            eprintln!("cannot install Claude hooks: {error}");
+            return 1;
+        }
+    }
+    if let Ok(addr) = std::env::var("KUDO_HUB_ADDR")
+        && !addr.is_empty()
+    {
+        let info = hub_protocol::SessionInfo {
+            id: session.clone(),
+            node: kudo_agent::env::node_name(),
+            harness: harness.to_owned(),
+            workspace: std::env::current_dir()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            context: None,
+        };
+        if let Err(error) = kudo_shim::puppet::save_hub_hint(
+            &parent,
+            &session,
+            &addr,
+            kudo_shim::puppet::default_hub_env().as_deref(),
+            Some(&info),
+        ) {
+            eprintln!("cannot record hub identity: {error}");
+            return 1;
+        }
+    }
+    if let Some(controller) = std::env::var_os("KUDO_PUPPET_CONTROLLER_FILE") {
+        let controller = std::path::PathBuf::from(controller);
+        let mut record = kudo_agent::puppet_ready::ReadyRecord {
+            session: session.clone(),
+            code: code.clone(),
+            shim: std::env::current_exe()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            config: std::env::var("KUDO_PUPPET_CONFIG").unwrap_or_default(),
+            entered_at: u64::try_from(unix_now()).unwrap_or(0),
+        };
+        let current = kudo_agent::puppet_ready::read(&controller).ok().flatten();
+        if let Some(current) = current {
+            let unchanged = current.session == record.session
+                && current.code == record.code
+                && current.shim == record.shim
+                && current.config == record.config;
+            if unchanged {
+                record.entered_at = current.entered_at;
+            } else if let Err(error) = kudo_agent::puppet_ready::publish(&controller, &record) {
+                eprintln!("cannot publish readiness: {error}");
+                return 1;
+            }
+        } else if let Err(error) = kudo_agent::puppet_ready::publish(&controller, &record) {
+            eprintln!("cannot publish readiness: {error}");
+            return 1;
+        }
+    }
+    println!("puppet on. id: {session}  code: {code}");
+    0
 }
 
 /// `kudo-shim puppet notify <event>`: best-effort target status to the driver.
@@ -734,6 +862,9 @@ async fn run_puppet(args: &[String]) -> i32 {
         );
         return 2;
     };
+    if command == "enter" {
+        return run_puppet_enter(&args[1..]);
+    }
     if command == "notify" {
         return run_puppet_notify(&args[1..]).await;
     }

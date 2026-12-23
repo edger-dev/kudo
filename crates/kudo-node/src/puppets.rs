@@ -507,6 +507,25 @@ impl PuppetsConnector {
             .ok_or_else(|| "cannot resolve HOME for harness trust preflight".to_owned())
     }
 
+    /// Return the launcher readiness record allocated to one tracked job.
+    pub fn ready(
+        &self,
+        req: kudo_agent::puppet_ready::ReadyRequest,
+    ) -> Result<kudo_agent::puppet_ready::ReadyReply, String> {
+        let controller = self
+            .gc
+            .tracked()
+            .into_iter()
+            .find(|entry| entry.job_id == req.job_id)
+            .map(|entry| entry.controller_file);
+        let ready = match controller {
+            Some(path) => kudo_agent::puppet_ready::read(&path)
+                .map_err(|error| format!("cannot read ready record for {}: {error}", req.job_id))?,
+            None => None,
+        };
+        Ok(kudo_agent::puppet_ready::ReadyReply { ready })
+    }
+
     /// List choice recipes currently declared in `<MOCO_DIR>/puppets.styx`.
     pub fn list(&self) -> Result<ChoiceRecipesReply, String> {
         let recipes = load_file(&self.registry.dir())?;
@@ -805,6 +824,13 @@ impl Connector for PuppetsConnector {
                 let reply = self.gc_status();
                 serde_json::to_vec(&reply)
                     .map_err(|e| NodeError::Rejected(format!("cannot encode gc reply: {e}")))
+            }
+            "ready" => {
+                let req: kudo_agent::puppet_ready::ReadyRequest = serde_json::from_slice(payload)
+                    .map_err(|e| NodeError::Rejected(format!("invalid ready request: {e}")))?;
+                let reply = self.ready(req).map_err(NodeError::Rejected)?;
+                serde_json::to_vec(&reply)
+                    .map_err(|e| NodeError::Rejected(format!("cannot encode ready reply: {e}")))
             }
             "progress" => {
                 let req: ProgressRequest = serde_json::from_slice(payload)
