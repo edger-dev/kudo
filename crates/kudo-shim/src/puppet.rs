@@ -1264,6 +1264,7 @@ pub fn rename_zellij_session_best_effort(controller: &str, self_id: &str) {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() >= TIMEOUT => {
                 if let Err(error) = child.kill() {
+                    let _ = child.try_wait();
                     eprintln!(
                         "kudo-shim puppet state: zellij rename-session timed out; kill failed: {error}"
                     );

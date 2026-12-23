@@ -1616,6 +1616,7 @@ fn puppet_state_renames_zellij_session_only_when_env_present_and_ignores_errors(
 #[test]
 fn puppet_state_times_out_hanging_zellij_and_still_records_state() {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
 
     let store = store();
     let bin_dir = store.join("bin");
@@ -1625,7 +1626,7 @@ fn puppet_state_times_out_hanging_zellij_and_still_records_state() {
     std::fs::write(
         &fake_zellij,
         format!(
-            "#!/bin/sh\necho \"$@\" >> \"{}\"\nwhile :; do :; done\n",
+            "#!/bin/sh\necho \"$@\" >> \"{}\"\nIFS= read -r _\n",
             log_file.display()
         ),
     )
@@ -1639,8 +1640,9 @@ fn puppet_state_times_out_hanging_zellij_and_still_records_state() {
     let name_file = store.join("zellij-session-name");
     std::fs::write(&name_file, "puppet.claude-deepseek.kudo.ab12").unwrap();
 
+    let (stdin, hang_release) = UnixStream::pair().unwrap();
     let started = Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+    let child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
         .args([
             "puppet",
             "state",
@@ -1658,18 +1660,23 @@ fn puppet_state_times_out_hanging_zellij_and_still_records_state() {
         .env("KUDO_PUPPET_LABEL", "claude-deepseek")
         .env("KUDO_PUPPET_DIR", "kudo")
         .env("KUDO_PUPPET_NAME_FILE", &name_file)
-        .output()
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(stdin)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let (status, stderr) = finish(child, Duration::from_secs(10));
+    drop(hang_release);
     let elapsed = started.elapsed();
 
-    assert!(out.status.success(), "{out:?}");
+    assert!(status.success(), "status={status} stderr={stderr}");
     assert!(
         elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(15),
         "rename should time out after about five seconds, took {elapsed:?}"
     );
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("zellij rename-session timed out"),
-        "expected timeout warning: {out:?}"
+        stderr.contains("zellij rename-session timed out"),
+        "expected timeout warning: {stderr}"
     );
     assert_eq!(
         std::fs::read_to_string(&name_file).unwrap(),
