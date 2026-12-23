@@ -1,0 +1,192 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hub::{HubListener, ServedHub};
+use hub_protocol::identity::{LinkLabel, NodeId};
+use hub_protocol::{Connector, ConnectorKind, SessionInfo};
+use kudo_node::JobConnector;
+use kudo_node::puppet_gc::{CONTROLLER_FILE_ENV, GcConfig, PuppetGc};
+use kudo_node::puppets::{PUPPETS_CONNECTOR, PUPPETS_FILE, PuppetsConnector};
+use kudo_shim::jobs::DEFAULT_JOB_CONNECTOR;
+use moco_job::{Caller, JobId, JobRegistry, NodePolicy, RuleSet, SeedConfig};
+use node::Connectors;
+
+// implements: 53bec0e7e328968fe76a65c9c77c36cf5bbba241a5f14c9e6606fd8f1cec12d0
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_cli_starts_discovers_and_pairs_without_screen_scraping() {
+    let listener = HubListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().to_string();
+    tokio::spawn(listener.serve(ServedHub::new()));
+
+    let registry = Arc::new(
+        JobRegistry::with_policy(NodePolicy::new(
+            RuleSet::from_seed(SeedConfig {
+                allow: vec![vec!["sh".into(), "-c".into(), "sleep 30".into()]],
+                deny: vec![],
+            }),
+            "/",
+        ))
+        .unwrap()
+        .with_allowed_node_env([CONTROLLER_FILE_ENV]),
+    );
+    std::fs::write(
+        registry.dir().join(PUPPETS_FILE),
+        r#"recipes (
+  {
+    name puppet
+    about "test"
+    human_view @Terminal
+    variants { ok (sh -c "sleep 30") }
+    cwds ("/tmp")
+  }
+)
+"#,
+    )
+    .unwrap();
+    let gc = Arc::new(PuppetGc::new(registry.dir().join("gc"), GcConfig::default()));
+    let mut connectors = Connectors::new();
+    connectors.register(Box::new(JobConnector::new(
+        DEFAULT_JOB_CONNECTOR,
+        registry.clone(),
+    )));
+    connectors.register(Box::new(
+        PuppetsConnector::new(PUPPETS_CONNECTOR, registry.clone()).with_gc(gc.clone()),
+    ));
+    let connectors = Arc::new(connectors);
+    let config = node::NodeConfig::new(
+        NodeId("alpha".into()),
+        LinkLabel::stable(),
+        Some(node::HubEndpoint(format!("tcp://{addr}"))),
+        vec![
+            Connector {
+                id: DEFAULT_JOB_CONNECTOR.into(),
+                kind: ConnectorKind::ProcessManager,
+            },
+            Connector {
+                id: PUPPETS_CONNECTOR.into(),
+                kind: ConnectorKind::Other("choice-recipes".into()),
+            },
+        ],
+        "test".into(),
+    )
+    .unwrap();
+    tokio::spawn({
+        let config = config.clone();
+        async move {
+            node::reconnect::run_with(
+                &config,
+                connectors,
+                &node::reconnect::Backoff {
+                    initial: Duration::from_millis(20),
+                    max: Duration::from_millis(100),
+                },
+                || {
+                    let hub = config.hub.clone();
+                    async move { node::tcp::dial(&hub).await.expect("valid address") }
+                },
+                tokio::time::sleep,
+                |_: node::reconnect::DialOutcome| true,
+            )
+            .await;
+        }
+    });
+
+    let store = std::env::temp_dir().join(format!(
+        "kudo-spawn-{}",
+        kudo_agent::new_lease_id().unwrap()
+    ));
+    std::fs::create_dir_all(&store).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
+        .args([
+            "puppet", "spawn", "--node", "alpha", "--variant", "ok", "--cwd", "/tmp",
+            "--timeout-s", "10",
+        ])
+        .current_dir(&store)
+        .env("KUDO_CONTEXT_STORE", &store)
+        .env("KUDO_SESSION_ID", "driver")
+        .env("KUDO_HUB_ADDR", &addr)
+        .env("KUDO_AGENT_HARNESS", "test")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let target_info = SessionInfo {
+        id: "target".into(),
+        node: "alpha".into(),
+        harness: "test".into(),
+        workspace: "/tmp".into(),
+        context: None,
+    };
+    let target = kudo_shim::HubClient::dial_session_with_token(&addr, "", target_info)
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let entry = loop {
+        if let Some(entry) = gc.tracked().into_iter().next() {
+            break entry;
+        }
+        if child.try_wait().unwrap().is_some() {
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "spawn exited early: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(std::time::Instant::now() < deadline, "job never registered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    kudo_agent::puppet_ready::publish(
+        &entry.controller_file,
+        &kudo_agent::puppet_ready::ReadyRecord {
+            session: "target".into(),
+            code: "123456".into(),
+            shim: "/test/shim".into(),
+            config: "v1".into(),
+            entered_at: 1,
+        },
+    )
+    .unwrap();
+
+    let hello = loop {
+        let messages = target.take_session_messages().unwrap();
+        if let Some(message) = messages.into_iter().next() {
+            break message;
+        }
+        assert!(std::time::Instant::now() < deadline, "HELLO never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(hello.from.id, "driver");
+    assert_eq!(hello.body, "PUPPET HELLO 123456 FROM driver");
+    target
+        .send_session(
+            "driver".into(),
+            format!("puppet-ok-{}", hello.id),
+            "PUPPET OK".into(),
+        )
+        .await
+        .unwrap();
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["target"], "target");
+    assert_eq!(result["code"], "123456");
+    assert_eq!(result["job"], entry.job_id);
+    let state = kudo_shim::puppet::load(&store.join("leases"), "driver").unwrap();
+    assert_eq!(state.peers[0].id, "target");
+    assert_eq!(state.peers[0].job.as_deref(), Some(entry.job_id.as_str()));
+
+    registry
+        .kill(&JobId(entry.job_id), &Caller::Console)
+        .unwrap();
+}
