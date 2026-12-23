@@ -89,8 +89,8 @@ Perform all of these automatically (never ask YJ to run them):
 1. Check `kudo-shim puppet status`:
    - `puppet off`: run `kudo-shim puppet enable --role drive` (keep `id` and
      `nonce`) and arm the wake for this session's harness (Claude Code:
-     `kudo-shim puppet hook`; agy: arm background `kudo-shim wait-message` at the
-     end of every turn).
+     `kudo-shim puppet hook`; agy / kimi: arm background `kudo-shim wait-message`
+     at the end of every turn).
    - `role=drive`: reuse the existing `nonce`; do **not** run `enable` again.
    - `role=target`: this session is a target, not a controller; tell YJ and stop.
 
@@ -118,8 +118,8 @@ Perform all of these automatically (never ask YJ to run them):
    }
    ```
 
-5. Arm the wake (agy: start the background waiter unless one is running) and end
-   the turn. When `PUPPET OK` arrives, report:
+5. Arm the wake (agy / kimi: start the background waiter unless one is running)
+   and end the turn. When `PUPPET OK` arrives, report:
 
    ```
    <session-id> code <code>, connected
@@ -151,7 +151,7 @@ refused):
    }
    ```
 
-3. Arm the wake (agy) and end the turn.
+3. Arm the wake (agy / kimi) and end the turn.
 
 When finished, end it cleanly with `/kudo-puppet-release <session-id>` (select
 by session id, never by node label).

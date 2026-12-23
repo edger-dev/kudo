@@ -99,8 +99,26 @@ from the mailbox. Nothing else changes — the background command's ancestors re
 agy process that started the shim, so the by-CLI mapping resolves its
 session, and `puppet disable` still ends a running waiter.
 
-Other harnesses without either mechanism (Kimi Code) still need their own
-wake; the mailbox and `wait-message` are harness-independent.
+### Kimi Code
+
+Kimi Code's `Stop` hooks are capped at 600 seconds and do not chain a second
+continuation turn, so they cannot serve as a multi-turn puppet wake. Instead,
+Kimi uses the same background-waiter pattern as agy via its `Bash` tool:
+
+```
+Bash  command="kudo-shim wait-message"  run_in_background=true  disable_timeout=true
+```
+
+Before ending each turn while puppet state exists, the agent checks `TaskList`
+(`active_only: true`) so it does not supersede an already-running waiter, and
+starts one if none is running. When `wait-message` exits 2 with mail on stderr,
+Kimi resumes the idle session with a `task.failed` `<notification>` pointing at
+`<output-file>`, which the agent reads (`Read` or `TaskOutput`) and handles as
+the wake. Exit 0 arrives as `task.completed` with an empty output file when
+superseded or disabled (or non-empty output on error).
+
+Other harnesses without either mechanism still need their own wake; the mailbox
+and `wait-message` are harness-independent.
 
 ## The protocol
 

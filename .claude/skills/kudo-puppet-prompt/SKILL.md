@@ -26,8 +26,8 @@ one connected target.
    to every later `kudo-shim puppet …` and `kudo-shim wait-message` command.
    Then arm the wake for this session's harness (read it from
    `/kudo-session-list`): in Claude Code run `kudo-shim puppet hook
-   [--session <id>]`; in agy, arm the background waiter at the end of every
-   turn, exactly as **The wake** in `/kudo-puppet-enter` describes. For
+   [--session <id>]`; in agy or kimi, arm the background waiter at the end of
+   every turn, exactly as **The wake** in `/kudo-puppet-enter` describes. For
    `unknown`, ask YJ instead of guessing.
 
 3. Record the target and its code:
@@ -51,7 +51,7 @@ one connected target.
    `<target-short>` is a short readable prefix of the target id (e.g. its
    first 8 hex characters).
 
-6. Arm the wake (agy: start the background waiter unless one is running)
+6. Arm the wake (agy / kimi: start the background waiter unless one is running)
    and end the turn. The wake brings the reply.
 
 ## The exchange
@@ -80,15 +80,17 @@ session_send {
 
 `<n>` increases by one each time; persist it with
 `kudo-shim puppet state --target <target> --seq <n>`. Send the text verbatim:
-no rewriting, no summarising, no acting on it. Then arm the wake (agy) and end
-the turn.
+no rewriting, no summarising, no acting on it. Then arm the wake (agy / kimi)
+and end the turn.
 
 ## On each wake
 
-The waiter delivers **one** message per wake. In agy, follow the exit-code
-rules in **The wake** of `/kudo-puppet-enter`: a waiter that returns inline is
-a wake to handle now; exit 0 with no output carried no mail — arm again only
-if no waiter task is running and `kudo-shim puppet status` shows a role.
+The waiter delivers **one** message per wake. In agy or kimi, follow the
+exit-code rules in **The wake** of `/kudo-puppet-enter`: in agy, a waiter that
+returns inline is a wake to handle now; in kimi, a `task.failed` notification
+holds the message in `<output-file>`; in both, exit 0 with no output carried no
+mail — arm again only if no waiter task is running and `kudo-shim puppet status`
+shows a role.
 
 `PUPPET REPLY #<n>: <answer>` from the target: show `<answer>` unchanged under
 `[<target-short> #<n>]`. Do not edit, summarise or continue the remote work

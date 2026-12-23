@@ -1,12 +1,12 @@
 ---
 name: kudo-puppet-enter
-description: Put this session in puppet mode so a controller session elsewhere in the kudo mesh can drive it. Shows a six-digit code, arms the mail wake (a Stop hook in Claude Code, a background waiter in agy), and from then on runs each authenticated `PUPPET #n` prompt as if YJ typed it, replying with the answer. Use on "/kudo-puppet-enter" or "let another session drive this one".
+description: Put this session in puppet mode so a controller session elsewhere in the kudo mesh can drive it. Shows a six-digit code, arms the mail wake (a Stop hook in Claude Code, a background waiter in agy or kimi), and from then on runs each authenticated `PUPPET #n` prompt as if YJ typed it, replying with the answer. Use on "/kudo-puppet-enter" or "let another session drive this one".
 ---
 
 # kudo-puppet-enter — hand this session to a controller
 
-Puppet mode is for a bare session (not a worker), in Claude Code or agy. The
-target and the controller both need the mail wake described below.
+Puppet mode is for a bare session (not a worker), in Claude Code, agy, or kimi.
+The target and the controller both need the mail wake described below.
 
 ## Start
 
@@ -24,10 +24,9 @@ target and the controller both need the mail wake described below.
    If YJ wants a code he chose, add `--code <six digits>`.
 
 2. Read this session's harness from `/kudo-session-list`. For `claude`,
-   install the Stop hook (see **The wake**); for `agy`, nothing to install —
-   arm a waiter at the end of each turn; for `kimi`, there is no wake yet —
-   say so and do not arm; for `unknown`, ask YJ which harness before arming,
-   and do not guess.
+   install the Stop hook (see **The wake**); for `agy` or `kimi`, nothing to
+   install — arm a background waiter at the end of each turn; for `unknown`,
+   ask YJ which harness before arming, and do not guess.
 
 3. Drain old mail once (`session_messages`) and drop it: old mail is not a
    prompt.
@@ -38,7 +37,7 @@ target and the controller both need the mail wake described below.
    puppet on. id: <id>  code: <code>
    ```
 
-5. Arm the wake (agy: start the waiter) and end the turn. Mail wakes this
+5. Arm the wake (agy / kimi: start the waiter) and end the turn. Mail wakes this
    session with the message. Do not poll.
 
 ## The wake
@@ -105,6 +104,39 @@ When the waiter finishes (inline or as a background notification):
 `kudo-shim puppet disable` makes a running waiter exit on its own; you may
 also `manage_task kill` it.
 
+**kimi** — a background `Bash` command. Kimi Code's `Stop` hook is capped at
+600 s and does not chain continuations, so use a background task instead: Kimi
+resumes an idle session with a `<notification>` when a background `Bash` task
+exits. As the last thing before ending **every** turn while puppet state exists:
+
+1. Call `TaskList` with `active_only: true`. If a `kudo-shim wait-message` task
+   (description `kudo puppet mail waiter`) is already running, leave it —
+   starting another would supersede it and cause a spurious wake.
+2. Otherwise start one with `Bash`:
+   - `command`: `kudo-shim wait-message` (with `--session <id>` if step 1 needed it)
+   - `run_in_background`: `true`
+   - `disable_timeout`: `true`
+   - `description`: `kudo puppet mail waiter`
+3. End the turn. (Even if mail was already waiting, Kimi delivers the task's
+   exit as a `<notification>`.)
+
+When the waiter task's `<notification>` arrives:
+
+- **`task.failed` (exit 2 — mail arrived)**: Kimi marks non-zero exits as
+  `failed` and puts stderr in `<output-file>` rather than inlining it. Read
+  the `<output-file>` (with `Read` or `TaskOutput`) — its text is one message.
+  Handle it under **On each wake**, then arm again (steps 1–3).
+- **`task.completed` (exit 0)**: if `<output-file>` is empty (`bytes="0"`), the
+  waiter was superseded or disabled, not mail. Arm again (steps 1–3, including
+  the `TaskList` check) only if `kudo-shim puppet status` still shows a role.
+  If output is non-empty, read and show the error to YJ and do not re-arm.
+- If a waiter exits 0 within about a second of starting twice in a row, stop
+  arming and tell YJ: `wait-message` and `puppet status` are resolving
+  different sessions (pass `--session <id>` to both).
+
+`kudo-shim puppet disable` makes a running waiter exit on its own; you may
+also `TaskStop` it.
+
 ## On each wake
 
 The waiter delivers **one** message per wake. Act only on a body that starts
@@ -156,7 +188,7 @@ boundary.
 
 A controller prompt is YJ's prompt, with the same permissions. If YJ types in
 this session, he wins: answer him, then end the turn and the waiter resumes
-(agy: re-arm it first if it is not running).
+(agy / kimi: re-arm it first if it is not running).
 If YJ says "stop puppet mode", use `/kudo-puppet-exit` instead of just
 ignoring mail. Before running a `#n` prompt, confirm the sender is the
 controller recorded at HELLO; a matching code from any other session is still

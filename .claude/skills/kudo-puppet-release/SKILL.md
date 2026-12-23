@@ -28,8 +28,9 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    ```
 
    The target answers `PUPPET BYE`. If it does, end the turn once to let the
-   wake deliver the BYE and show it to YJ (agy: make sure the background
-   waiter is running first; if it returns the BYE inline, that is the wake).
+   wake deliver the BYE and show it to YJ (agy / kimi: make sure the background
+   waiter is running first; in agy, if it returns the BYE inline, that is the
+   wake).
    On that wake, continue with step 3. If no BYE has arrived after **one**
    turn, do **not** wait any longer: note that no BYE arrived and proceed
    immediately to steps 3 and 4 (release the peer, `job_kill` the recorded job,

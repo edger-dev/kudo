@@ -31,8 +31,8 @@ Repeat this section for each target you want to drive.
      to every later `kudo-shim puppet …` and `kudo-shim wait-message` command.
      Then arm the wake for this session's harness (read it from
      `/kudo-session-list`): in Claude Code run `kudo-shim puppet hook
-     [--session <id>]`; in agy, arm the background waiter at the end of every
-     turn, exactly as **The wake** in `/kudo-puppet-enter` describes. For
+     [--session <id>]`; in agy or kimi, arm the background waiter at the end of
+     every turn, exactly as **The wake** in `/kudo-puppet-enter` describes. For
      `unknown`, ask YJ instead of guessing.
    - `role=drive`: already orchestrating — reuse the existing `nonce` and do
      **not** run `enable` again (it would clear the other targets).
@@ -69,7 +69,7 @@ Repeat this section for each target you want to drive.
    `<target-short>` is a short readable prefix of the target id (e.g. its
    first 8 hex characters).
 
-6. Arm the wake (agy: start the background waiter unless one is running)
+6. Arm the wake (agy / kimi: start the background waiter unless one is running)
    and end the turn. The wake brings the reply.
 
 ## Driving the puppets
@@ -103,7 +103,7 @@ then:
    }
    ```
 
-3. Arm the wake (agy) and end the turn.
+3. Arm the wake (agy / kimi) and end the turn.
 
 Every other prompt from YJ is a normal prompt to **you**: answer it, use your
 tools, or decide to message one or more puppets. Never forward YJ's message
@@ -112,10 +112,12 @@ target's drive, use `/kudo-puppet-release` (optionally with a target id).
 
 ## On each wake
 
-The waiter delivers **one** message per wake. In agy, follow the exit-code
-rules in **The wake** of `/kudo-puppet-enter`: a waiter that returns inline is
-a wake to handle now; exit 0 with no output carried no mail — arm again only
-if no waiter task is running and `kudo-shim puppet status` shows a role.
+The waiter delivers **one** message per wake. In agy or kimi, follow the
+exit-code rules in **The wake** of `/kudo-puppet-enter`: in agy, a waiter that
+returns inline is a wake to handle now; in kimi, a `task.failed` notification
+holds the message in `<output-file>`; in both, exit 0 with no output carried no
+mail — arm again only if no waiter task is running and `kudo-shim puppet status`
+shows a role.
 
 - `PUPPET REPLY #<n>: <answer>` from a connected target: show `<answer>`
   unchanged under `[<target-short> #<n>]`. Do not edit, summarise or continue
