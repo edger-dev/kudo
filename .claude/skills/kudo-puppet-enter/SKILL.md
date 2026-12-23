@@ -6,39 +6,32 @@ description: Put this session in puppet mode so a controller session elsewhere i
 # kudo-puppet-enter — hand this session to a controller
 
 Puppet mode is for a bare session (not a worker), in Claude Code, agy, or kimi.
-The target and the controller both need the mail wake described below.
+The target and the controller both need the mail wake described below. When the
+harness has no `session_send` tool, use `kudo-shim puppet send --session <id>
+--target <controller> --id <message-id> --body <body>` for every protocol reply;
+it reuses this session's recorded identity instead of registering a new sender.
 
 ## Start
 
-1. Enter puppet mode:
+1. Read this session's harness from `/kudo-session-list`; for `unknown`, ask YJ
+   before arming. Check `kudo-shim puppet status`:
+   - `role=target` with a code means the launcher already entered, installed any
+     Claude hooks, drained old mail, and published readiness. Keep its code and
+     nonce; do **not** enable again or drain mail (a HELLO may already wait).
+   - Otherwise run `kudo-shim puppet enter --harness <claude|agy|kimi>`. If YJ
+     chose a code, add `--code <six digits>`. If the session cannot be resolved,
+     identify it with `/kudo-session-list`, rerun with `--session <id>`, and add
+     that option to every later puppet and wait-message command.
 
-   ```
-   kudo-shim puppet enable --role target
-   ```
-
-   It prints `id=…`, `role=target`, `code=……` and `nonce=…`. Keep the nonce:
-   it goes into this side's message ids. If it says it cannot tell which
-   session this is, run `/kudo-session-list`, identify this session, and rerun
-   with `--session <id>`; then add `--session <id>` to every `kudo-shim puppet …`
-   and `kudo-shim wait-message` command from here on.
-   If YJ wants a code he chose, add `--code <six digits>`.
-
-2. Read this session's harness from `/kudo-session-list`. For `claude`,
-   install the Stop hook (see **The wake**); for `agy` or `kimi`, nothing to
-   install — arm a background waiter at the end of each turn; for `unknown`,
-   ask YJ which harness before arming, and do not guess.
-
-3. Drain old mail once (`session_messages`) and drop it: old mail is not a
-   prompt.
-
-4. Show only:
+2. Show only:
 
    ```
    puppet on. id: <id>  code: <code>
    ```
 
-5. Arm the wake (agy / kimi: start the waiter) and end the turn. Mail wakes this
-   session with the message. Do not poll.
+3. Arm the wake (agy / kimi: start the waiter) and end the turn. Mail wakes this
+   session with the message. Do not poll. Claude hooks were installed by enter;
+   `kudo-shim puppet hook [--session <id>]` can refresh them if needed.
 
 ## The wake
 

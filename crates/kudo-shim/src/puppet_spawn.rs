@@ -318,6 +318,13 @@ async fn pair_inner(
     started_at: Instant,
     preloaded: Option<(ReadyRecord, String)>,
 ) -> Result<Spawned, ShimError> {
+    if hub.session_info().is_some_and(|info| info.harness == "claude") {
+        let settings = std::env::current_dir()
+            .unwrap_or_default()
+            .join(".claude/settings.local.json");
+        crate::puppet::install_puppet_hooks(&settings, None)
+            .map_err(|e| error(format!("cannot install Claude wake hook: {e}")))?;
+    }
     let mut state = match crate::puppet::load(parent, driver) {
         Some(state) if state.role == Some(Role::Drive) => state,
         Some(_) => return Err(error("this session is a puppet target, not a driver")),

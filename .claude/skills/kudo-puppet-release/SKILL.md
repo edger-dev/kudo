@@ -14,8 +14,8 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    - Otherwise use the top-level `target=` (the most recently recorded target).
    - If that is empty and there is no `peer=` line, ask YJ which session to
      release; if `code` is empty, ask for it.
-   - Read that target's six-digit `code` (and any recorded `job=` and `node=`)
-     from its `peer=` line (falling back to the top-level `code=`).
+   - Read that target's six-digit `code` (and any recorded `job=`, `node=`, and
+     `owner=`) from its `peer=` line (falling back to the top-level `code=`).
 
 2. Tell the target:
 
@@ -51,7 +51,10 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
 4. If the target's `peer=` line recorded a spawned `job=<job-id>` and
    `node=<node>`, kill that job now and confirm it ended:
 
-   - Call `job_kill(node="<node>", id="<job-id>")`.
+   - With `owner=<path>`, call `puppet_pool_release { "target": "<target>" }`;
+     without MCP, run `kudo-shim puppet pool-release --target <target>`. This
+     kills through the fixed pool owner from any driver cwd.
+   - Otherwise call `job_kill(node="<node>", id="<job-id>")`.
    - Confirm it reached a terminal state with `job_list(node="<node>")` (retry
      once after a few seconds if still stopping, and report to YJ if it did not
      end). Do not call `job_tail` on a puppet job.
@@ -68,7 +71,9 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
 If a `PUPPET BYE` arrives without this skill being used, that target left on
 its own: tell YJ, note any recorded `job=`/`node=` from `kudo-shim puppet
 status`, run `kudo-shim puppet release --target <target>` (or `kudo-shim puppet
-disable` if it was not recorded), `job_kill` the recorded job if present, and
-stop forwarding prompts to it. If YJ wants to stop driving **all** targets at
+disable` if it was not recorded), and kill its recorded job with
+`puppet_pool_release` when `owner=` is present or `job_kill` otherwise. Stop
+forwarding prompts to it. If YJ wants to stop driving **all** targets at
 once, note any recorded `job=`/`node=` pairs, send `QUIT` to each target, run
-`kudo-shim puppet disable`, and `job_kill` each recorded job.
+`kudo-shim puppet disable`, and release each recorded job with
+`puppet_pool_release` when it has `owner=`, otherwise `job_kill`.

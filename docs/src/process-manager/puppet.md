@@ -163,7 +163,7 @@ security boundary. The hub's authenticated identity is.
 
 A controller (`--role drive`) tracks every target it drives independently. Each
 target record holds the target's session id, six-digit code, and last sent
-prompt number (`seq`):
+prompt number (`seq`), plus any spawned job, worktree, and fixed pool owner:
 
 ```
 kudo-shim puppet state --target <id> [--code <code>] [--seq <n>]
@@ -180,12 +180,75 @@ mode and its mail wake stays armed; releasing the last target disables puppet
 mode and removes the generation token so a running `wait-message` exits 0.
 `puppet disable` still drops every target at once.
 
+## Automated spawn and launcher enter
+
+`puppet_spawn {node, variant, cwd, worktree}` is the normal driver entry point.
+It validates the node's `puppet` choice recipe, enables drive mode, installs the
+Claude wake hook when needed, starts the job, and waits up to 90 seconds for a
+structured ready record and the exact live session id. It then records the peer
+and its job, sends HELLO from the driver's existing identity, and returns only
+after the target's authenticated `PUPPET OK`. The JSON result includes `target`,
+`code`, `job`, `node`, any `worktree` and `branch`, and elapsed `ready_ms`.
+Pending approval, denial, early exit, timeout, and messaging failure are errors;
+a failed pairing cleans up its owned job and partial peer state. The equivalent
+CLI is:
+
+```
+kudo-shim puppet spawn [--session <id>] --node <node> --variant <variant> \
+  --cwd <path> [--worktree] [--timeout-s 90]
+```
+
+The yolo launcher preassigns `KUDO_SESSION_ID` and runs this before the model:
+
+```
+kudo-shim puppet enter --session <id> --harness <claude|agy|kimi|dsh>
+```
+
+Enter enables target mode, installs Claude hooks, drains old mail once, prints
+`puppet on.`, and atomically writes `{session, code, shim, config, entered_at}`
+beside the node-allocated controller file. `puppets-0` `ready` returns that
+record by job id, so no driver reads terminal output. Re-entering preserves the
+code and readiness timestamp and does not drain a newly arrived HELLO. One
+minimal initial model turn remains: agy/Kimi must create their background task,
+and Claude's first Stop hook runs when that turn ends.
+
+For a target harness without MCP, protocol replies use the same recorded
+identity as the target instead of registering a fresh sender:
+
+```
+kudo-shim puppet send --session <target-id> --target <controller-id> \
+  --id <message-id> --body 'PUPPET OK'
+```
+
+## Warm single-use pool
+
+`puppet_claim` accepts the same arguments as `puppet_spawn`. On yolo it
+atomically renames a matching idle record to a claimed record before pairing;
+two concurrent claims therefore cannot receive the same puppet. Records match
+node, variant, cwd, worktree mode, the canonical shim path, and launcher
+configuration. Dead, stale, rebuilt, or reconfigured entries are not handed out.
+A claimed puppet is never returned to the pool. A miss uses `puppet_spawn`, and
+a successful claim starts at most one guarded replacement in the background.
+Pool storage is yolo-local in v1; a remote driver calling `puppet_claim` falls
+back to an ordinary spawn.
+
+Pool jobs are owned by an explicit fixed pool directory through
+`WireCaller::Session`, without changing the shim process's cwd. The claimed peer
+records `owner=`. Release calls `puppet_pool_release {target}` (or `kudo-shim
+puppet pool-release --target <id>`) after QUIT/state release, so the kill works
+from any driver cwd; ordinary spawned jobs still use `job_kill`.
+
+Node GC distinguishes pooled idle jobs from abandoned ordinary spawns. Pooled
+unpaired jobs survive the normal ten-minute unpaired timeout but expire after
+twenty hours. Once claimed and paired, the normal controller-absence GC applies.
+
 ## Skills
 
 | Skill | Side | Does |
 |---|---|---|
 | `/kudo-session-list` | either | lists live sessions, ids, nodes, harnesses |
-| `/kudo-puppet-enter` | target | enables target mode, shows the code, arms the wake |
+| `/kudo-puppet-enter` | target | uses launcher enter or performs it once, shows the code, arms the wake |
+| `/kudo-puppet-spawn` | controller | starts and pairs with `puppet_spawn`; uses `puppet_claim` for a warm puppet |
 | `/kudo-puppet-exit` | target | tells the controller `BYE`, clears state |
 | `/kudo-puppet-drive` | controller | orchestrates one or more targets; the agent decides when to prompt which target, without hijacking user prompts |
 | `/kudo-puppet-prompt` | controller | single-target pass-through: forwards every prompt YJ types verbatim, with `local:` escape |
