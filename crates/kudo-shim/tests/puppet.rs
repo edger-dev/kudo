@@ -368,6 +368,24 @@ fn invalid_arguments_are_errors() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
 
+/// A stale pairing marker does not disable the ordinary waiter forever.
+#[tokio::test]
+async fn stale_pairing_marker_does_not_suppress_waiter() {
+    let store = store();
+    enable(&store, "s1", "drive", None);
+    let parent = parent(&store);
+    let guard = kudo_shim::puppet::pair_mailbox(&parent, "s1").unwrap();
+    assert!(kudo_shim::puppet::pair_mailbox(&parent, "s1").is_err());
+    drop(guard);
+    std::fs::write(parent.join("puppet/s1.pairing"), "stale").unwrap();
+    assert_eq!(
+        kudo_shim::puppet::wait(&parent, "s1", Some(Duration::from_millis(1)))
+            .await
+            .unwrap(),
+        kudo_shim::puppet::Wait::TimedOut
+    );
+}
+
 /// One prompt per wake: a second pending message stays for the next stop.
 #[tokio::test]
 async fn one_prompt_per_wake_leaves_the_rest() {

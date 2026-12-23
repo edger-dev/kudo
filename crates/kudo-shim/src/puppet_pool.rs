@@ -276,7 +276,10 @@ fn has_idle(pool: &Path, key: &PoolKey, shim: &str, config: &str) -> bool {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<PoolEntry>(&bytes).ok())
                 .is_some_and(|entry| {
-                    &entry.key == key && entry.shim == shim && entry.config == config
+                    &entry.key == key
+                        && entry.shim == shim
+                        && entry.config == config
+                        && now().saturating_sub(entry.created_at) < MAX_IDLE_SECS
                 })
         })
     })

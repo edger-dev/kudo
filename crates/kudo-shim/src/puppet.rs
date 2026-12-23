@@ -789,13 +789,20 @@ fn pairing_path(parent: &Path, session: &str) -> PathBuf {
 
 /// Holds off the normal mail waiter while a synchronous spawn waits for OK.
 pub struct PairingGuard {
-    path: PathBuf,
+    _file: std::fs::File,
 }
 
-impl Drop for PairingGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+fn pairing_active(parent: &Path, session: &str) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(pairing_path(parent, session))
+    else {
+        return false;
+    };
+    file.try_lock().is_err()
 }
 
 pub fn pair_mailbox(parent: &Path, session: &str) -> std::io::Result<PairingGuard> {
@@ -803,11 +810,14 @@ pub fn pair_mailbox(parent: &Path, session: &str) -> std::io::Result<PairingGuar
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::OpenOptions::new()
-        .create_new(true)
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
         .write(true)
-        .open(&path)?;
-    Ok(PairingGuard { path })
+        .truncate(false)
+        .open(path)?;
+    file.try_lock()?;
+    Ok(PairingGuard { _file: file })
 }
 
 /// Wait for mail on `session`, if it is in puppet mode. `None` waits forever.
@@ -833,7 +843,7 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
     };
     loop {
         let current = std::fs::read_to_string(&generation).unwrap_or_default();
-        if current.trim() != mine || pairing_path(parent, session).exists() {
+        if current.trim() != mine || pairing_active(parent, session) {
             return Ok(Wait::Superseded);
         }
         let mut messages = mailbox.take()?;
@@ -844,7 +854,7 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
                 .unwrap_or_default()
                 .trim()
                 != mine
-                || pairing_path(parent, session).exists()
+                || pairing_active(parent, session)
             {
                 mailbox.put_back(&messages)?;
                 return Ok(Wait::Superseded);
