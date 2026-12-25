@@ -438,4 +438,65 @@ mod tests {
                 .is_none()
         );
     }
+
+    /// Regression: `claim_idle` must tolerate another claimant renaming a pool
+    /// entry away between `read_dir` and `read`. With four threads racing on
+    /// two entries per round, one thread can list the directory, another can
+    /// claim and rename an entry, and the first thread's `read` hits
+    /// `NotFound`. That must be skipped, not fail the claim.
+    #[test]
+    fn concurrent_claim_idle_read_race_is_ignored() {
+        let key = PoolKey {
+            node: "yolo".into(),
+            variant: "slack".into(),
+            cwd: "/work".into(),
+            worktree: true,
+        };
+        for _round in 0..40 {
+            let pool = std::env::temp_dir().join(format!(
+                "kudo-pool-race-{}",
+                kudo_agent::new_lease_id().unwrap()
+            ));
+            std::fs::create_dir_all(&pool).unwrap();
+            write_idle(&pool, "one");
+            write_idle(&pool, "two");
+
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let pool = pool.clone();
+                let key = key.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                workers.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let result =
+                        claim_idle(&pool, &key, "/current/shim", "launcher-v1", 101);
+                    let target = match &result {
+                        Ok(Some(claimed)) => Some(claimed.entry.target.clone()),
+                        Ok(None) => None,
+                        Err(_) => None,
+                    };
+                    (result, target)
+                }));
+            }
+            let results: Vec<_> = workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect();
+            let _ = std::fs::remove_dir_all(&pool);
+            for (result, _) in &results {
+                result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("claim_idle failed: {error}"));
+            }
+            let mut targets: Vec<String> = results
+                .iter()
+                .filter_map(|(_, target)| target.clone())
+                .collect();
+            assert_eq!(targets.len(), 2, "both entries must be claimed");
+            targets.sort();
+            targets.dedup();
+            assert_eq!(targets.len(), 2, "claims must take different entries");
+        }
+    }
 }
