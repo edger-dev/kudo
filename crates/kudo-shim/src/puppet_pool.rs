@@ -56,11 +56,15 @@ pub fn claim_idle(
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let entry: PoolEntry = serde_json::from_slice(
-            &std::fs::read(&path)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
-        )
-        .map_err(|error| format!("invalid pool record {}: {error}", path.display()))?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            // A concurrent claimant renamed or removed the entry between
+            // `read_dir` and `read`; skip it and keep scanning the pool.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
+        let entry: PoolEntry = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid pool record {}: {error}", path.display()))?;
         if &entry.key != key
             || entry.shim != shim
             || entry.config != config
