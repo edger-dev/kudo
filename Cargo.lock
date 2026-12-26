@@ -3615,7 +3615,7 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 [[package]]
 name = "hub"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
+source = "git+https://github.com/edger-dev/hub?rev=65837fc#65837fcb81f127fbb137df928b676c3b66ae391f"
 dependencies = [
  "hub-protocol",
  "rustls",
@@ -3627,7 +3627,7 @@ dependencies = [
 [[package]]
 name = "hub-protocol"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
+source = "git+https://github.com/edger-dev/hub?rev=65837fc#65837fcb81f127fbb137df928b676c3b66ae391f"
 dependencies = [
  "facet 0.50.0-rc.5",
  "ring",
@@ -3690,7 +3690,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -4589,7 +4589,7 @@ dependencies = [
 [[package]]
 name = "moco-core"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+source = "git+https://github.com/edger-dev/moco?rev=8f78e74#8f78e74ba681200890f202ab1c00837434e5c28d"
 dependencies = [
  "facet 0.43.2",
  "moco-internals",
@@ -4599,7 +4599,7 @@ dependencies = [
 [[package]]
 name = "moco-hub"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+source = "git+https://github.com/edger-dev/moco?rev=8f78e74#8f78e74ba681200890f202ab1c00837434e5c28d"
 dependencies = [
  "hub-protocol",
  "moco-incus",
@@ -4614,7 +4614,7 @@ dependencies = [
 [[package]]
 name = "moco-incus"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+source = "git+https://github.com/edger-dev/moco?rev=8f78e74#8f78e74ba681200890f202ab1c00837434e5c28d"
 dependencies = [
  "facet 0.43.2",
  "facet-styx 1.0.1",
@@ -4626,7 +4626,7 @@ dependencies = [
 [[package]]
 name = "moco-internals"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+source = "git+https://github.com/edger-dev/moco?rev=8f78e74#8f78e74ba681200890f202ab1c00837434e5c28d"
 dependencies = [
  "facet 0.43.2",
  "facet-styx 1.0.1",
@@ -4636,12 +4636,13 @@ dependencies = [
 [[package]]
 name = "moco-job"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+source = "git+https://github.com/edger-dev/moco?rev=8f78e74#8f78e74ba681200890f202ab1c00837434e5c28d"
 dependencies = [
  "facet 0.43.2",
  "facet-format 0.43.2",
  "facet-reflect 0.43.2",
  "facet-styx 1.0.1",
+ "libc",
  "moco-core",
  "nix",
  "vt100",
@@ -4650,7 +4651,7 @@ dependencies = [
 [[package]]
 name = "moco-macros"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+source = "git+https://github.com/edger-dev/moco?rev=8f78e74#8f78e74ba681200890f202ab1c00837434e5c28d"
 dependencies = [
  "moco-internals",
 ]
@@ -4658,10 +4659,11 @@ dependencies = [
 [[package]]
 name = "moco-nix"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+source = "git+https://github.com/edger-dev/moco?rev=8f78e74#8f78e74ba681200890f202ab1c00837434e5c28d"
 dependencies = [
  "facet 0.43.2",
  "facet-styx 1.0.1",
+ "libc",
  "moco-core",
  "moco-job",
 ]
@@ -4677,7 +4679,7 @@ dependencies = [
 [[package]]
 name = "moco-repo"
 version = "0.1.0-dev"
-source = "git+https://github.com/edger-dev/moco?rev=ee9c073#ee9c0731c99266df0e6d12db50266a6f1690a1a0"
+source = "git+https://github.com/edger-dev/moco?rev=8f78e74#8f78e74ba681200890f202ab1c00837434e5c28d"
 dependencies = [
  "facet 0.43.2",
  "facet-styx 1.0.1",
@@ -4759,7 +4761,7 @@ dependencies = [
 [[package]]
 name = "node"
 version = "0.0.0"
-source = "git+https://github.com/edger-dev/hub?rev=786b9ed#786b9edfa6e5c866c15b423170497999b6903a00"
+source = "git+https://github.com/edger-dev/hub?rev=65837fc#65837fcb81f127fbb137df928b676c3b66ae391f"
 dependencies = [
  "facet 0.50.0-rc.5",
  "facet-json 0.50.0-rc.5",
@@ -5399,7 +5401,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams 0.4.2",
  "web-sys",
- "webpki-roots",
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
@@ -6541,6 +6543,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite 0.29.0",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -7292,6 +7295,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "58ec80e73fd8baf57bf0d9615554c75348bda990d6d5bbeab964dd068319fecb"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.10",
 ]
 
 [[package]]
