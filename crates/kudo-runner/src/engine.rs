@@ -264,6 +264,7 @@ async fn process_claim(state: Arc<SharedState>, claim: Claim) -> bool {
     vars.insert("item_id".into(), item_id.clone());
     vars.insert("attempt".into(), claim.attempt.to_string());
     vars.insert("prev_error".into(), String::new());
+    vars.insert("reply_file".into(), String::new());
 
     let handle = match state.puppet.acquire(&state.spec.worker).await {
         Ok(h) => h,
@@ -281,10 +282,14 @@ async fn process_claim(state: Arc<SharedState>, claim: Claim) -> bool {
     vars.insert("worktree".into(), worktree_val.clone());
     vars.insert("branch".into(), branch_val);
 
-    let outcome = run_item_with_puppet(&state, &claim, &handle, &mut vars).await;
+    let mut temp_replies: Vec<PathBuf> = Vec::new();
+    let outcome = run_item_with_puppet(&state, &claim, &handle, &mut vars, &mut temp_replies).await;
 
     // Guaranteed cleanup on every exit path (spec: kudo::runner::puppet-lifecycle).
     let _ = state.puppet.release(&handle).await;
+    for path in temp_replies {
+        let _ = std::fs::remove_file(path);
+    }
 
     match outcome {
         Ok(summary_log) => {
@@ -330,6 +335,7 @@ async fn run_item_with_puppet(
     claim: &Claim,
     handle: &PuppetHandle,
     vars: &mut BTreeMap<String, String>,
+    temp_replies: &mut Vec<PathBuf>,
 ) -> Result<String, String> {
     let reply_timeout = Duration::from_secs(state.spec.reply_timeout_secs);
     let max_attempts = state.spec.max_retries.saturating_add(1);
@@ -350,6 +356,16 @@ async fn run_item_with_puppet(
             .prompt(handle, u64::from(try_num), &prompt, reply_timeout)
             .await
             .map_err(|err| format!("puppet prompt #{try_num} failed: {err}"))?;
+
+        let reply_path = std::env::temp_dir().join(format!(
+            "kudo-runner-reply-{}-{}-{try_num}.txt",
+            std::process::id(),
+            claim.item.id.0
+        ));
+        std::fs::write(&reply_path, &last_reply)
+            .map_err(|err| format!("failed to write reply file {}: {err}", reply_path.display()))?;
+        vars.insert("reply_file".into(), reply_path.display().to_string());
+        temp_replies.push(reply_path);
 
         let Some(verify) = &state.spec.verify else {
             break;

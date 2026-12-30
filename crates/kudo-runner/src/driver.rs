@@ -14,6 +14,7 @@ use kudo_shim::puppet_pool::{self, PoolKey};
 use kudo_shim::puppet_spawn;
 use kudo_shim::route::Target;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use crate::engine::{BoxFuture, CommandOutcome, CommandRunner, PuppetDriver, PuppetHandle};
 use crate::spec::WorkerSpec;
@@ -25,6 +26,7 @@ pub struct HubPuppetDriver {
     driver_session: String,
     pool_dir: PathBuf,
     spawn_timeout: Duration,
+    acquire_lock: Mutex<()>,
 }
 
 impl HubPuppetDriver {
@@ -39,6 +41,7 @@ impl HubPuppetDriver {
             driver_session,
             pool_dir: puppet_pool::default_dir(),
             spawn_timeout: Duration::from_secs(90),
+            acquire_lock: Mutex::new(()),
         }
     }
 }
@@ -46,6 +49,7 @@ impl HubPuppetDriver {
 impl PuppetDriver for HubPuppetDriver {
     fn acquire<'a>(&'a self, worker: &'a WorkerSpec) -> BoxFuture<'a, Result<PuppetHandle, String>> {
         Box::pin(async move {
+            let _guard = self.acquire_lock.lock().await;
             let key = PoolKey {
                 node: worker.node.clone(),
                 variant: worker.variant.clone(),

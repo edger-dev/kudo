@@ -215,7 +215,7 @@ async fn cmd_run(args: &[String]) -> Result<bool, String> {
         .ok_or_else(|| "hub did not register a runner session".to_owned())?
         .id
         .clone();
-    let mailbox_parent = store_dir.parent().unwrap_or(&store_dir).to_path_buf();
+    let mailbox_parent = kudo_shim::session::mailbox_parent(None);
 
     let puppet: Arc<dyn PuppetDriver> = Arc::new(HubPuppetDriver::new(
         Arc::clone(&hub),

@@ -6,7 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Runner-injected keys that do not have to be provided in the item JSON.
-pub const BUILTIN_KEYS: &[&str] = &["item_id", "attempt", "worktree", "branch", "prev_error"];
+pub const BUILTIN_KEYS: &[&str] = &[
+    "item_id",
+    "attempt",
+    "worktree",
+    "branch",
+    "prev_error",
+    "reply_file",
+];
 
 /// Errors from template parsing or rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
