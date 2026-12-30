@@ -373,11 +373,15 @@ async fn run_item_with_puppet(
 
         let argv = template::render_argv(&verify.argv, vars)
             .map_err(|err| format!("verify argv render error: {err}"))?;
-        let verify_cwd = verify
-            .cwd
-            .as_deref()
-            .or(handle.worktree.as_deref())
-            .or(Some(state.spec.worker.cwd.as_str()));
+        let verify_cwd = if verify.node.is_some() {
+            verify
+                .cwd
+                .as_deref()
+                .or(handle.worktree.as_deref())
+                .or(Some(state.spec.worker.cwd.as_str()))
+        } else {
+            verify.cwd.as_deref()
+        };
         let verify_timeout = Duration::from_secs(verify.timeout_secs);
 
         let verify_res = state
