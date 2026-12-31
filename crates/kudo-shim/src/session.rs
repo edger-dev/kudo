@@ -89,17 +89,26 @@ impl SessionInbox {
         }
     }
 
-    pub fn put_back(&self, messages: &[SessionMessage]) -> Result<(), String> {
+    /// Claim only matching mail, leaving its neighbors in place.
+    pub fn take_where(
+        &self,
+        limit: usize,
+        predicate: impl Fn(&SessionMessage) -> bool,
+    ) -> Result<Vec<SessionMessage>, String> {
         match &self.storage {
-            Storage::Memory(pending) => {
-                pending
+            Storage::Memory(messages) => {
+                let mut messages = messages
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Ok(messages
                     .pending
-                    .extend_from_slice(messages);
-                Ok(())
+                    .extract_if(.., |message| predicate(message))
+                    .take(limit)
+                    .collect())
             }
-            Storage::Files(mailbox) => mailbox.put_back(messages).map_err(|error| error.to_string()),
+            Storage::Files(mailbox) => mailbox
+                .take_where(limit, predicate)
+                .map_err(|error| error.to_string()),
         }
     }
 }

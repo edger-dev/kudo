@@ -33,7 +33,7 @@ const RESOLVE_DEPTH: usize = 4;
 
 /// What a session is in puppet mode for: inbound target, outbound
 /// controller, or both at once.
-// implements: 37f37525776c90d0ba6c498def6b492d4305260f9345940a17443782d76b81a6@37f37525776c90d0ba6c498def6b492d4305260f9345940a17443782d76b81a6
+// implements: 37f37525776c90d0ba6c498def6b492d4305260f9345940a17443782d76b81a6@527b0dcda37800178b10277fd34304bb3e1500fabbae4047672a314297e65d9a
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// Publishes a code and runs a controller's prompts.
@@ -94,7 +94,7 @@ impl Role {
     }
 
     /// Remove one capability; `None` when no capability remains.
-    pub fn without_target(self) -> Option<Self> {
+    fn without_target(self) -> Option<Self> {
         match self {
             Self::Target => None,
             Self::Both => Some(Self::Drive),
@@ -103,7 +103,7 @@ impl Role {
     }
 
     /// Remove the drive capability; `None` when no capability remains.
-    pub fn without_drive(self) -> Option<Self> {
+    fn without_drive(self) -> Option<Self> {
         match self {
             Self::Drive => None,
             Self::Both => Some(Self::Target),
@@ -176,6 +176,8 @@ impl State {
                 // the mirrored peer; the target side starts empty and mints
                 // (or takes) its own code, leaving the drive mirror untouched.
                 if !role.is_target() {
+                    self.controller = None;
+                    self.started_seq = 0;
                     self.target_seq = 0;
                     self.target_code = Some(requested_code.unwrap_or_else(new_code));
                 } else if let Some(code) = requested_code {
@@ -186,32 +188,50 @@ impl State {
         self
     }
 
-    /// Add the drive capability to an existing session state. A paired
-    /// target keeps its code, controller, seq, started_seq, nonce and
-    /// readiness; peers stay as they were.
+    /// Add drive without carrying the inbound code and cursor into the peer mirror.
     pub fn with_drive_added(mut self) -> Self {
-        match self.role {
-            None => {
-                self.role = Some(Role::Drive);
-            }
-            Some(role) => {
-                let was_target_only = role.is_target() && !role.is_drive();
-                let next = role.with_drive();
-                self.role = Some(next);
-                if was_target_only && next.is_both() && self.target_code.is_none() {
-                    // Keep the inbound target's own code apart from the drive
-                    // mirror once it becomes `both`.
-                    self.target_code = self.code.clone();
-                }
-            }
+        if self.role == Some(Role::Target) {
+            self.target_code = self.code.take();
+            self.target_seq = std::mem::take(&mut self.seq);
+            self.target = None;
         }
+        self.role = Some(self.role.map_or(Role::Drive, Role::with_drive));
         self
     }
 
-    /// The six-digit code a target side uses.
+    /// Drop one capability, translating the survivor back to its single-role layout.
+    pub fn remove_role(&mut self, removed: Role) -> Option<Role> {
+        let current = self.role?;
+        let remaining = match removed {
+            Role::Target => current.without_target(),
+            Role::Drive => current.without_drive(),
+            Role::Both => None,
+        };
+        if current.is_both() {
+            match remaining {
+                Some(Role::Target) => {
+                    self.code = self.target_code.take();
+                    self.seq = std::mem::take(&mut self.target_seq);
+                    self.target = None;
+                    self.peers.clear();
+                }
+                Some(Role::Drive) => {
+                    self.target_code = None;
+                    self.target_seq = 0;
+                    self.controller = None;
+                    self.started_seq = 0;
+                }
+                _ => {}
+            }
+        }
+        self.role = remaining;
+        remaining
+    }
+
+    /// The inbound code for a target, or the mirrored code for a drive-only session.
     pub fn status_code(&self) -> Option<&str> {
         match self.role {
-            Some(role) if role.is_target() => self.target_code.as_deref().or(self.code.as_deref()),
+            Some(Role::Both) => self.target_code.as_deref(),
             _ => self.code.as_deref(),
         }
     }
@@ -447,12 +467,9 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
     }
     // A file with no role is not puppet mode; do not wait on it.
     let role = state.role?;
-    // A hand-written or legacy both-role state without separate target fields
-    // keeps the mirrored code/seq as its target side.
-    if role.is_both() {
-        if state.target_code.is_none() {
-            state.target_code = state.code.clone();
-        }
+    // A both-role state without a peer has no outbound code.
+    if role.is_both() && state.code.as_deref() == Some("") {
+        state.code = None;
     }
     // Migrate a pre-multi-target controller state into its first peer record.
     if role.is_drive()
@@ -493,7 +510,7 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
     let dir = path.parent().unwrap_or(parent);
     std::fs::create_dir_all(dir)?;
     let mut text = format!(
-        "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\nstarted_seq={}\nnonce={}\ntarget_seq={}\ntarget_code={}\n",
+        "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\nstarted_seq={}\nnonce={}\n",
         state.role.map_or("", Role::as_str),
         one_line(state.code.as_deref().unwrap_or("")),
         one_line(state.controller.as_deref().unwrap_or("")),
@@ -501,9 +518,14 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
         state.seq,
         state.started_seq,
         one_line(state.nonce.as_deref().unwrap_or("")),
-        state.target_seq,
-        one_line(state.target_code.as_deref().unwrap_or(""))
     );
+    if state.role.is_some_and(Role::is_both) {
+        text.push_str(&format!(
+            "target_seq={}\ntarget_code={}\n",
+            state.target_seq,
+            one_line(state.target_code.as_deref().unwrap_or(""))
+        ));
+    }
     for peer in &state.peers {
         text.push_str(&format!(
             "peer={}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -533,19 +555,20 @@ pub fn enable(
     role: Role,
     code: Option<String>,
 ) -> std::io::Result<State> {
-    let code = match role {
-        Role::Target | Role::Both => Some(code.unwrap_or_else(new_code)),
+    let (code, target_code) = match role {
+        Role::Target => (Some(code.unwrap_or_else(new_code)), None),
+        Role::Both => (None, Some(code.unwrap_or_else(new_code))),
         // A controller keeps the code it was given, for QUIT and status.
-        Role::Drive => code,
+        Role::Drive => (code, None),
     };
     let state = State {
         role: Some(role),
-        code: code.clone(),
+        code,
         controller: None,
         target: None,
         seq: 0,
         target_seq: 0,
-        target_code: role.is_both().then_some(code).flatten(),
+        target_code,
         started_seq: 0,
         nonce: kudo_agent::new_lease_id().ok(),
         peers: Vec::new(),
@@ -809,9 +832,9 @@ pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<Noti
         }
         "notification" => {
             // Only report `waiting` while a driven prompt is in flight
-            // (`started_seq > seq`). Once the target records `--seq n` after
-            // replying, Claude's normal idle notification is not a blocker.
-            if state.started_seq <= state.seq {
+            // (`started_seq` exceeds the inbound cursor). Once the target
+            // records `--seq n`, its normal idle notification is not a blocker.
+            if state.started_seq <= state.target_seq_value() {
                 return None;
             }
             let raw = input.get("message")?.as_str()?;
@@ -995,31 +1018,32 @@ pub enum WaitFilter {
 }
 
 /// Decide whether a message should wake the waiter for `state`.
-// implements: ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754@ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754
+// implements: ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754@006220b0d5e200193f950a17cc2159218f148c1fd51bd7abc8f01d0e558e9a5d
 pub fn accepts_wake(state: &State, message: &SessionMessage, filter: WaitFilter) -> bool {
     let Some(role) = state.role else {
         return false;
     };
-    if role.is_both() {
-        match filter {
-            WaitFilter::Default => {
-                // Authenticated upstream controller only: the envelope sender
-                // id must equal the controller recorded from HELLO/pairing.
-                // A valid HELLO (with any body) from that controller passes so
-                // the pairing/reconnect path is preserved; a body claiming
-                // `FROM <controller>` from another envelope sender never does.
-                state
-                    .controller
-                    .as_deref()
-                    .is_some_and(|controller| message.from.id == controller)
-            }
-            WaitFilter::Lower => state.peers.iter().any(|peer| peer.id == message.from.id),
+    match filter {
+        WaitFilter::Lower => {
+            role.is_drive() && state.peers.iter().any(|peer| peer.id == message.from.id)
         }
-    } else if filter == WaitFilter::Lower {
-        role.is_drive() && state.peers.iter().any(|peer| peer.id == message.from.id)
-    } else {
+        WaitFilter::Default if role.is_both() => {
+            if let Some(controller) = &state.controller {
+                // The current controller may also re-HELLO without resetting its sequence.
+                return message.from.id == *controller;
+            }
+            // Before the first pairing, require a real HELLO for our inbound
+            // code; the FROM field must agree with the authenticated envelope.
+            message
+                .body
+                .strip_prefix("PUPPET HELLO ")
+                .and_then(|hello| hello.split_once(" FROM "))
+                .is_some_and(|(code, sender)| {
+                    state.status_code() == Some(code) && sender == message.from.id
+                })
+        }
         // Pure target or pure drive keep waking on any mail.
-        true
+        WaitFilter::Default => true,
     }
 }
 
@@ -1035,9 +1059,9 @@ pub async fn wait_with_filter(
     window: Option<Duration>,
     filter: WaitFilter,
 ) -> std::io::Result<Wait> {
-    let Some(state) = load(parent, session) else {
+    if load(parent, session).is_none() {
         return Ok(Wait::Disabled);
-    };
+    }
     let generation = generation_path(parent, session);
     if let Some(dir) = generation.parent() {
         std::fs::create_dir_all(dir)?;
@@ -1059,27 +1083,23 @@ pub async fn wait_with_filter(
         if current.trim() != mine || pairing_active(parent, session) {
             return Ok(Wait::Superseded);
         }
-        // Bounded predicate take under the mailbox lock: unmatched mail never
-        // leaves its file, keeps its position/order/seen marker, and cannot be
-        // reordered by a drain-and-put-back cycle.
-        let mut messages =
-            mailbox.take_where(1, |message| accepts_wake(&state, message, filter))?;
-        if !messages.is_empty() {
-            // Mail can land between the check above and the take: a waiter
-            // that lost the race must hand it back, not swallow it.
+        let Some(state) = load(parent, session) else {
+            return Ok(Wait::Superseded);
+        };
+        // Claim one prompt without disturbing any other mailbox files.
+        let messages = mailbox.take_where(1, |message| accepts_wake(&state, message, filter))?;
+        if let Some(message) = messages.first() {
+            // The role, controller or waiter can change before the take
+            // completes. If we lost the race, leave the message pending.
             if std::fs::read_to_string(&generation)
                 .unwrap_or_default()
                 .trim()
                 != mine
                 || pairing_active(parent, session)
+                || !load(parent, session).is_some_and(|state| accepts_wake(&state, message, filter))
             {
                 mailbox.put_back(&messages)?;
                 return Ok(Wait::Superseded);
-            }
-            // One prompt per wake: the rest stay pending for the next stop.
-            if messages.len() > 1 {
-                mailbox.put_back(&messages[1..])?;
-                messages.truncate(1);
             }
             return Ok(Wait::Woke(messages));
         }
@@ -1656,7 +1676,7 @@ pub fn compute_git_diff_hash(cwd: &Path) -> Option<String> {
 /// process `current_dir()` (agy runs hooks with cwd = dir of `hooks.json`).
 ///
 /// Only runs when the state has target capability and a prompt is in flight
-/// (`state.started_seq > state.seq`). Never dials the hub or sends mail.
+/// (`state.started_seq > state.target_seq_value()`). Never dials the hub or sends mail.
 pub fn record_post_tool_use(parent: &Path, session: &str, state: &State, input: &Value, now: u64) {
     if !state.role.is_some_and(Role::is_target) || state.started_seq <= state.target_seq_value() {
         return;
@@ -1992,13 +2012,10 @@ mod tests {
         assert_eq!(loaded.peers[0].seq, 4);
 
         // Dropping target keeps drive and the peer; dropping drive keeps target.
-        let drive_only = loaded.clone();
-        assert_eq!(drive_only.role.unwrap().without_target(), Some(Role::Drive));
-        let target_only = loaded.clone();
-        assert_eq!(
-            target_only.role.unwrap().without_drive(),
-            Some(Role::Target)
-        );
+        let mut drive_only = loaded.clone();
+        assert_eq!(drive_only.remove_role(Role::Target), Some(Role::Drive));
+        let mut target_only = loaded;
+        assert_eq!(target_only.remove_role(Role::Drive), Some(Role::Target));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2047,13 +2064,11 @@ mod tests {
             &make("lower", "PUPPET REPLY #1: hi"),
             WaitFilter::Lower
         ));
-        assert!(
-            accepts_wake(
-                &both,
-                &make("hub::ctrl", "PUPPET 222222 #2: go"),
-                WaitFilter::Lower
-            ) == false
-        );
+        assert!(!accepts_wake(
+            &both,
+            &make("hub::ctrl", "PUPPET 222222 #2: go"),
+            WaitFilter::Lower
+        ));
 
         // Pure target/drive keep the unfiltered default.
         let target = State {

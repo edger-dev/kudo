@@ -712,16 +712,17 @@ impl HubClient {
             .map_err(ShimError::Hub)
     }
 
-    /// Return messages a selective consumer did not handle.
-    pub fn put_session_messages(
+    /// Claim matching local mail without touching any other pending message.
+    pub fn take_matching_session_messages(
         &self,
-        messages: &[SessionMessage],
-    ) -> Result<(), ShimError> {
+        limit: usize,
+        predicate: impl Fn(&SessionMessage) -> bool,
+    ) -> Result<Vec<SessionMessage>, ShimError> {
         self.session
             .as_ref()
             .ok_or_else(|| ShimError::Hub("this connection is not a session".into()))?
             .inbox
-            .put_back(messages)
+            .take_where(limit, predicate)
             .map_err(ShimError::Hub)
     }
 

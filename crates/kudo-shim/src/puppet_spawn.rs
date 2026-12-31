@@ -297,6 +297,7 @@ async fn pair(
     result
 }
 
+// implements: ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754@006220b0d5e200193f950a17cc2159218f148c1fd51bd7abc8f01d0e558e9a5d
 async fn pair_inner(
     hub: &HubClient,
     parent: &Path,
@@ -357,6 +358,8 @@ async fn pair_inner(
     )
     .await?;
     let deadline = Instant::now() + request.timeout;
+    let ok_id = format!("puppet-ok-{hello_id}");
+    let denied_id = format!("puppet-denied-{hello_id}");
     loop {
         if Instant::now() >= deadline {
             return Err(error(format!(
@@ -365,28 +368,15 @@ async fn pair_inner(
                 request.timeout.as_secs()
             )));
         }
-        let messages = hub.take_session_messages()?;
-        let mut handled = false;
-        let mut denied = false;
-        let mut rest = Vec::new();
-        for message in messages {
-            if message.from.id == target
-                && message.id == format!("puppet-ok-{hello_id}")
-                && message.body == "PUPPET OK"
-            {
-                handled = true;
-            } else if message.from.id == target && message.id == format!("puppet-denied-{hello_id}")
-            {
-                denied = true;
-            } else {
-                rest.push(message);
+        let mut replies = hub.take_matching_session_messages(1, |message| {
+            message.from.id == target
+                && ((message.id == ok_id && message.body == "PUPPET OK")
+                    || (message.id == denied_id && message.body == "PUPPET DENIED"))
+        })?;
+        if let Some(reply) = replies.pop() {
+            if reply.id == denied_id {
+                return Err(error("the target denied the puppet code"));
             }
-        }
-        hub.put_session_messages(&rest)?;
-        if denied {
-            return Err(error("the target denied the puppet code"));
-        }
-        if handled {
             return Ok(Spawned {
                 target,
                 code: ready.code,

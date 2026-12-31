@@ -39,8 +39,9 @@ it reuses this session's recorded identity instead of registering a new sender.
 
 `kudo-shim wait-message` blocks until this session has mail, then exits 2
 with **one** rendered message on stderr. On a `role=both` session it wakes only
-for the authenticated upstream controller (so lower-peer replies and unrelated
-mail stay queued); use `session_messages` or `kudo-shim wait-message --lower`
+for the authenticated upstream controller, or for a correct-code HELLO with
+an envelope-matching `FROM` before pairing. Lower-peer replies and unrelated
+mail stay queued; use `session_messages` or `kudo-shim wait-message --lower`
 to collect lower-peer mail explicitly. It is inert (exits 0 at once) when
 the session has no puppet state, and a newer waiter supersedes an older one,
 which exits 0 with no output. If step 1 needed `--session <id>`, add it to
@@ -145,9 +146,10 @@ re-arm.
 
 - `PUPPET HELLO <code> FROM <id>`: the sender is authenticated by the message
   envelope, not by the body. Require `<id>` to equal the envelope sender and
-  the code to match. A later correct-code HELLO replaces the controller — a
-  controller session can restart, and re-entering with the same code must be
-  able to take over. If an old controller is recorded and is a *different*
+  the code to match. A later correct-code HELLO from another session can take
+  over a pure target. The default wake on a paired `role=both` session only
+  delivers mail from the recorded controller, including a HELLO from that
+  controller. If an old controller is recorded and is a *different*
   id, send it `PUPPET BYE` best-effort (id `puppet-bye-<nonce>-<old id>`);
   never send BYE to the sender itself. Then record the controller, resetting
   the prompt number when it changed (a new controller numbers from 1):

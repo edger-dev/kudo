@@ -230,7 +230,7 @@ async fn run_wait_message(args: &[String]) -> i32 {
         println!(
             "usage: kudo-shim wait-message [--session <id>] [--window <secs>] [--lower]\n\n\
              Block until the session has mail, then exit 2 with the rendered message on stderr.\n\
-             On a both-role session only the authenticated upstream controller wakes it;\n\
+             On a both-role session, wake on the authenticated upstream controller or a valid initial HELLO.\n\
              --lower waits for recorded drive peers instead.\n\
              Exits 0 immediately when the session is not in puppet mode or is superseded."
         );
@@ -352,7 +352,9 @@ async fn run_puppet_spawn(args: &[String]) -> i32 {
         arg_value(args, "--variant"),
         arg_value(args, "--cwd"),
     ) else {
-        eprintln!("usage: kudo-shim puppet spawn [--session <id>] --node <node> --variant <variant> --cwd <path> [--worktree] [--timeout-s 90]");
+        eprintln!(
+            "usage: kudo-shim puppet spawn [--session <id>] --node <node> --variant <variant> --cwd <path> [--worktree] [--timeout-s 90]"
+        );
         return 2;
     };
     let timeout = match arg_value(args, "--timeout-s") {
@@ -671,15 +673,16 @@ async fn run_puppet_notify(args: &[String]) -> i32 {
         // Re-read so a concurrent HELLO (new controller / seq reset) or disable
         // between our load and save is never overwritten. `seq` stays the
         // model's done marker; only `started_seq` moves on prompt arrival.
-        if let Some(fresh) = kudo_shim::puppet::load(&parent, &session)
-            && fresh.controller == state.controller
-            && fresh.code == state.code
-            && fresh.role.is_some_and(kudo_shim::puppet::Role::is_target)
-            && *seq > fresh.started_seq
-        {
-            let mut updated = fresh;
-            updated.started_seq = *seq;
-            let _ = kudo_shim::puppet::save(&parent, &session, &updated);
+        let Some(mut fresh) = kudo_shim::puppet::load(&parent, &session).filter(|fresh| {
+            fresh.role.is_some_and(kudo_shim::puppet::Role::is_target)
+                && fresh.controller == state.controller
+                && fresh.status_code() == state.status_code()
+        }) else {
+            return 0;
+        };
+        if *seq > fresh.started_seq {
+            fresh.started_seq = *seq;
+            let _ = kudo_shim::puppet::save(&parent, &session, &fresh);
             let now = u64::try_from(unix_now()).unwrap_or(0);
             kudo_shim::puppet::start_progress(&parent, &session, *seq, now);
         }
@@ -791,8 +794,11 @@ async fn run_puppet_send(args: &[String]) -> i32 {
     let Ok((session, parent)) = puppet_target(args) else {
         return 2;
     };
-    let (Some(target), Some(body)) = (arg_value(args, "--target"), arg_value(args, "--body")) else {
-        eprintln!("usage: kudo-shim puppet send [--session <id>] --target <id> --body <text> [--id <id>]");
+    let (Some(target), Some(body)) = (arg_value(args, "--target"), arg_value(args, "--body"))
+    else {
+        eprintln!(
+            "usage: kudo-shim puppet send [--session <id>] --target <id> --body <text> [--id <id>]"
+        );
         return 2;
     };
     let message_id = match arg_value(args, "--id") {
@@ -1004,7 +1010,10 @@ fn parse_env_file(text: &str) -> Vec<(String, String)> {
 }
 
 /// `kudo-shim puppet <enable|disable|status|state|release|notify>`.
+// implements: 37f37525776c90d0ba6c498def6b492d4305260f9345940a17443782d76b81a6@527b0dcda37800178b10277fd34304bb3e1500fabbae4047672a314297e65d9a
 async fn run_puppet(args: &[String]) -> i32 {
+    use kudo_shim::puppet::Role;
+
     let Some(command) = args.first().map(String::as_str) else {
         eprintln!(
             "usage: kudo-shim puppet <enable|disable|status|state|release|notify> [--session <id>]"
@@ -1042,9 +1051,9 @@ async fn run_puppet(args: &[String]) -> i32 {
     match command {
         "enable" => {
             let role = match arg_value(args, "--role") {
-                Some("target") => kudo_shim::puppet::Role::Target,
-                Some("drive") => kudo_shim::puppet::Role::Drive,
-                Some("both") => kudo_shim::puppet::Role::Both,
+                Some("target") => Role::Target,
+                Some("drive") => Role::Drive,
+                Some("both") => Role::Both,
                 other => {
                     eprintln!(
                         "usage: kudo-shim puppet enable --role target|drive|both [--code 123456]"
@@ -1067,13 +1076,17 @@ async fn run_puppet(args: &[String]) -> i32 {
             };
             let enabled = match kudo_shim::puppet::load(&parent, &session) {
                 Some(existing) => match (role, existing.role) {
+                    (Role::Both, _) => {
+                        let state = existing.with_drive_added().with_target_added(code);
+                        kudo_shim::puppet::save(&parent, &session, &state).map(|()| state)
+                    }
                     // Adding target to a drive session (or re-entering) keeps
                     // peers; adding drive to a target session keeps pairing.
-                    (kudo_shim::puppet::Role::Target, Some(current)) if current.is_drive() => {
+                    (Role::Target, Some(current)) if current.is_drive() => {
                         let state = existing.with_target_added(code);
                         kudo_shim::puppet::save(&parent, &session, &state).map(|()| state)
                     }
-                    (kudo_shim::puppet::Role::Drive, Some(current)) if current.is_target() => {
+                    (Role::Drive, Some(current)) if current.is_target() => {
                         let state = existing.with_drive_added();
                         kudo_shim::puppet::save(&parent, &session, &state).map(|()| state)
                     }
@@ -1084,10 +1097,7 @@ async fn run_puppet(args: &[String]) -> i32 {
             match enabled {
                 Ok(state) => {
                     println!("id={session}");
-                    println!(
-                        "role={}",
-                        state.role.map_or("", kudo_shim::puppet::Role::as_str)
-                    );
+                    println!("role={}", state.role.map_or("", Role::as_str));
                     if let Some(code) = state.status_code() {
                         println!("code={code}");
                     }
@@ -1110,10 +1120,7 @@ async fn run_puppet(args: &[String]) -> i32 {
         "status" => match kudo_shim::puppet::load(&parent, &session) {
             Some(state) => {
                 println!("id={session}");
-                println!(
-                    "role={}",
-                    state.role.map_or("", kudo_shim::puppet::Role::as_str)
-                );
+                println!("role={}", state.role.map_or("", Role::as_str));
                 if let Some(code) = state.status_code() {
                     println!("code={code}");
                 }
@@ -1121,7 +1128,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                 println!("target={}", state.target.as_deref().unwrap_or(""));
                 println!("seq={}", state.target_seq_value());
                 println!("started_seq={}", state.started_seq);
-                if state.role.is_some_and(kudo_shim::puppet::Role::is_both) {
+                if state.role.is_some_and(Role::is_both) {
                     println!("target_seq={}", state.target_seq);
                     if let Some(code) = state.target_code.as_deref() {
                         println!("target_code={code}");
@@ -1255,13 +1262,15 @@ async fn run_puppet(args: &[String]) -> i32 {
                 };
                 branch = Some(value.to_owned());
             }
-            if args.iter().any(|arg| arg == "--target") {
+            let has_target = args.iter().any(|arg| arg == "--target");
+            let updates_peer = has_target && state.role.is_some_and(Role::is_drive);
+            if has_target {
                 let Some(target) = arg_value(args, "--target").filter(|id| !id.trim().is_empty())
                 else {
                     eprintln!("--target needs a session id");
                     return 2;
                 };
-                if state.role.is_some_and(kudo_shim::puppet::Role::is_drive) {
+                if updates_peer {
                     state.record_peer(target, code, seq);
                     if job.is_some() || node.is_some() {
                         state.set_peer_spawn(target, job, node);
@@ -1283,11 +1292,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                 }
             } else {
                 if let Some(code) = code {
-                    if state.role.is_some_and(kudo_shim::puppet::Role::is_both) {
-                        state.target_code = Some(code);
-                    } else {
-                        state.code = Some(code);
-                    }
+                    state.set_target_code(code);
                 }
                 if let Some(seq) = seq {
                     state.set_target_seq(seq);
@@ -1295,8 +1300,8 @@ async fn run_puppet(args: &[String]) -> i32 {
             }
             match kudo_shim::puppet::save(&parent, &session, &state) {
                 Ok(()) => {
-                    if state.role.is_some_and(kudo_shim::puppet::Role::is_target) {
-                        if state.target_seq_value() >= state.started_seq {
+                    if state.role.is_some_and(Role::is_target) {
+                        if !updates_peer && state.target_seq_value() >= state.started_seq {
                             kudo_shim::puppet::mark_progress_idle(&parent, &session);
                         }
                         if let Some(controller) = recorded_controller.as_deref() {
@@ -1320,7 +1325,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                 eprintln!("puppet off. id={session}");
                 return 1;
             };
-            if !state.role.is_some_and(kudo_shim::puppet::Role::is_drive) {
+            if !state.role.is_some_and(Role::is_drive) {
                 eprintln!("puppet release is for a drive session; use puppet disable");
                 return 2;
             }
@@ -1343,10 +1348,9 @@ async fn run_puppet(args: &[String]) -> i32 {
                 return 1;
             };
             if state.peers.is_empty() {
-                if let Some(remaining) = state.role.and_then(|role| role.without_drive()) {
+                if let Some(remaining) = state.remove_role(Role::Drive) {
                     // A both-role session keeps its target capability, code,
                     // pairing and wake alive after the last peer leaves.
-                    state.role = Some(remaining);
                     match kudo_shim::puppet::save(&parent, &session, &state) {
                         Ok(()) => {
                             println!("released={}", removed.id);
@@ -1386,10 +1390,11 @@ async fn run_puppet(args: &[String]) -> i32 {
                 return 1;
             };
             let role = arg_value(args, "--role").unwrap_or("all");
-            let remaining = match role {
-                "target" => state.role.and_then(|current| current.without_target()),
-                "drive" => state.role.and_then(|current| current.without_drive()),
-                "all" => None,
+            let had_target = state.role.is_some_and(Role::is_target);
+            let removed = match role {
+                "target" => Role::Target,
+                "drive" => Role::Drive,
+                "all" => Role::Both,
                 other => {
                     eprintln!(
                         "usage: kudo-shim puppet exit [--role target|drive|all] [--session <id>]"
@@ -1398,20 +1403,20 @@ async fn run_puppet(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            match remaining {
-                Some(remaining) => {
-                    state.role = Some(remaining);
-                    match kudo_shim::puppet::save(&parent, &session, &state) {
-                        Ok(()) => {
-                            println!("role={}", remaining.as_str());
-                            0
+            match state.remove_role(removed) {
+                Some(remaining) => match kudo_shim::puppet::save(&parent, &session, &state) {
+                    Ok(()) => {
+                        if had_target && !remaining.is_target() {
+                            kudo_shim::puppet::mark_progress_idle(&parent, &session);
                         }
-                        Err(error) => {
-                            eprintln!("cannot write puppet state: {error}");
-                            1
-                        }
+                        println!("role={}", remaining.as_str());
+                        0
                     }
-                }
+                    Err(error) => {
+                        eprintln!("cannot write puppet state: {error}");
+                        1
+                    }
+                },
                 None => {
                     kudo_shim::puppet::disable(&parent, &session);
                     println!("puppet off. id={session}");

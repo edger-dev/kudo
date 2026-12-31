@@ -144,13 +144,13 @@ keeps drive; `puppet release` on the last peer drops drive and keeps the
 target; `puppet exit --role drive` drops drive; `puppet disable` clears
 everything.
 
-On a both-role session `wait-message` (the bare Stop hook used by Claude Code
-and Codex wrappers) wakes only for mail whose authenticated envelope sender is
-the recorded upstream controller, preserving the `PUPPET HELLO` pairing and
-reconnect path; lower-peer replies, unrelated sender mail, and a body merely
-claiming `FROM <controller>` from another sender stay in their original queue
-order and are not consumed. Collect lower-peer mail manually with
-`session_messages`, or wait for it with `kudo-shim wait-message --lower`.
+On an unpaired both-role session, `wait-message` (the bare Stop hook used by
+Claude Code and Codex wrappers) wakes only for a `PUPPET HELLO` with the inbound
+code and a `FROM` id matching the authenticated envelope sender. After pairing,
+only that controller's mail wakes it, including a reconnect from the same
+controller. Lower-peer replies, unrelated mail, and a HELLO claiming another
+sender's id stay queued in their original order. Collect lower-peer mail
+manually with `session_messages`, or wait for it with `kudo-shim wait-message --lower`.
 Pure target and pure drive sessions keep their original wake behavior.
 
 ```
@@ -162,12 +162,12 @@ target → controller        controller → target
   PUPPET BYE
 ```
 
-A target accepts a correct-code `HELLO`; a later correct-code `HELLO` takes
-the controller slot from an earlier one (the old controller is told `BYE`
-best-effort, never the sender itself), and a changed controller resets the
-prompt number, so a restarted controller re-enter with the same code and
-numbers from 1. It
-runs one prompt per wake exactly as the user would have, records the number, and replies with id
+A target accepts a correct-code `HELLO` from the authenticated sender. On a
+pure target, a later correct-code `HELLO` can replace the controller; the old
+controller is told `BYE` best-effort and the new controller numbers prompts
+from 1. On a both-role target, the default wake will not accept a HELLO from a
+different sender while an upstream controller is recorded. The target runs
+one prompt per wake, records its number, and replies with id
 `reply-<id of the prompt message>` so a retried prompt is not run twice. Three
 wrong codes and it leaves. A controller records each target's code and sequence
 independently and shows replies unchanged: `/kudo-puppet-drive` lets the agent
@@ -213,8 +213,9 @@ It validates the node's `puppet` choice recipe, enables drive mode, installs the
 Claude wake hook when needed, starts the job, and waits up to 90 seconds for a
 structured ready record and the exact live session id. It then records the peer
 and its job, sends HELLO from the driver's existing identity, and returns only
-after the target's authenticated `PUPPET OK`. The JSON result includes `target`,
-`code`, `job`, `node`, any `worktree` and `branch`, and elapsed `ready_ms`.
+after the target's authenticated `PUPPET OK`. Pairing claims only the `OK` or
+`DENIED` for its own HELLO; other messages stay queued in place. The JSON result
+includes `target`, `code`, `job`, `node`, any `worktree` and `branch`, and elapsed `ready_ms`.
 Pending approval, denial, early exit, timeout, and messaging failure are errors;
 a failed pairing cleans up its owned job and partial peer state. The equivalent
 CLI is:

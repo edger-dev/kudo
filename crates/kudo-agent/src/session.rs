@@ -117,7 +117,7 @@ impl SessionMailbox {
     /// and seen marker untouched). The caller's predicate runs while the
     /// mailbox lock is held, so no concurrent delivery or drain can interleave
     /// between inspecting and claiming.
-    // implements: ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754@ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754
+    // implements: ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754@006220b0d5e200193f950a17cc2159218f148c1fd51bd7abc8f01d0e558e9a5d
     pub fn take_where<F>(&self, limit: usize, predicate: F) -> std::io::Result<Vec<SessionMessage>>
     where
         F: Fn(&SessionMessage) -> bool,
