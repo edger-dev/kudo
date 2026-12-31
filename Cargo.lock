@@ -4305,6 +4305,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kudo-runner"
+version = "0.1.0"
+dependencies = [
+ "facet 0.50.0-rc.5",
+ "facet-styx 5.0.0-rc.5",
+ "kudo-agent",
+ "kudo-context",
+ "kudo-shim",
+ "moco-job",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "kudo-shim"
 version = "0.1.0"
 dependencies = [

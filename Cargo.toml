@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kudo-agent", "crates/kudo-console", "crates/kudo-context", "crates/kudo-files", "crates/kudo-intake", "crates/kudo-node", "crates/kudo-shim"]
+members = ["crates/kudo-agent", "crates/kudo-console", "crates/kudo-context", "crates/kudo-files", "crates/kudo-intake", "crates/kudo-node", "crates/kudo-runner", "crates/kudo-shim"]
 
 [workspace.package]
 version = "0.1.0"
