@@ -352,9 +352,7 @@ async fn run_puppet_spawn(args: &[String]) -> i32 {
         arg_value(args, "--variant"),
         arg_value(args, "--cwd"),
     ) else {
-        eprintln!(
-            "usage: kudo-shim puppet spawn [--session <id>] --node <node> --variant <variant> --cwd <path> [--worktree] [--timeout-s 90]"
-        );
+        eprintln!("usage: kudo-shim puppet spawn [--session <id>] --node <node> --variant <variant> --cwd <path> [--worktree] [--timeout-s 90]");
         return 2;
     };
     let timeout = match arg_value(args, "--timeout-s") {
@@ -793,11 +791,8 @@ async fn run_puppet_send(args: &[String]) -> i32 {
     let Ok((session, parent)) = puppet_target(args) else {
         return 2;
     };
-    let (Some(target), Some(body)) = (arg_value(args, "--target"), arg_value(args, "--body"))
-    else {
-        eprintln!(
-            "usage: kudo-shim puppet send [--session <id>] --target <id> --body <text> [--id <id>]"
-        );
+    let (Some(target), Some(body)) = (arg_value(args, "--target"), arg_value(args, "--body")) else {
+        eprintln!("usage: kudo-shim puppet send [--session <id>] --target <id> --body <text> [--id <id>]");
         return 2;
     };
     let message_id = match arg_value(args, "--id") {
