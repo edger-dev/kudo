@@ -14,7 +14,8 @@ one connected target.
 1. Get the target session id and its six-digit code from YJ (the target shows
    `puppet on. id: … code: …`). If missing, ask; do not guess.
 
-2. Stay awake for replies and keep the code for release:
+2. Stay awake for replies and keep the code for release (`role=target` can add
+   drive this way and becomes `role=both`, keeping its inbound pairing):
 
    ```
    kudo-shim puppet enable --role drive --code <code>
@@ -28,7 +29,9 @@ one connected target.
    `/kudo-session-list`): in Claude Code run `kudo-shim puppet hook
    [--session <id>]`; in agy or kimi, arm the background waiter at the end of
    every turn, exactly as **The wake** in `/kudo-puppet-enter` describes. For
-   `unknown`, ask YJ instead of guessing.
+   `unknown`, ask YJ instead of guessing. On a `role=both` session the default
+   wake reports only the upstream controller; collect target replies with
+   `session_messages` or `kudo-shim wait-message --lower`.
 
 3. Record the target and its code:
 

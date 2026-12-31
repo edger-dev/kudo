@@ -124,9 +124,34 @@ and `wait-message` are harness-independent.
 
 Puppet mode is for agent sessions and their live messaging. The two roles are
 enabled per session with `kudo-shim puppet enable
---role target|drive`; state (role, code, controller, target, last prompt
+--role target|drive|both`; state (role, code, controller, target, last prompt
 number, pairing nonce) is a small file under the mailbox parent. Only bodies
 beginning `PUPPET ` are acted on.
+
+A session can hold **both** capabilities at once (`role=both`): it is an
+inbound target (its own code, controller, `seq`, `started_seq`) and an outbound
+controller (its own peers, codes and sequences) in the same state file, with
+the target side (`target_code`, `target_seq`) kept apart from the controller
+mirror. Adding one role never wipes the other: `puppet enter` on a drive
+session adds the target without losing peers; `puppet enable --role drive` or
+`puppet spawn` on a paired target adds drive without losing its code,
+controller, sequence or readiness. Legacy `target` and `drive` `.state` files
+load unchanged.
+
+Role-specific removal preserves the other capability: `puppet exit --role
+target` (after sending `PUPPET BYE`/`QUIT` handling) drops the target side and
+keeps drive; `puppet release` on the last peer drops drive and keeps the
+target; `puppet exit --role drive` drops drive; `puppet disable` clears
+everything.
+
+On a both-role session `wait-message` (the bare Stop hook used by Claude Code
+and Codex wrappers) wakes only for mail whose authenticated envelope sender is
+the recorded upstream controller, preserving the `PUPPET HELLO` pairing and
+reconnect path; lower-peer replies, unrelated sender mail, and a body merely
+claiming `FROM <controller>` from another sender stay in their original queue
+order and are not consumed. Collect lower-peer mail manually with
+`session_messages`, or wait for it with `kudo-shim wait-message --lower`.
+Pure target and pure drive sessions keep their original wake behavior.
 
 ```
 target → controller        controller → target
@@ -178,7 +203,8 @@ most recently recorded one when `--target` is omitted) and re-mirrors the last
 remaining target. While other targets remain, the controller stays in puppet
 mode and its mail wake stays armed; releasing the last target disables puppet
 mode and removes the generation token so a running `wait-message` exits 0.
-`puppet disable` still drops every target at once.
+On a both-role session releasing the last peer drops only the drive capability
+and keeps the target role; `puppet disable` still drops every role at once.
 
 ## Automated spawn and launcher enter
 

@@ -69,16 +69,13 @@ fn caller_for(owner: Option<&str>) -> Result<moco_job::wire::WireCaller, ShimErr
     }
 }
 
-pub async fn start(
-    hub: &HubClient,
-    request: &SpawnRequest,
-) -> Result<jobs::Started, ShimError> {
+pub async fn start(hub: &HubClient, request: &SpawnRequest) -> Result<jobs::Started, ShimError> {
     if hub.session_info().is_none() {
         return Err(error("puppet spawn needs a registered driver session"));
     }
     let target_node = Target::node(&request.node);
-    let choices = puppets::list_best_effort(hub, target_node.clone(), DEFAULT_PUPPETS_CONNECTOR)
-        .await?;
+    let choices =
+        puppets::list_best_effort(hub, target_node.clone(), DEFAULT_PUPPETS_CONNECTOR).await?;
     let recipe = choices
         .recipes
         .iter()
@@ -243,17 +240,7 @@ pub async fn spawn(
         .id
         .clone();
     let started = start(hub, &request).await?;
-    match pair(
-        hub,
-        parent,
-        &driver,
-        &request,
-        &started,
-        started_at,
-        None,
-    )
-    .await
-    {
+    match pair(hub, parent, &driver, &request, &started, started_at, None).await {
         Ok(spawned) => Ok(spawned),
         Err(failure) => {
             kill_with_owner(hub, &request.node, &started.id, request.owner.as_deref()).await?;
@@ -299,16 +286,7 @@ async fn pair(
     let _pairing = crate::puppet::pair_mailbox(parent, driver)
         .map_err(|e| error(format!("another puppet pairing is already active: {e}")))?;
     let previous = crate::puppet::load(parent, driver);
-    let result = pair_inner(
-        hub,
-        parent,
-        driver,
-        request,
-        started,
-        started_at,
-        preloaded,
-    )
-    .await;
+    let result = pair_inner(hub, parent, driver, request, started, started_at, preloaded).await;
     if result.is_err() {
         if let Some(state) = previous {
             let _ = crate::puppet::save(parent, driver, &state);
@@ -328,7 +306,10 @@ async fn pair_inner(
     started_at: Instant,
     preloaded: Option<(ReadyRecord, String)>,
 ) -> Result<Spawned, ShimError> {
-    if hub.session_info().is_some_and(|info| info.harness == "claude") {
+    if hub
+        .session_info()
+        .is_some_and(|info| info.harness == "claude")
+    {
         let settings = std::env::current_dir()
             .unwrap_or_default()
             .join(".claude/settings.local.json");
@@ -336,8 +317,16 @@ async fn pair_inner(
             .map_err(|e| error(format!("cannot install Claude wake hook: {e}")))?;
     }
     let mut state = match crate::puppet::load(parent, driver) {
-        Some(state) if state.role == Some(Role::Drive) => state,
-        Some(_) => return Err(error("this session is a puppet target, not a driver")),
+        Some(state) if state.role.is_some_and(Role::is_drive) => state,
+        Some(state) if state.role.is_some_and(Role::is_target) => {
+            // A paired target adding drive keeps its inbound code, controller,
+            // seq, started_seq, nonce and readiness; only drive is added.
+            let state = state.with_drive_added();
+            crate::puppet::save(parent, driver, &state)
+                .map_err(|e| error(format!("cannot enable drive mode: {e}")))?;
+            state
+        }
+        Some(_) => return Err(error("this session has no puppet capability")),
         None => crate::puppet::enable(parent, driver, Role::Drive, None)
             .map_err(|e| error(format!("cannot enable drive mode: {e}")))?,
     };
@@ -352,7 +341,11 @@ async fn pair_inner(
     };
     let hello_id = format!("puppet-hello-{nonce}-{target}-1");
     state.record_peer(&target, Some(ready.code.clone()), Some(0));
-    state.set_peer_spawn(&target, Some(started.id.clone()), Some(request.node.clone()));
+    state.set_peer_spawn(
+        &target,
+        Some(started.id.clone()),
+        Some(request.node.clone()),
+    );
     state.set_peer_worktree(&target, started.worktree.clone(), started.branch.clone());
     state.set_peer_owner(&target, request.owner.clone());
     crate::puppet::save(parent, driver, &state)
@@ -382,8 +375,7 @@ async fn pair_inner(
                 && message.body == "PUPPET OK"
             {
                 handled = true;
-            } else if message.from.id == target
-                && message.id == format!("puppet-denied-{hello_id}")
+            } else if message.from.id == target && message.id == format!("puppet-denied-{hello_id}")
             {
                 denied = true;
             } else {

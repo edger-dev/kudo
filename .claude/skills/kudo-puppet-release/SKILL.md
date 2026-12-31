@@ -42,7 +42,8 @@ description: End a drive to one remote puppet-mode target — tell it to quit wi
    ```
 
    It prints any `remaining=` targets and keeps the wake for them, or clears
-   drive mode when none remain.
+   drive mode when none remain. On a both-role session the target role and its
+   pairing stay after the last peer is released.
 
 5. Report `released <target>`, whether the job ended, and any remaining targets.
 

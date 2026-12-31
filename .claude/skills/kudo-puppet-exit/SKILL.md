@@ -20,7 +20,9 @@ description: Leave puppet mode on this session — tell the controller with PUPP
 
    If delivery fails (the controller is gone), say so; still continue.
 
-3. Clear the state:
+3. Clear the state. A both-role session can drop only the target side and
+   keep its drive peers with `kudo-shim puppet exit --role target`; to leave
+   puppet mode entirely use:
 
    ```
    kudo-shim puppet disable

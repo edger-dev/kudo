@@ -31,13 +31,17 @@ const REMEMBER_DEPTH: usize = 1;
 /// The hook may read through a shell between it and the CLI.
 const RESOLVE_DEPTH: usize = 4;
 
-/// What a session is in puppet mode for.
+/// What a session is in puppet mode for: inbound target, outbound
+/// controller, or both at once.
+// implements: 37f37525776c90d0ba6c498def6b492d4305260f9345940a17443782d76b81a6@37f37525776c90d0ba6c498def6b492d4305260f9345940a17443782d76b81a6
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// Publishes a code and runs a controller's prompts.
     Target,
     /// Forwards prompts to a target and shows its replies.
     Drive,
+    /// Inbound target and outbound controller at the same time.
+    Both,
 }
 
 impl Role {
@@ -45,6 +49,7 @@ impl Role {
         match self {
             Self::Target => "target",
             Self::Drive => "drive",
+            Self::Both => "both",
         }
     }
 
@@ -52,7 +57,57 @@ impl Role {
         match text {
             "target" => Some(Self::Target),
             "drive" => Some(Self::Drive),
+            "both" => Some(Self::Both),
             _ => None,
+        }
+    }
+
+    /// Whether this role holds the inbound target capability.
+    pub fn is_target(self) -> bool {
+        matches!(self, Self::Target | Self::Both)
+    }
+
+    /// Whether this role holds the outbound controller capability.
+    pub fn is_drive(self) -> bool {
+        matches!(self, Self::Drive | Self::Both)
+    }
+
+    /// Whether a session holds both capabilities at once.
+    pub fn is_both(self) -> bool {
+        matches!(self, Self::Both)
+    }
+
+    /// Add the target capability, promoting to `Both` when drive is present.
+    pub fn with_target(self) -> Self {
+        match self {
+            Self::Drive | Self::Both => Self::Both,
+            Self::Target => Self::Target,
+        }
+    }
+
+    /// Add the drive capability, promoting to `Both` when target is present.
+    pub fn with_drive(self) -> Self {
+        match self {
+            Self::Target | Self::Both => Self::Both,
+            Self::Drive => Self::Drive,
+        }
+    }
+
+    /// Remove one capability; `None` when no capability remains.
+    pub fn without_target(self) -> Option<Self> {
+        match self {
+            Self::Target => None,
+            Self::Both => Some(Self::Drive),
+            Self::Drive => Some(Self::Drive),
+        }
+    }
+
+    /// Remove the drive capability; `None` when no capability remains.
+    pub fn without_drive(self) -> Option<Self> {
+        match self {
+            Self::Drive => None,
+            Self::Both => Some(Self::Target),
+            Self::Target => Some(Self::Target),
         }
     }
 }
@@ -88,6 +143,12 @@ pub struct State {
     /// The last prompt number a target ran, or the mirrored sequence of the
     /// most recently recorded target on a controller.
     pub seq: u64,
+    /// On a both-role session, the target's own prompt number kept apart from
+    /// the controller's mirrored `seq`.
+    pub target_seq: u64,
+    /// On a both-role session, the target's own six-digit code kept apart from
+    /// the controller's mirrored `code`.
+    pub target_code: Option<String>,
     /// The last prompt number a `UserPromptSubmit` hook saw start; kept apart
     /// from `seq` so the model's done-marker is never advanced by a hook.
     pub started_seq: u64,
@@ -99,6 +160,119 @@ pub struct State {
 }
 
 impl State {
+    /// A fresh target-role state (no drive capability).
+    pub fn new_target(code: Option<String>) -> Self {
+        Self {
+            role: Some(Role::Target),
+            code: Some(code.unwrap_or_else(new_code)),
+            controller: None,
+            target: None,
+            seq: 0,
+            target_seq: 0,
+            target_code: None,
+            started_seq: 0,
+            nonce: kudo_agent::new_lease_id().ok(),
+            peers: Vec::new(),
+        }
+    }
+
+    /// A fresh drive-role state with no peers.
+    pub fn new_drive(code: Option<String>) -> Self {
+        Self {
+            role: Some(Role::Drive),
+            code,
+            controller: None,
+            target: None,
+            seq: 0,
+            target_seq: 0,
+            target_code: None,
+            started_seq: 0,
+            nonce: kudo_agent::new_lease_id().ok(),
+            peers: Vec::new(),
+        }
+    }
+
+    /// Add the target capability to an existing session state and return the
+    /// resulting state. Adding target to a drive state preserves every peer
+    /// and the controller's nonce; it does not mint a new code when one is
+    /// already present unless an explicit code is requested.
+    pub fn with_target_added(mut self, requested_code: Option<String>) -> Self {
+        match self.role {
+            None => {
+                self.role = Some(Role::Target);
+                self.code = requested_code.or(self.code).or_else(|| Some(new_code()));
+            }
+            Some(role) => {
+                self.role = Some(role.with_target());
+                // On a drive-only state the top-level `code`/`seq` belong to
+                // the mirrored peer; the target side starts empty and mints
+                // (or takes) its own code, leaving the drive mirror untouched.
+                if !role.is_target() {
+                    self.target_seq = 0;
+                    self.target_code = Some(requested_code.unwrap_or_else(new_code));
+                } else if let Some(code) = requested_code {
+                    self.set_target_code(code);
+                }
+            }
+        }
+        self
+    }
+
+    /// Add the drive capability to an existing session state. A paired
+    /// target keeps its code, controller, seq, started_seq, nonce and
+    /// readiness; peers stay as they were.
+    pub fn with_drive_added(mut self) -> Self {
+        match self.role {
+            None => {
+                self.role = Some(Role::Drive);
+            }
+            Some(role) => {
+                let was_target_only = role.is_target() && !role.is_drive();
+                let next = role.with_drive();
+                self.role = Some(next);
+                if was_target_only && next.is_both() && self.target_code.is_none() {
+                    // Keep the inbound target's own code apart from the drive
+                    // mirror once it becomes `both`.
+                    self.target_code = self.code.clone();
+                }
+            }
+        }
+        self
+    }
+
+    /// The six-digit code a target side uses.
+    pub fn status_code(&self) -> Option<&str> {
+        match self.role {
+            Some(role) if role.is_target() => self.target_code.as_deref().or(self.code.as_deref()),
+            _ => self.code.as_deref(),
+        }
+    }
+
+    /// The target's prompt cursor, kept apart from a both-role controller
+    /// mirror.
+    pub fn target_seq_value(&self) -> u64 {
+        match self.role {
+            Some(role) if role.is_both() => self.target_seq,
+            _ => self.seq,
+        }
+    }
+
+    /// Set the target's prompt cursor without touching a controller mirror.
+    pub fn set_target_seq(&mut self, seq: u64) {
+        match self.role {
+            Some(role) if role.is_both() => self.target_seq = seq,
+            _ => self.seq = seq,
+        }
+    }
+
+    /// Set the target code, writing the target slot on a both-role session.
+    pub fn set_target_code(&mut self, code: String) {
+        match self.role {
+            Some(role) if role.is_both() => self.target_code = Some(code),
+            _ => self.code = Some(code),
+        }
+    }
+
     /// Record or update one target and mirror it to the top-level fields.
     /// Without an explicit `seq`, an unchanged code keeps the target's last
     /// sequence while a new code starts again at 0.
@@ -271,6 +445,10 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
             Some(("seq", value)) => state.seq = value.parse().unwrap_or(0),
             Some(("started_seq", value)) => state.started_seq = value.parse().unwrap_or(0),
             Some(("nonce", value)) if !value.is_empty() => state.nonce = Some(value.to_owned()),
+            Some(("target_seq", value)) => state.target_seq = value.parse().unwrap_or(0),
+            Some(("target_code", value)) if !value.is_empty() => {
+                state.target_code = Some(value.to_owned());
+            }
             Some(("peer", value)) => {
                 let mut fields = value.split('\t');
                 let (Some(id), Some(code), Some(seq)) =
@@ -301,8 +479,15 @@ pub fn load(parent: &Path, session: &str) -> Option<State> {
     }
     // A file with no role is not puppet mode; do not wait on it.
     let role = state.role?;
+    // A hand-written or legacy both-role state without separate target fields
+    // keeps the mirrored code/seq as its target side.
+    if role.is_both() {
+        if state.target_code.is_none() {
+            state.target_code = state.code.clone();
+        }
+    }
     // Migrate a pre-multi-target controller state into its first peer record.
-    if role == Role::Drive
+    if role.is_drive()
         && state.peers.is_empty()
         && let Some(id) = state.target.clone()
     {
@@ -340,14 +525,16 @@ pub fn save(parent: &Path, session: &str, state: &State) -> std::io::Result<()> 
     let dir = path.parent().unwrap_or(parent);
     std::fs::create_dir_all(dir)?;
     let mut text = format!(
-        "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\nstarted_seq={}\nnonce={}\n",
+        "role={}\ncode={}\ncontroller={}\ntarget={}\nseq={}\nstarted_seq={}\nnonce={}\ntarget_seq={}\ntarget_code={}\n",
         state.role.map_or("", Role::as_str),
         one_line(state.code.as_deref().unwrap_or("")),
         one_line(state.controller.as_deref().unwrap_or("")),
         one_line(state.target.as_deref().unwrap_or("")),
         state.seq,
         state.started_seq,
-        one_line(state.nonce.as_deref().unwrap_or(""))
+        one_line(state.nonce.as_deref().unwrap_or("")),
+        state.target_seq,
+        one_line(state.target_code.as_deref().unwrap_or(""))
     );
     for peer in &state.peers {
         text.push_str(&format!(
@@ -378,16 +565,19 @@ pub fn enable(
     role: Role,
     code: Option<String>,
 ) -> std::io::Result<State> {
+    let code = match role {
+        Role::Target | Role::Both => Some(code.unwrap_or_else(new_code)),
+        // A controller keeps the code it was given, for QUIT and status.
+        Role::Drive => code,
+    };
     let state = State {
         role: Some(role),
-        code: match role {
-            Role::Target => Some(code.unwrap_or_else(new_code)),
-            // A controller keeps the code it was given, for QUIT and status.
-            Role::Drive => code,
-        },
+        code: code.clone(),
         controller: None,
         target: None,
         seq: 0,
+        target_seq: 0,
+        target_code: role.is_both().then_some(code).flatten(),
         started_seq: 0,
         nonce: kudo_agent::new_lease_id().ok(),
         peers: Vec::new(),
@@ -407,9 +597,9 @@ pub fn disable(parent: &Path, session: &str) {
     let _ = std::fs::remove_file(progress_path(parent, session));
     let _ = std::fs::remove_file(line_cache_path(parent, session));
     if let Some(controller) = std::env::var_os("KUDO_PUPPET_CONTROLLER_FILE") {
-        let _ = std::fs::remove_file(kudo_agent::puppet_ready::ready_path(
-            &PathBuf::from(controller),
-        ));
+        let _ = std::fs::remove_file(kudo_agent::puppet_ready::ready_path(&PathBuf::from(
+            controller,
+        )));
     }
 }
 
@@ -622,14 +812,14 @@ impl NotifyStatus {
 /// Classify one hook payload against this session's puppet state. Pure and
 /// hub-free: returns `None` for anything that must not send a status message.
 pub fn classify_notify(state: &State, event: &str, input: &Value) -> Option<NotifyStatus> {
-    if state.role != Some(Role::Target) {
+    if !state.role.is_some_and(Role::is_target) {
         return None;
     }
     state.controller.as_ref()?;
     match event {
         "user-prompt-submit" => {
             let prompt = input.get("prompt")?.as_str()?;
-            let code = state.code.as_deref()?;
+            let code = state.status_code()?;
             let trimmed = prompt.trim_start();
             // Claude Code wraps an asyncRewake wake in <task-notification>…
             // Stop hook blocking error…; only scan lines when that wrapper is
@@ -825,11 +1015,61 @@ pub fn pair_mailbox(parent: &Path, session: &str) -> std::io::Result<PairingGuar
     Ok(PairingGuard { _file: file })
 }
 
+/// Which mail a waiter accepts. Pure target and pure drive sessions keep the
+/// unfiltered default (every message wakes them); a both-role session waits
+/// for its authenticated upstream controller by default so lower-peer replies
+/// and unrelated mail stay queued, while `Lower` selects the recorded drive
+/// peers instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitFilter {
+    Default,
+    Lower,
+}
+
+/// Decide whether a message should wake the waiter for `state`.
+// implements: ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754@ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754
+pub fn accepts_wake(state: &State, message: &SessionMessage, filter: WaitFilter) -> bool {
+    let Some(role) = state.role else {
+        return false;
+    };
+    if role.is_both() {
+        match filter {
+            WaitFilter::Default => {
+                // Authenticated upstream controller only: the envelope sender
+                // id must equal the controller recorded from HELLO/pairing.
+                // A valid HELLO (with any body) from that controller passes so
+                // the pairing/reconnect path is preserved; a body claiming
+                // `FROM <controller>` from another envelope sender never does.
+                state
+                    .controller
+                    .as_deref()
+                    .is_some_and(|controller| message.from.id == controller)
+            }
+            WaitFilter::Lower => state.peers.iter().any(|peer| peer.id == message.from.id),
+        }
+    } else if filter == WaitFilter::Lower {
+        role.is_drive() && state.peers.iter().any(|peer| peer.id == message.from.id)
+    } else {
+        // Pure target or pure drive keep waking on any mail.
+        true
+    }
+}
+
 /// Wait for mail on `session`, if it is in puppet mode. `None` waits forever.
 pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std::io::Result<Wait> {
-    if load(parent, session).is_none() {
+    wait_with_filter(parent, session, window, WaitFilter::Default).await
+}
+
+/// [`wait`] with an explicit mail filter.
+pub async fn wait_with_filter(
+    parent: &Path,
+    session: &str,
+    window: Option<Duration>,
+    filter: WaitFilter,
+) -> std::io::Result<Wait> {
+    let Some(state) = load(parent, session) else {
         return Ok(Wait::Disabled);
-    }
+    };
     let generation = generation_path(parent, session);
     if let Some(dir) = generation.parent() {
         std::fs::create_dir_all(dir)?;
@@ -851,7 +1091,11 @@ pub async fn wait(parent: &Path, session: &str, window: Option<Duration>) -> std
         if current.trim() != mine || pairing_active(parent, session) {
             return Ok(Wait::Superseded);
         }
-        let mut messages = mailbox.take()?;
+        // Bounded predicate take under the mailbox lock: unmatched mail never
+        // leaves its file, keeps its position/order/seen marker, and cannot be
+        // reordered by a drain-and-put-back cycle.
+        let mut messages =
+            mailbox.take_where(1, |message| accepts_wake(&state, message, filter))?;
         if !messages.is_empty() {
             // Mail can land between the check above and the take: a waiter
             // that lost the race must hand it back, not swallow it.
@@ -1443,10 +1687,10 @@ pub fn compute_git_diff_hash(cwd: &Path) -> Option<String> {
 /// `workspacePaths`). When `hookEventName` is present, never falls back to
 /// process `current_dir()` (agy runs hooks with cwd = dir of `hooks.json`).
 ///
-/// Only runs when `state.role == Some(Role::Target)` and a prompt is in flight
+/// Only runs when the state has target capability and a prompt is in flight
 /// (`state.started_seq > state.seq`). Never dials the hub or sends mail.
 pub fn record_post_tool_use(parent: &Path, session: &str, state: &State, input: &Value, now: u64) {
-    if state.role != Some(Role::Target) || state.started_seq <= state.seq {
+    if !state.role.is_some_and(Role::is_target) || state.started_seq <= state.target_seq_value() {
         return;
     }
     let tool_name = input.get("tool_name").and_then(Value::as_str).or_else(|| {
@@ -1581,11 +1825,11 @@ pub fn record_delivered_prompt(
     let Some(mut state) = load(parent, session) else {
         return;
     };
-    if state.role != Some(Role::Target) {
+    if !state.role.is_some_and(Role::is_target) {
         return;
     }
-    let (Some(controller), Some(code)) = (state.controller.as_deref(), state.code.as_deref())
-    else {
+    let code = state.status_code().map(str::to_owned);
+    let (Some(controller), Some(code)) = (state.controller.as_deref(), code) else {
         return;
     };
     for msg in messages {
@@ -1595,7 +1839,7 @@ pub fn record_delivered_prompt(
         let Some(after_puppet) = msg.body.trim_start().strip_prefix("PUPPET ") else {
             continue;
         };
-        let Some(seq) = parse_puppet_prompt_seq_after_prefix(after_puppet, code) else {
+        let Some(seq) = parse_puppet_prompt_seq_after_prefix(after_puppet, &code) else {
             continue;
         };
         if seq > state.started_seq {
@@ -1608,7 +1852,7 @@ pub fn record_delivered_prompt(
 
 /// Fallback session resolver for hooks (like agy's) whose workspace is reported
 /// in stdin JSON (`workspacePaths` / `cwd`): scans `<puppet state dir>/*.state`
-/// for a unique `Role::Target` session whose recorded `session_info.workspace`
+/// for a unique target-capable session whose recorded `session_info.workspace`
 /// matches one of `workspaces`. Returns `None` if zero or multiple match.
 pub fn resolve_target_by_workspace(parent: &Path, workspaces: &[String]) -> Option<String> {
     let canonical_wanted: Vec<PathBuf> = workspaces
@@ -1633,7 +1877,7 @@ pub fn resolve_target_by_workspace(parent: &Path, workspaces: &[String]) -> Opti
         let Some(state) = load(parent, stem) else {
             continue;
         };
-        if state.role != Some(Role::Target) {
+        if !state.role.is_some_and(Role::is_target) {
             continue;
         }
         let (_, _, Some(info)) = load_hub_hint(parent, stem) else {
@@ -1751,6 +1995,122 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn both_role_state_keeps_target_and_drive_fields_separate() {
+        let dir = std::env::temp_dir().join(format!(
+            "kudo-puppet-both-{}",
+            kudo_agent::new_lease_id().unwrap()
+        ));
+        let mut state = enable(&dir, "both-1", Role::Drive, None).unwrap();
+        state.record_peer("lower", Some("111111".into()), Some(4));
+        let mut state = state.with_target_added(Some("222222".into()));
+        assert_eq!(state.role, Some(Role::Both));
+        assert_eq!(state.status_code(), Some("222222"));
+        assert_eq!(state.peers.len(), 1);
+        assert_eq!(state.peers[0].code.as_deref(), Some("111111"));
+        assert_eq!(state.peers[0].seq, 4);
+        state.set_target_seq(3);
+        state.started_seq = 3;
+        save(&dir, "both-1", &state).unwrap();
+        let loaded = load(&dir, "both-1").unwrap();
+        assert_eq!(loaded.role, Some(Role::Both));
+        assert_eq!(loaded.target_code.as_deref(), Some("222222"));
+        assert_eq!(loaded.code.as_deref(), Some("111111"));
+        assert_eq!(loaded.target_seq, 3);
+        assert_eq!(loaded.seq, 4);
+        assert_eq!(loaded.started_seq, 3);
+        assert_eq!(loaded.peers[0].seq, 4);
+
+        // Dropping target keeps drive and the peer; dropping drive keeps target.
+        let drive_only = loaded.clone();
+        assert_eq!(drive_only.role.unwrap().without_target(), Some(Role::Drive));
+        let target_only = loaded.clone();
+        assert_eq!(
+            target_only.role.unwrap().without_drive(),
+            Some(Role::Target)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accepts_wake_filters_both_role_and_keeps_legacy_roles_unfiltered() {
+        let make = |from: &str, body: &str| SessionMessage {
+            id: format!("m-{from}-{body}"),
+            from: hub_protocol::SessionInfo {
+                id: from.into(),
+                node: "n".into(),
+                harness: "h".into(),
+                workspace: "/w".into(),
+                context: None,
+            },
+            body: body.into(),
+        };
+        let mut both = State {
+            role: Some(Role::Both),
+            controller: Some("hub::ctrl".into()),
+            target_code: Some("222222".into()),
+            ..State::default()
+        };
+        both.record_peer("lower", Some("111111".into()), Some(0));
+        assert!(accepts_wake(
+            &both,
+            &make("hub::ctrl", "PUPPET 222222 #1: go"),
+            WaitFilter::Default
+        ));
+        assert!(accepts_wake(
+            &both,
+            &make("hub::ctrl", "PUPPET HELLO 222222 FROM hub::ctrl"),
+            WaitFilter::Default
+        ));
+        assert!(!accepts_wake(
+            &both,
+            &make("hub::spoof", "PUPPET HELLO 222222 FROM hub::ctrl"),
+            WaitFilter::Default
+        ));
+        assert!(!accepts_wake(
+            &both,
+            &make("lower", "PUPPET REPLY #1: hi"),
+            WaitFilter::Default
+        ));
+        assert!(accepts_wake(
+            &both,
+            &make("lower", "PUPPET REPLY #1: hi"),
+            WaitFilter::Lower
+        ));
+        assert!(
+            accepts_wake(
+                &both,
+                &make("hub::ctrl", "PUPPET 222222 #2: go"),
+                WaitFilter::Lower
+            ) == false
+        );
+
+        // Pure target/drive keep the unfiltered default.
+        let target = State {
+            role: Some(Role::Target),
+            ..State::default()
+        };
+        assert!(accepts_wake(
+            &target,
+            &make("anyone", "hello"),
+            WaitFilter::Default
+        ));
+        let drive = State {
+            role: Some(Role::Drive),
+            ..State::default()
+        };
+        assert!(accepts_wake(
+            &drive,
+            &make("anyone", "hello"),
+            WaitFilter::Default
+        ));
+        assert!(!accepts_wake(
+            &drive,
+            &make("anyone", "hello"),
+            WaitFilter::Lower
+        ));
     }
 
     #[test]

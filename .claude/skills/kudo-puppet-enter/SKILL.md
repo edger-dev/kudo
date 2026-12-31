@@ -15,9 +15,11 @@ it reuses this session's recorded identity instead of registering a new sender.
 
 1. Read this session's harness from `/kudo-session-list`; for `unknown`, ask YJ
    before arming. Check `kudo-shim puppet status`:
-   - `role=target` with a code means the launcher already entered, installed any
-     Claude hooks, drained old mail, and published readiness. Keep its code and
-     nonce; do **not** enable again or drain mail (a HELLO may already wait).
+   - `role=target` or `role=both` with a code means the launcher/already entered,
+     installed any Claude hooks, drained old mail, and published readiness. Keep
+     its code and nonce; do **not** enable again or drain mail (a HELLO may
+     already wait). If `role=drive`, `puppet enter` adds the target capability
+     and keeps the drive peers; a `role=both` session already has both.
    - Otherwise run `kudo-shim puppet enter --harness <claude|agy|kimi>`. If YJ
      chose a code, add `--code <six digits>`. If the session cannot be resolved,
      identify it with `/kudo-session-list`, rerun with `--session <id>`, and add
@@ -36,7 +38,10 @@ it reuses this session's recorded identity instead of registering a new sender.
 ## The wake
 
 `kudo-shim wait-message` blocks until this session has mail, then exits 2
-with **one** rendered message on stderr. It is inert (exits 0 at once) when
+with **one** rendered message on stderr. On a `role=both` session it wakes only
+for the authenticated upstream controller (so lower-peer replies and unrelated
+mail stay queued); use `session_messages` or `kudo-shim wait-message --lower`
+to collect lower-peer mail explicitly. It is inert (exits 0 at once) when
 the session has no puppet state, and a newer waiter supersedes an older one,
 which exits 0 with no output. If step 1 needed `--session <id>`, add it to
 every `kudo-shim` command below. The hook runs `kudo-shim` from PATH.
@@ -169,7 +174,9 @@ re-arm.
   `session_send` id `reply-<id of the prompt message>`. `<answer>` is what you
   would have shown YJ: the result and what it means, never raw tool dumps.
 - `PUPPET <code> QUIT`: reply `PUPPET BYE` (id `puppet-bye-<nonce>`), run
-  `kudo-shim puppet disable`, and tell YJ the controller left.
+  `kudo-shim puppet exit --role target` (keeps any drive role on a both
+  session; `puppet disable` leaves everything), and tell YJ the controller
+  left.
 
 Wrong code: reply `PUPPET DENIED` (id `puppet-denied-<incoming message id>`)
 and show YJ who tried. Count wrong codes in a row; after three, reply

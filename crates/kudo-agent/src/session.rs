@@ -109,6 +109,22 @@ impl SessionMailbox {
 
     /// Claim and drain pending messages across shim and hook processes.
     pub fn take(&self) -> std::io::Result<Vec<SessionMessage>> {
+        self.take_where(usize::MAX, |_| true)
+    }
+
+    /// Claim up to `limit` pending messages that match `predicate`, leaving
+    /// every unmatched message in its original queue position (file, mtime
+    /// and seen marker untouched). The caller's predicate runs while the
+    /// mailbox lock is held, so no concurrent delivery or drain can interleave
+    /// between inspecting and claiming.
+    // implements: ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754@ad197bc686f4deca0361095a249be7bbe8e67daa7ec0329ee330ee4e399dd754
+    pub fn take_where<F>(&self, limit: usize, predicate: F) -> std::io::Result<Vec<SessionMessage>>
+    where
+        F: Fn(&SessionMessage) -> bool,
+    {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let _lock = self.lock()?;
         let mut paths = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries
@@ -125,9 +141,15 @@ impl SessionMailbox {
         });
         let mut messages = Vec::new();
         for path in paths {
+            if messages.len() >= limit {
+                break;
+            }
             let text = std::fs::read_to_string(&path)?;
             let message: SessionMessage = facet_json::from_str(&text)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            if !predicate(&message) {
+                continue;
+            }
             let seen = self.seen_path(&message.id);
             if self.check_seen(&message, &text)? {
                 std::fs::remove_file(path)?;
@@ -208,4 +230,48 @@ fn file_name(id: &str) -> String {
     let mut hash = DefaultHasher::new();
     id.hash(&mut hash);
     format!("{:016x}", hash.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
+
+    use super::*;
+
+    fn message(id: &str, from: &str, body: &str) -> SessionMessage {
+        SessionMessage {
+            id: id.into(),
+            from: SessionInfo {
+                id: from.into(),
+                node: "test".into(),
+                harness: "test".into(),
+                workspace: "/work".into(),
+                context: None,
+            },
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn take_where_keeps_unmatched_mail_in_place_and_claims_only_matches() {
+        let dir =
+            std::env::temp_dir().join(format!("kudo-mailbox-{}", crate::new_lease_id().unwrap()));
+        let mailbox = SessionMailbox::new(&dir, "s");
+        mailbox.deliver(&message("a", "lower", "reply")).unwrap();
+        mailbox.deliver(&message("b", "ctrl", "prompt")).unwrap();
+        mailbox.deliver(&message("c", "other", "noise")).unwrap();
+
+        let matched = mailbox.take_where(1, |m| m.from.id == "ctrl").unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "b");
+
+        // Unmatched mail remains pending, in its original order; none was
+        // drained or reordered.
+        let rest = mailbox.take().unwrap();
+        assert_eq!(
+            rest.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

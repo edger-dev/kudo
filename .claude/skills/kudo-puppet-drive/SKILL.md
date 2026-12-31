@@ -36,8 +36,12 @@ Repeat this section for each target you want to drive.
      `unknown`, ask YJ instead of guessing.
    - `role=drive`: already orchestrating — reuse the existing `nonce` and do
      **not** run `enable` again (it would clear the other targets).
-   - `role=target`: this session is a puppet target, not a controller; tell YJ
-     and stop.
+   - `role=target`: this session is a puppet target; `enable --role drive` adds
+     the controller role while keeping its inbound pairing (it becomes
+     `role=both`). Then arm the wake.
+   - `role=both`: already both; reuse `nonce` and peers. Its default
+     `wait-message` wakes only for the upstream controller; lower-peer replies
+     are collected with `session_messages` or `wait-message --lower`.
 
 3. Record the target and its code. On the **first** connect to this target (or
    when its code changed), start at `--seq 0`; when reconnecting an already
@@ -74,7 +78,9 @@ Repeat this section for each target you want to drive.
 
 ## Driving the puppets
 
-- `PUPPET OK`: say `<target> connected.`
+- `PUPPET OK`: say `<target> connected.` (On a both session, a lower peer's
+  `PUPPET OK`/reply does not wake the default hook; read it with
+  `session_messages` or wait with `wait-message --lower`.)
 - `PUPPET DENIED` or no answer after a turn: tell YJ that target refused, run
   `kudo-shim puppet release --target <target>`, and keep any other targets.
 - If this controller session restarts, or its id changes, run

@@ -99,7 +99,13 @@ fn puppet_enter_sets_up_drains_and_publishes_readiness_atomically() {
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
             .args([
-                "puppet", "enter", "--session", "target", "--harness", "claude", "--code",
+                "puppet",
+                "enter",
+                "--session",
+                "target",
+                "--harness",
+                "claude",
+                "--code",
                 "123456",
             ])
             .current_dir(&store)
@@ -128,7 +134,11 @@ fn puppet_enter_sets_up_drains_and_publishes_readiness_atomically() {
     assert!(store.join(".claude/settings.local.json").is_file());
 
     mailbox
-        .deliver(&message("hello", "driver", "PUPPET HELLO 123456 FROM driver"))
+        .deliver(&message(
+            "hello",
+            "driver",
+            "PUPPET HELLO 123456 FROM driver",
+        ))
         .unwrap();
     let again = run();
     assert!(again.status.success(), "{again:?}");
@@ -2524,7 +2534,14 @@ fn both_role_addition_preserves_other_role() {
     assert!(out.status.success(), "{out:?}");
     let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
         .args([
-            "puppet", "enter", "--session", "s", "--harness", "agy", "--code", "222222",
+            "puppet",
+            "enter",
+            "--session",
+            "s",
+            "--harness",
+            "agy",
+            "--code",
+            "222222",
         ])
         .current_dir(&store)
         .env("KUDO_CONTEXT_STORE", &store)
@@ -2532,10 +2549,14 @@ fn both_role_addition_preserves_other_role() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let status = String::from_utf8(shim(&store, &["puppet", "status", "--session", "s"]).stdout).unwrap();
+    let status =
+        String::from_utf8(shim(&store, &["puppet", "status", "--session", "s"]).stdout).unwrap();
     assert!(status.contains("role=both\n"), "{status}");
     assert!(status.contains("code=222222\n"), "{status}");
-    assert!(status.contains("peer=peer-a code=111111 seq=2\n"), "drive peers wiped: {status}");
+    assert!(
+        status.contains("peer=peer-a code=111111 seq=2\n"),
+        "drive peers wiped: {status}"
+    );
 
     // Order B: Target (paired, ready) first, then `enable --role drive`.
     let store = fresh_store();
@@ -2543,7 +2564,14 @@ fn both_role_addition_preserves_other_role() {
     std::fs::write(&controller, "").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
         .args([
-            "puppet", "enter", "--session", "t", "--harness", "agy", "--code", "654321",
+            "puppet",
+            "enter",
+            "--session",
+            "t",
+            "--harness",
+            "agy",
+            "--code",
+            "654321",
         ])
         .current_dir(&store)
         .env("KUDO_CONTEXT_STORE", &store)
@@ -2556,15 +2584,28 @@ fn both_role_addition_preserves_other_role() {
     let ready_before = std::fs::read_to_string(controller.with_extension("ready.json")).unwrap();
     let out = shim(
         &store,
-        &["puppet", "state", "--session", "t", "--controller", "hub::ctrl", "--seq", "0"],
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "t",
+            "--controller",
+            "hub::ctrl",
+            "--seq",
+            "0",
+        ],
     );
     assert!(out.status.success(), "{out:?}");
-    let out = shim(&store, &["puppet", "enable", "--session", "t", "--role", "drive"]);
+    let out = shim(
+        &store,
+        &["puppet", "enable", "--session", "t", "--role", "drive"],
+    );
     assert!(out.status.success(), "{out:?}");
     let shown = String::from_utf8(out.stdout).unwrap();
     assert!(shown.contains("role=both"), "{shown}");
     assert!(shown.contains("code=654321"), "{shown}");
-    let status = String::from_utf8(shim(&store, &["puppet", "status", "--session", "t"]).stdout).unwrap();
+    let status =
+        String::from_utf8(shim(&store, &["puppet", "status", "--session", "t"]).stdout).unwrap();
     assert!(status.contains("role=both\n"), "{status}");
     assert!(status.contains("controller=hub::ctrl\n"), "{status}");
     assert!(status.contains("code=654321\n"), "{status}");
@@ -2585,13 +2626,31 @@ fn both_role_release_and_exit_preserve_other_role() {
     assert!(
         shim(
             &store,
-            &["puppet", "state", "--session", "b", "--target", "p1", "--code", "111111"]
+            &[
+                "puppet",
+                "state",
+                "--session",
+                "b",
+                "--target",
+                "p1",
+                "--code",
+                "111111"
+            ]
         )
         .status
         .success()
     );
     let out = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
-        .args(["puppet", "enter", "--session", "b", "--harness", "agy", "--code", "222222"])
+        .args([
+            "puppet",
+            "enter",
+            "--session",
+            "b",
+            "--harness",
+            "agy",
+            "--code",
+            "222222",
+        ])
         .current_dir(&store)
         .env("KUDO_CONTEXT_STORE", &store)
         .env_remove("KUDO_SESSION_ID")
@@ -2604,8 +2663,13 @@ fn both_role_release_and_exit_preserve_other_role() {
         &store,
         &["puppet", "release", "--session", "b", "--target", "p1"],
     );
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let status = String::from_utf8(shim(&store, &["puppet", "status", "--session", "b"]).stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status =
+        String::from_utf8(shim(&store, &["puppet", "status", "--session", "b"]).stdout).unwrap();
     assert!(status.contains("role=target\n"), "{status}");
     assert!(status.contains("code=222222\n"), "{status}");
     assert!(!status.contains("peer="), "{status}");
@@ -2613,27 +2677,65 @@ fn both_role_release_and_exit_preserve_other_role() {
     // `puppet exit --role target` (QUIT) keeps the drive role and peers.
     let store_x = fresh_store();
     enable(&store_x, "c", "target", Some("333333"));
-    shim(&store_x, &["puppet", "state", "--session", "c", "--controller", "hub::ctrl"]);
-    let out = shim(&store_x, &["puppet", "enable", "--session", "c", "--role", "drive"]);
+    shim(
+        &store_x,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "c",
+            "--controller",
+            "hub::ctrl",
+        ],
+    );
+    let out = shim(
+        &store_x,
+        &["puppet", "enable", "--session", "c", "--role", "drive"],
+    );
     assert!(out.status.success(), "{out:?}");
     shim(
         &store_x,
-        &["puppet", "state", "--session", "c", "--target", "t1", "--code", "444444"],
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "c",
+            "--target",
+            "t1",
+            "--code",
+            "444444",
+        ],
     );
-    let out = shim(&store_x, &["puppet", "exit", "--session", "c", "--role", "target"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let status = String::from_utf8(shim(&store_x, &["puppet", "status", "--session", "c"]).stdout).unwrap();
+    let out = shim(
+        &store_x,
+        &["puppet", "exit", "--session", "c", "--role", "target"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status =
+        String::from_utf8(shim(&store_x, &["puppet", "status", "--session", "c"]).stdout).unwrap();
     assert!(status.contains("role=drive\n"), "{status}");
     assert!(status.contains("peer=t1 code=444444 seq=0\n"), "{status}");
     assert!(!status.contains("role=both"), "{status}");
 
     // `enable --role both` explicitly enables both capabilities.
     let store_d = fresh_store();
-    let out = shim(&store_d, &["puppet", "enable", "--session", "d", "--role", "both"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = shim(
+        &store_d,
+        &["puppet", "enable", "--session", "d", "--role", "both"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let shown = String::from_utf8(out.stdout).unwrap();
     assert!(shown.contains("role=both"), "{shown}");
-    let status = String::from_utf8(shim(&store_d, &["puppet", "status", "--session", "d"]).stdout).unwrap();
+    let status =
+        String::from_utf8(shim(&store_d, &["puppet", "status", "--session", "d"]).stdout).unwrap();
     assert!(status.contains("role=both\n"), "{status}");
 }
 
@@ -2644,39 +2746,75 @@ fn both_role_release_and_exit_preserve_other_role() {
 fn both_wait_message_filters_to_authenticated_upstream_controller() {
     let store_m = fresh_store();
     enable(&store_m, "m", "target", Some("123456"));
-    shim(&store_m, &["puppet", "state", "--session", "m", "--controller", "hub::ctrl"]);
-    let out = shim(&store_m, &["puppet", "enable", "--session", "m", "--role", "drive"]);
+    shim(
+        &store_m,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "m",
+            "--controller",
+            "hub::ctrl",
+        ],
+    );
+    let out = shim(
+        &store_m,
+        &["puppet", "enable", "--session", "m", "--role", "drive"],
+    );
     assert!(out.status.success(), "{out:?}");
     shim(
         &store_m,
-        &["puppet", "state", "--session", "m", "--target", "lower-peer", "--code", "555555", "--seq", "1"],
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "m",
+            "--target",
+            "lower-peer",
+            "--code",
+            "555555",
+            "--seq",
+            "1",
+        ],
     );
     let mailbox = SessionMailbox::new(&parent(&store_m), "m");
     // Base mail: lower peer reply, unrelated sender.
     mailbox
-        .deliver(&message("m-lower", "lower-peer", "PUPPET REPLY #1: lower answer"))
+        .deliver(&message(
+            "m-lower",
+            "lower-peer",
+            "PUPPET REPLY #1: lower answer",
+        ))
         .unwrap();
     mailbox
-        .deliver(&message("m-unrelated", "hub::stranger", "hello from a stranger"))
+        .deliver(&message(
+            "m-unrelated",
+            "hub::stranger",
+            "hello from a stranger",
+        ))
         .unwrap();
     // First wait with a short window: must not wake on either.
-    let out = shim(&store_m, &["wait-message", "--session", "m", "--window", "1"]);
+    let out = shim(
+        &store_m,
+        &["wait-message", "--session", "m", "--window", "1"],
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
-    assert!(mailbox.has_messages().unwrap(), "unrelated mail must stay queued");
-    assert_eq!(mailbox.take().unwrap().len(), 2);
-
-    // Redeliver base mail (same ids, idempotent) plus an upstream prompt.
-    mailbox
-        .deliver(&message("m-lower", "lower-peer", "PUPPET REPLY #1: lower answer"))
-        .unwrap();
-    mailbox
-        .deliver(&message("m-unrelated", "hub::stranger", "hello from a stranger"))
-        .unwrap();
+    assert!(
+        mailbox.has_messages().unwrap(),
+        "unrelated mail must stay queued"
+    );
+    // Take them briefly to prove both files are still present, then put back.
+    let drained = mailbox.take().unwrap();
+    assert_eq!(drained.len(), 2);
+    mailbox.put_back(&drained).unwrap();
     mailbox
         .deliver(&message("m-up", "hub::ctrl", "PUPPET 123456 #1: do work"))
         .unwrap();
-    let out = shim(&store_m, &["wait-message", "--session", "m", "--window", "2"]);
+    let out = shim(
+        &store_m,
+        &["wait-message", "--session", "m", "--window", "2"],
+    );
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("PUPPET 123456 #1: do work"), "{stderr}");
@@ -2695,7 +2833,10 @@ fn both_wait_message_filters_to_authenticated_upstream_controller() {
             "PUPPET HELLO 123456 FROM hub::ctrl",
         ))
         .unwrap();
-    let out = shim(&store_m, &["wait-message", "--session", "m", "--window", "1"]);
+    let out = shim(
+        &store_m,
+        &["wait-message", "--session", "m", "--window", "1"],
+    );
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(mailbox.has_messages().unwrap());
     assert_eq!(mailbox.take().unwrap()[0].id, "m-spoof");
@@ -2707,24 +2848,59 @@ fn both_wait_message_filters_to_authenticated_upstream_controller() {
 fn both_lower_peer_wait_ignores_queued_upstream_work() {
     let store_l = fresh_store();
     enable(&store_l, "m", "target", Some("123456"));
-    shim(&store_l, &["puppet", "state", "--session", "m", "--controller", "hub::ctrl"]);
+    shim(
+        &store_l,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "m",
+            "--controller",
+            "hub::ctrl",
+        ],
+    );
     assert!(
-        shim(&store_l, &["puppet", "enable", "--session", "m", "--role", "drive"])
-            .status
-            .success()
+        shim(
+            &store_l,
+            &["puppet", "enable", "--session", "m", "--role", "drive"]
+        )
+        .status
+        .success()
     );
     shim(
         &store_l,
-        &["puppet", "state", "--session", "m", "--target", "lower-peer", "--code", "555555", "--seq", "1"],
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "m",
+            "--target",
+            "lower-peer",
+            "--code",
+            "555555",
+            "--seq",
+            "1",
+        ],
     );
     let mailbox = SessionMailbox::new(&parent(&store_l), "m");
     mailbox
-        .deliver(&message("m-up", "hub::ctrl", "PUPPET 123456 #2: upstream work"))
+        .deliver(&message(
+            "m-up",
+            "hub::ctrl",
+            "PUPPET 123456 #2: upstream work",
+        ))
         .unwrap();
     mailbox
-        .deliver(&message("m-lower", "lower-peer", "PUPPET REPLY #1: lower answer"))
+        .deliver(&message(
+            "m-lower",
+            "lower-peer",
+            "PUPPET REPLY #1: lower answer",
+        ))
         .unwrap();
-    let out = shim(&store_l, &["wait-message", "--session", "m", "--window", "2", "--lower"]);
+    let out = shim(
+        &store_l,
+        &["wait-message", "--session", "m", "--window", "2", "--lower"],
+    );
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("lower answer"), "{stderr}");

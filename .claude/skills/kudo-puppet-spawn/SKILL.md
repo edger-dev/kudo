@@ -26,7 +26,8 @@ description: Spawn a remote puppet session from a node's `puppet` choice recipe,
    `kudo-shim puppet spawn --node <node> --variant <variant> --cwd <cwd>
    --worktree` (add `--session <id>` when session resolution needs it).
 
-   The tool validates the recipe, enables drive mode, installs Claude's wake
+   The tool validates the recipe, enables drive mode (on a paired target it adds
+   drive, becoming `role=both`, and keeps the inbound pairing), installs Claude's wake
    hook, starts the job, waits for structured readiness and the exact live
    session id, records target/job/node/worktree, sends HELLO from this session,
    and waits for authenticated `PUPPET OK`. Do not call `job_screen`,
