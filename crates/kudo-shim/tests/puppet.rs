@@ -2592,7 +2592,7 @@ fn both_role_addition_preserves_other_role() {
             "--controller",
             "hub::ctrl",
             "--seq",
-            "0",
+            "7",
         ],
     );
     assert!(out.status.success(), "{out:?}");
@@ -2609,6 +2609,10 @@ fn both_role_addition_preserves_other_role() {
     assert!(status.contains("role=both\n"), "{status}");
     assert!(status.contains("controller=hub::ctrl\n"), "{status}");
     assert!(status.contains("code=654321\n"), "{status}");
+    let state = kudo_shim::puppet::load(&parent(&store), "t").unwrap();
+    assert_eq!(state.target_seq_value(), 7);
+    assert_eq!(state.seq, 0, "drive mirror must not inherit inbound seq");
+    assert_eq!(state.code.as_deref().unwrap_or_default(), "");
     assert_eq!(
         std::fs::read_to_string(controller.with_extension("ready.json")).unwrap(),
         ready_before,
@@ -2908,4 +2912,190 @@ fn both_lower_peer_wait_ignores_queued_upstream_work() {
     let left = mailbox.take().unwrap();
     assert_eq!(left.len(), 1, "upstream mail stayed queued");
     assert_eq!(left[0].id, "m-up");
+}
+
+#[test]
+fn both_role_transitions_keep_progress_and_clear_only_removed_fields() {
+    use kudo_shim::puppet::{Role, classify_notify, load, load_progress, start_progress};
+
+    let store = store();
+    let parent = parent(&store);
+    enable(&store, "s", "both", Some("123456"));
+    let call = |args: &[&str]| {
+        let mut full = vec!["puppet", args[0], "--session", "s"];
+        full.extend_from_slice(&args[1..]);
+        let out = shim(&store, &full);
+        assert!(out.status.success(), "{out:?}");
+    };
+    call(&["state", "--controller", "upstream", "--seq", "7"]);
+    call(&[
+        "state", "--target", "lower", "--code", "654321", "--seq", "10",
+    ]);
+    let before = load(&parent, "s").unwrap();
+    call(&["enable", "--role", "both"]);
+    assert_eq!(load(&parent, "s").unwrap(), before);
+
+    let mailbox = SessionMailbox::new(&parent, "s");
+    mailbox
+        .deliver(&message("work", "upstream", "PUPPET 123456 #8: do work"))
+        .unwrap();
+    let out = shim(&store, &["wait-message", "--session", "s", "--window", "0"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    call(&["state", "--target", "lower", "--seq", "11"]);
+    let both = load(&parent, "s").unwrap();
+    assert_eq!(both.started_seq, 8);
+    assert_eq!(both.target_seq_value(), 7);
+    assert_eq!(both.seq, 11);
+    assert!(load_progress(&parent, "s").unwrap().in_flight);
+    assert!(
+        classify_notify(
+            &both,
+            "notification",
+            &serde_json::json!({"message": "approval"})
+        )
+        .is_some()
+    );
+
+    for command in [
+        &["release", "--target", "lower"][..],
+        &["exit", "--role", "drive"],
+    ] {
+        call(command);
+        let target = load(&parent, "s").unwrap();
+        assert_eq!(target.role, Some(Role::Target));
+        assert_eq!(target.controller.as_deref(), Some("upstream"));
+        assert_eq!(target.code.as_deref(), Some("123456"));
+        assert_eq!(target.seq, 7);
+        assert_eq!(target.started_seq, 8);
+        assert_eq!(target.target_code, None);
+        assert_eq!(target.target_seq, 0);
+        assert_eq!(target.target, None);
+        assert!(target.peers.is_empty());
+        call(&["enable", "--role", "both"]);
+        call(&[
+            "state", "--target", "lower", "--code", "654321", "--seq", "11",
+        ]);
+    }
+    // Even when there is an old in-flight progress record, only inbound
+    // state commands may mark it idle. The outbound seq and cursor are separate.
+    call(&["state", "--seq", "8"]);
+    start_progress(&parent, "s", 8, 1);
+    call(&["state", "--target", "lower", "--seq", "12"]);
+    assert!(load_progress(&parent, "s").unwrap().in_flight);
+    call(&["exit", "--role", "target"]);
+    let drive = load(&parent, "s").unwrap();
+    assert_eq!(drive.role, Some(Role::Drive));
+    assert_eq!(drive.controller, None);
+    assert_eq!(drive.target_code, None);
+    assert_eq!(drive.target_seq, 0);
+    assert_eq!(drive.started_seq, 0);
+    assert_eq!(drive.target.as_deref(), Some("lower"));
+    assert_eq!(drive.code.as_deref(), Some("654321"));
+    assert_eq!(drive.seq, 12);
+    assert!(!load_progress(&parent, "s").unwrap().in_flight);
+}
+
+#[test]
+fn both_wait_accepts_only_authentic_matching_hello_before_pairing() {
+    let store = store();
+    enable(&store, "s", "both", Some("123456"));
+    let mailbox = SessionMailbox::new(&parent(&store), "s");
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "s",
+            "--target",
+            "lower",
+            "--code",
+            "654321",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let unmatched = [
+        message("lower", "lower", "PUPPET REPLY #1: lower answer"),
+        message("unrelated", "stranger", "ordinary mail"),
+        message("spoof", "other", "PUPPET HELLO 123456 FROM upstream"),
+        message("wrong-code", "other", "PUPPET HELLO 654321 FROM other"),
+    ];
+    for mail in &unmatched {
+        mailbox.deliver(mail).unwrap();
+    }
+    let wait = || shim(&store, &["wait-message", "--session", "s", "--window", "0"]);
+    assert_eq!(wait().status.code(), Some(0));
+    for id in ["hello", "reconnect"] {
+        mailbox
+            .deliver(&message(
+                id,
+                "upstream",
+                "PUPPET HELLO 123456 FROM upstream",
+            ))
+            .unwrap();
+        let out = wait();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!("Message {id} from upstream")),
+            "{out:?}"
+        );
+        let out = shim(
+            &store,
+            &[
+                "puppet",
+                "state",
+                "--session",
+                "s",
+                "--controller",
+                "upstream",
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+    }
+    let mut left: Vec<_> = mailbox
+        .take()
+        .unwrap()
+        .into_iter()
+        .map(|mail| mail.id)
+        .collect();
+    left.sort();
+    assert_eq!(left, ["lower", "spoof", "unrelated", "wrong-code"]);
+}
+
+#[tokio::test]
+async fn armed_wait_observes_changed_role_and_controller() {
+    use kudo_shim::puppet::{Wait, wait};
+
+    let store = store();
+    let parent = parent(&store);
+    enable(&store, "s", "target", Some("123456"));
+    let pending = wait(&parent, "s", Some(Duration::from_secs(2)));
+    tokio::pin!(pending);
+    // Poll once to arm against the original role and let it reach its sleep.
+    tokio::select! {
+        biased;
+        result = &mut pending => panic!("wait finished before any mail: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    enable(&store, "s", "drive", None);
+    let out = shim(
+        &store,
+        &[
+            "puppet",
+            "state",
+            "--session",
+            "s",
+            "--controller",
+            "upstream",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let mailbox = SessionMailbox::new(&parent, "s");
+    mailbox
+        .deliver(&message("unrelated", "other", "ordinary mail"))
+        .unwrap();
+    let upstream = message("upstream", "upstream", "PUPPET 123456 #1: work");
+    mailbox.deliver(&upstream).unwrap();
+    assert_eq!(pending.await.unwrap(), Wait::Woke(vec![upstream]));
+    assert_eq!(mailbox.take().unwrap()[0].id, "unrelated");
 }

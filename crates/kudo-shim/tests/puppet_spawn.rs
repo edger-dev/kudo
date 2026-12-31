@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use hub::{HubListener, ServedHub};
 use hub_protocol::identity::{LinkLabel, NodeId};
-use hub_protocol::{Connector, ConnectorKind, SessionInfo};
+use hub_protocol::{Connector, ConnectorKind, SessionInfo, SessionMessage};
+use kudo_agent::SessionMailbox;
 use kudo_node::JobConnector;
 use kudo_node::puppet_gc::{CONTROLLER_FILE_ENV, GcConfig, PuppetGc};
 use kudo_node::puppets::{PUPPETS_CONNECTOR, PUPPETS_FILE, PuppetsConnector};
@@ -329,6 +330,54 @@ async fn run_spawn_cli_scenario(
             .unwrap();
         assert!(st.status.success(), "{st:?}");
     }
+    let mailbox_parent = store.join("leases");
+    let mailbox = SessionMailbox::new(&mailbox_parent, "driver");
+    let info = |id: &str| SessionInfo {
+        id: id.into(),
+        node: "alpha".into(),
+        harness: "test".into(),
+        workspace: "/tmp".into(),
+        context: None,
+    };
+    let mut queued_files = Vec::new();
+    for (index, (id, sender, body)) in [
+        ("old-up", "hub::upstream", "PUPPET 654321 #3: upstream one"),
+        ("old-peer", "other-peer", "PUPPET REPLY #1: lower reply"),
+        ("new-up", "hub::upstream", "PUPPET 654321 #4: upstream two"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mailbox
+            .deliver(&SessionMessage {
+                id: id.into(),
+                from: info(sender),
+                body: body.into(),
+            })
+            .unwrap();
+        let dir = std::fs::read_dir(mailbox_parent.join("session-messages"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let path = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension().is_some_and(|ext| ext == "json")
+                    && !queued_files.iter().any(|(queued, _)| queued == path)
+            })
+            .unwrap();
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1 + index as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        queued_files.push((path, modified));
+    }
     let mut child = Command::new(env!("CARGO_BIN_EXE_kudo-shim"))
         .args([
             "puppet",
@@ -400,6 +449,21 @@ async fn run_spawn_cli_scenario(
     };
     assert_eq!(hello.from.id, "driver");
     assert_eq!(hello.body, "PUPPET HELLO 123456 FROM driver");
+    let unrelated = kudo_shim::HubClient::dial_session_with_token(&addr, "", info("unrelated"))
+        .await
+        .unwrap();
+    unrelated
+        .send_session(
+            "driver".into(),
+            format!("puppet-denied-{}", hello.id),
+            "PUPPET DENIED".into(),
+        )
+        .await
+        .unwrap();
+    target
+        .send_session("driver".into(), "stale-ack".into(), "PUPPET OK".into())
+        .await
+        .unwrap();
     target
         .send_session(
             "driver".into(),
@@ -421,6 +485,23 @@ async fn run_spawn_cli_scenario(
     registry
         .kill(&JobId(entry.job_id), &Caller::Console)
         .unwrap();
+    for (path, modified) in queued_files {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().modified().unwrap(),
+            modified,
+            "synchronous pairing must not rewrite queued messages"
+        );
+    }
+    let pending: Vec<_> = mailbox
+        .take()
+        .unwrap()
+        .into_iter()
+        .map(|message| message.id)
+        .collect();
+    assert_eq!(pending[..3], ["old-up", "old-peer", "new-up"]);
+    assert_eq!(pending.len(), 5);
+    assert!(pending.contains(&format!("puppet-denied-{}", hello.id)));
+    assert!(pending.iter().any(|id| id == "stale-ack"));
     (
         result,
         state,
@@ -436,6 +517,7 @@ async fn spawn_adds_drive_to_paired_target_and_keeps_inbound_state() {
     assert_eq!(state.role, Some(kudo_shim::puppet::Role::Both));
     assert_eq!(state.status_code(), Some("654321"));
     assert_eq!(state.controller.as_deref(), Some("hub::upstream"));
+    assert_eq!(state.target_seq_value(), 2);
     assert_eq!(state.started_seq, 0);
     assert!(state.peers.iter().any(|peer| peer.id == "target"));
     assert!(!ready.is_empty(), "readiness record must remain");
