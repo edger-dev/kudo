@@ -160,38 +160,6 @@ pub struct State {
 }
 
 impl State {
-    /// A fresh target-role state (no drive capability).
-    pub fn new_target(code: Option<String>) -> Self {
-        Self {
-            role: Some(Role::Target),
-            code: Some(code.unwrap_or_else(new_code)),
-            controller: None,
-            target: None,
-            seq: 0,
-            target_seq: 0,
-            target_code: None,
-            started_seq: 0,
-            nonce: kudo_agent::new_lease_id().ok(),
-            peers: Vec::new(),
-        }
-    }
-
-    /// A fresh drive-role state with no peers.
-    pub fn new_drive(code: Option<String>) -> Self {
-        Self {
-            role: Some(Role::Drive),
-            code,
-            controller: None,
-            target: None,
-            seq: 0,
-            target_seq: 0,
-            target_code: None,
-            started_seq: 0,
-            nonce: kudo_agent::new_lease_id().ok(),
-            peers: Vec::new(),
-        }
-    }
-
     /// Add the target capability to an existing session state and return the
     /// resulting state. Adding target to a drive state preserves every peer
     /// and the controller's nonce; it does not mint a new code when one is

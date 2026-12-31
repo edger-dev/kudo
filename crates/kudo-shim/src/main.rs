@@ -1093,7 +1093,7 @@ async fn run_puppet(args: &[String]) -> i32 {
                         "role={}",
                         state.role.map_or("", kudo_shim::puppet::Role::as_str)
                     );
-                    if let Some(code) = state.code {
+                    if let Some(code) = state.status_code() {
                         println!("code={code}");
                     }
                     if let Some(nonce) = state.nonce {
