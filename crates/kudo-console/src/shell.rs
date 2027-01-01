@@ -507,6 +507,39 @@ fn HeadPane(data: ConsoleData, selection: Selection) -> Element {
                 if detail.forked {
                     p { class: "muted", "the head is forked: the next submit folds the tips together" }
                 }
+                if !detail.inbox.is_empty() {
+                    h3 { "inbox ({detail.inbox.len()})" }
+                    for (idx, row) in detail.inbox.iter().enumerate() {
+                        {
+                            let ctx_for_retry = detail.id.clone();
+                            let retry_payload = row.retry_ask.clone();
+                            let label = row.label.clone();
+                            rsx! {
+                                div { key: "inbox-{idx}-{row.lease}", class: "trace-row",
+                                    if let Some(lbl) = label {
+                                        div { strong { "{lbl}" } }
+                                    }
+                                    div { class: "muted", "{row.line}" }
+                                    if let Some(payload) = retry_payload {
+                                        button {
+                                            onclick: move |_| {
+                                                let ctx = ctx_for_retry.clone();
+                                                let ask = payload.clone();
+                                                async move {
+                                                    match crate::api::enqueue(ctx, ask).await {
+                                                        Ok(id) => say(format!("re-enqueued {}", short(&id))),
+                                                        Err(e) => say(e.to_string()),
+                                                    }
+                                                }
+                                            },
+                                            "retry"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 pre { "{detail.head}" }
             }
         }

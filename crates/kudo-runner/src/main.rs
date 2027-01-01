@@ -9,10 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kudo_context::{ContextStore, ItemId, Now};
 use kudo_runner::driver::{HubPuppetDriver, LocalAndNodeCommandRunner};
-use kudo_runner::engine::{CommandRunner, PuppetDriver, run_engine};
+use kudo_runner::engine::{CommandRunner, PuppetDriver, run_engine_with_shutdown};
 use kudo_runner::queue::{enqueue_item, queue_counts, resolve_or_create_context};
 use kudo_runner::spec::JobSpec;
 use kudo_shim::hub::HubClient;
+use tokio::sync::watch;
 
 fn unix_now() -> Now {
     SystemTime::now()
@@ -37,6 +38,10 @@ fn default_context_store_dir() -> PathBuf {
 }
 
 fn open_or_init_store(dir: &Path) -> Result<ContextStore, String> {
+    let mirror = kudo_shim::cli::mirror_from_env();
+    if let Some(url) = mirror.as_deref() {
+        return kudo_shim::cli::open_store(dir, Some(url), true);
+    }
     if dir.join(".kinora").exists() {
         ContextStore::open(dir).map_err(|err| format!("failed to open {}: {err}", dir.display()))
     } else {
@@ -224,10 +229,44 @@ async fn cmd_run(args: &[String]) -> Result<bool, String> {
     ));
     let cmd: Arc<dyn CommandRunner> = Arc::new(LocalAndNodeCommandRunner::new(Some(hub)));
 
-    let summary = run_engine(spec, ctx, store, puppet, cmd, status_file, once).await?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        let _ = s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = shutdown_tx.send(true);
+    });
+
+    let summary = run_engine_with_shutdown(
+        spec,
+        ctx,
+        store,
+        puppet,
+        cmd,
+        status_file,
+        once,
+        shutdown_rx,
+    )
+    .await?;
     println!(
-        "kudo-runner finished: succeeded={} failed={}",
-        summary.succeeded, summary.failed
+        "kudo-runner finished: succeeded={} failed={} post_batch_runs={}",
+        summary.succeeded, summary.failed, summary.post_batch_runs
     );
     Ok(summary.failed == 0)
 }

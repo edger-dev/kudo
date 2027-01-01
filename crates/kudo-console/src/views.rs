@@ -93,6 +93,23 @@ pub fn detail(store: &ContextStore, id: &str) -> Result<ContextDetail, Error> {
         .collect();
     trace.reverse();
     let measures = store.measures(&ctx)?;
+    let mut inbox: Vec<crate::model::InboxRow> = store
+        .inbox(&ctx)?
+        .into_iter()
+        .map(|entry| {
+            let retry_ask = extract_failed_item_id(&entry.line)
+                .and_then(|item_id| store.kino_text(item_id).ok())
+                .filter(|raw| !raw.trim().is_empty());
+            let label = retry_ask.as_deref().and_then(format_structured_ask);
+            crate::model::InboxRow {
+                line: entry.line,
+                lease: entry.lease,
+                label,
+                retry_ask,
+            }
+        })
+        .collect();
+    inbox.reverse();
     Ok(ContextDetail {
         measures: Some(MeasuresView {
             leases: measures.leases,
@@ -111,7 +128,47 @@ pub fn detail(store: &ContextStore, id: &str) -> Result<ContextDetail, Error> {
         head: heads.first().map(|h| h.body.clone()).unwrap_or_default(),
         forked: heads.len() > 1,
         trace,
+        inbox,
     })
+}
+
+/// Extract `<item-id>` from a `kudo-runner failed item <item-id>: ...` inbox line.
+pub fn extract_failed_item_id(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("kudo-runner failed item ")?;
+    let id = rest.split(':').next()?.trim();
+    if id.is_empty() { None } else { Some(id) }
+}
+
+/// Format a structured JSON item payload (such as a `kudo-runner` batch item)
+/// into a short human-readable label for phone and desktop views.
+pub fn format_structured_ask(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = val.as_object()?;
+    let title = obj
+        .get("title")
+        .or_else(|| obj.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let artist = obj
+        .get("artist")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let slug = obj
+        .get("slug")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (title, artist, slug) {
+        (Some(t), Some(a), Some(s)) => Some(format!("{t} — {a} ({s})")),
+        (Some(t), Some(a), None) => Some(format!("{t} — {a}")),
+        (Some(t), None, Some(s)) => Some(format!("{t} ({s})")),
+        (Some(t), None, None) => Some(t.to_owned()),
+        (None, _, Some(s)) => Some(s.to_owned()),
+        _ => None,
+    }
 }
 
 /// Every node's jobs waiting for a verdict, oldest first, each named by the
@@ -318,4 +375,28 @@ pub fn verdict_from(name: &str) -> Option<moco_job::wire::WireVerdict> {
         "deny-always" => WireVerdict::DenyAlways,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod runner_tests {
+    use super::*;
+
+    #[test]
+    fn formats_structured_song_ask_and_ignores_plain_text() {
+        let json = r#"{"slug":"you_are_not_alone","title":"You Are Not Alone","artist":"Michael Jackson"}"#;
+        assert_eq!(
+            format_structured_ask(json),
+            Some("You Are Not Alone — Michael Jackson (you_are_not_alone)".into())
+        );
+        assert_eq!(format_structured_ask("rotate the key"), None);
+    }
+
+    #[test]
+    fn extracts_failed_item_id_from_runner_inbox_line() {
+        assert_eq!(
+            extract_failed_item_id("kudo-runner failed item abc123: Gate 1 verify failed"),
+            Some("abc123")
+        );
+        assert_eq!(extract_failed_item_id("ordinary inbox note"), None);
+    }
 }

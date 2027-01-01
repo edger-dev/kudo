@@ -23,6 +23,7 @@ hub-protocol = { workspace = true, optional = true }
 vox = { workspace = true, optional = true }
 moco-job = { workspace = true, optional = true }
 kudo-intake = { path = "../kudo-intake", optional = true }
+serde_json = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 gloo-timers = { version = "0.3", features = ["futures"] }
@@ -37,5 +38,5 @@ kudo-agent = { path = "../kudo-agent" }
 [features]
 default = []
 web = ["dioxus/web"]
-server = ["dioxus/server", "dep:kudo-context", "dep:kudo-shim", "dep:tokio", "dep:hub-protocol", "dep:vox", "dep:kudo-agent", "dep:jiff", "dep:moco-job", "dep:kudo-intake"]
+server = ["dioxus/server", "dep:kudo-context", "dep:kudo-shim", "dep:tokio", "dep:hub-protocol", "dep:vox", "dep:kudo-agent", "dep:jiff", "dep:moco-job", "dep:kudo-intake", "dep:serde_json"]
 

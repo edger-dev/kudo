@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kudo_context::{Claim, ContextId, ContextStore, Established, Now, Submission};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, watch};
 
 use crate::queue::{QueueCounts, parse_and_validate_payload, queue_counts};
 use crate::spec::{JobSpec, WorkerSpec};
@@ -104,6 +104,10 @@ pub struct RunnerStatus {
     pub active_items: Vec<String>,
     pub succeeded: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub post_batch_runs: usize,
+    #[serde(default)]
+    pub last_post_batch_ok: Option<bool>,
 }
 
 /// Summary returned by a `--once` drain run.
@@ -111,6 +115,7 @@ pub struct RunnerStatus {
 pub struct RunSummary {
     pub succeeded: usize,
     pub failed: usize,
+    pub post_batch_runs: usize,
 }
 
 struct SharedState {
@@ -129,6 +134,9 @@ struct Tracker {
     active: Vec<String>,
     succeeded: usize,
     failed: usize,
+    succeeded_since_post_batch: usize,
+    post_batch_runs: usize,
+    last_post_batch_ok: Option<bool>,
 }
 
 fn unix_now() -> Now {
@@ -139,7 +147,7 @@ fn unix_now() -> Now {
 }
 
 /// Run the job spec against `store` in `--once` (drain until no ready items)
-/// or continuous service mode (until `shutdown` resolves).
+/// or continuous service mode (until `shutdown` becomes `true`).
 pub async fn run_engine(
     spec: JobSpec,
     context_id: ContextId,
@@ -148,6 +156,22 @@ pub async fn run_engine(
     cmd: Arc<dyn CommandRunner>,
     status_file: Option<PathBuf>,
     once: bool,
+) -> Result<RunSummary, String> {
+    let (_tx, rx) = watch::channel(false);
+    run_engine_with_shutdown(spec, context_id, store, puppet, cmd, status_file, once, rx).await
+}
+
+/// Same as [`run_engine`], with an explicit graceful-shutdown watch channel.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_engine_with_shutdown(
+    spec: JobSpec,
+    context_id: ContextId,
+    store: ContextStore,
+    puppet: Arc<dyn PuppetDriver>,
+    cmd: Arc<dyn CommandRunner>,
+    status_file: Option<PathBuf>,
+    once: bool,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<RunSummary, String> {
     let concurrency = spec.concurrency;
     let poll_interval = Duration::from_secs(spec.poll_interval_secs.max(1));
@@ -169,10 +193,26 @@ pub async fn run_engine(
     write_status(&shared).await;
 
     loop {
-        let permit = Arc::clone(&sem)
-            .acquire_owned()
-            .await
-            .map_err(|err| format!("semaphore closed: {err}"))?;
+        if *shutdown.borrow() {
+            break;
+        }
+
+        let permit = tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+                continue;
+            }
+            acquired = Arc::clone(&sem).acquire_owned() => {
+                acquired.map_err(|err| format!("semaphore closed: {err}"))?
+            }
+        };
+
+        if *shutdown.borrow() {
+            drop(permit);
+            break;
+        }
 
         let now = unix_now();
         lease_counter += 1;
@@ -192,26 +232,32 @@ pub async fn run_engine(
 
         let Some(claim) = maybe_claim else {
             drop(permit);
-            // Wait for any in-flight tasks if draining in `--once` mode.
-            if once {
-                let mut joined = Vec::new();
-                std::mem::swap(&mut joined, &mut handles);
-                for h in joined {
-                    let _ = h.await;
-                }
-                // Re-check once in case a completed item unblocked a dependent item.
-                let has_more = {
-                    let store = shared.store.lock().await;
-                    store
-                        .has_ready(&shared.context_id, unix_now())
-                        .map_err(|err| format!("context has_ready failed: {err}"))?
-                };
-                if !has_more {
+            // Drain finished handles and trigger post_batch when idle & >=1 succeeded.
+            let mut joined = Vec::new();
+            std::mem::swap(&mut joined, &mut handles);
+            for h in joined {
+                let _ = h.await;
+            }
+            let has_more = {
+                let store = shared.store.lock().await;
+                store
+                    .has_ready(&shared.context_id, unix_now())
+                    .map_err(|err| format!("context has_ready failed: {err}"))?
+            };
+            if !has_more {
+                maybe_run_post_batch(&shared).await;
+                if once {
                     break;
                 }
-                continue;
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(poll_interval) => {}
+                }
             }
-            tokio::time::sleep(poll_interval).await;
             continue;
         };
 
@@ -230,6 +276,7 @@ pub async fn run_engine(
                 tr.active.retain(|id| id != &item_id);
                 if ok {
                     tr.succeeded += 1;
+                    tr.succeeded_since_post_batch += 1;
                 } else {
                     tr.failed += 1;
                 }
@@ -243,13 +290,65 @@ pub async fn run_engine(
     for h in handles {
         let _ = h.await;
     }
+    maybe_run_post_batch(&shared).await;
     write_status(&shared).await;
 
     let tr = shared.tracker.lock().await;
     Ok(RunSummary {
         succeeded: tr.succeeded,
         failed: tr.failed,
+        post_batch_runs: tr.post_batch_runs,
     })
+}
+
+async fn maybe_run_post_batch(state: &SharedState) {
+    let Some(post_batch) = &state.spec.post_batch else {
+        return;
+    };
+    let should_run = {
+        let tr = state.tracker.lock().await;
+        tr.active.is_empty() && tr.succeeded_since_post_batch > 0
+    };
+    if !should_run {
+        return;
+    }
+    let _guard = state.integrate_lock.lock().await;
+    let timeout = Duration::from_secs(post_batch.timeout_secs);
+    let outcome = state
+        .cmd
+        .run(
+            post_batch.node.as_deref(),
+            post_batch.cwd.as_deref(),
+            &post_batch.argv,
+            timeout,
+        )
+        .await;
+    let ok = matches!(&outcome, Ok(res) if res.ok());
+    if !ok {
+        let msg = match outcome {
+            Ok(res) => format!(
+                "post_batch failed (exit {}): {}",
+                res.exit_code,
+                res.combined_excerpt(400)
+            ),
+            Err(err) => format!("post_batch error: {err}"),
+        };
+        let store = state.store.lock().await;
+        let _ = store.file_inbox(
+            &state.context_id,
+            &format!("runner-{}-post-batch", state.spec.name),
+            &truncate(&msg, 180),
+            Some(&msg),
+            unix_now(),
+        );
+    }
+    {
+        let mut tr = state.tracker.lock().await;
+        tr.succeeded_since_post_batch = 0;
+        tr.post_batch_runs += 1;
+        tr.last_post_batch_ok = Some(ok);
+    }
+    write_status(state).await;
 }
 
 async fn process_claim(state: Arc<SharedState>, claim: Claim) -> bool {
@@ -266,12 +365,31 @@ async fn process_claim(state: Arc<SharedState>, claim: Claim) -> bool {
     vars.insert("prev_error".into(), String::new());
     vars.insert("reply_file".into(), String::new());
 
-    let handle = match state.puppet.acquire(&state.spec.worker).await {
-        Ok(h) => h,
-        Err(err) => {
-            record_failure(&state, &claim, &format!("puppet acquire failed: {err}")).await;
-            return false;
+    let max_acquire = state.spec.acquire_retries.saturating_add(1);
+    let mut handle_opt: Option<PuppetHandle> = None;
+    let mut last_acquire_err = String::new();
+    for attempt in 1..=max_acquire {
+        match state.puppet.acquire(&state.spec.worker).await {
+            Ok(h) => {
+                handle_opt = Some(h);
+                break;
+            }
+            Err(err) => {
+                last_acquire_err = err;
+                if attempt < max_acquire {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
         }
+    }
+    let Some(handle) = handle_opt else {
+        record_failure(
+            &state,
+            &claim,
+            &format!("puppet acquire failed after {max_acquire} attempt(s): {last_acquire_err}"),
+        )
+        .await;
+        return false;
     };
 
     let worktree_val = handle
@@ -493,9 +611,15 @@ async fn write_status(state: &SharedState) {
             submitted: 0,
         })
     };
-    let (active_items, succeeded, failed) = {
+    let (active_items, succeeded, failed, post_batch_runs, last_post_batch_ok) = {
         let tr = state.tracker.lock().await;
-        (tr.active.clone(), tr.succeeded, tr.failed)
+        (
+            tr.active.clone(),
+            tr.succeeded,
+            tr.failed,
+            tr.post_batch_runs,
+            tr.last_post_batch_ok,
+        )
     };
     let status = RunnerStatus {
         spec_name: state.spec.name.clone(),
@@ -505,6 +629,8 @@ async fn write_status(state: &SharedState) {
         active_items,
         succeeded,
         failed,
+        post_batch_runs,
+        last_post_batch_ok,
     };
     let _ = write_json_atomic(path, &status);
 }
@@ -727,7 +853,14 @@ integrate {{
         )
         .await?;
 
-        assert_eq!(summary, RunSummary { succeeded: 3, failed: 0 });
+        assert_eq!(
+            summary,
+            RunSummary {
+                succeeded: 3,
+                failed: 0,
+                post_batch_runs: 0,
+            }
+        );
         assert_eq!(puppet.acquired.load(Ordering::SeqCst), 3);
         assert_eq!(puppet.released.load(Ordering::SeqCst), 3);
         // 1st verify failed once -> retried in-place -> 4 total verify calls, 3 integrates.
@@ -769,7 +902,14 @@ integrate {{
         )
         .await?;
 
-        assert_eq!(summary, RunSummary { succeeded: 0, failed: 1 });
+        assert_eq!(
+            summary,
+            RunSummary {
+                succeeded: 0,
+                failed: 1,
+                post_batch_runs: 0,
+            }
+        );
         assert_eq!(puppet.acquired.load(Ordering::SeqCst), 1);
         assert_eq!(puppet.released.load(Ordering::SeqCst), 1);
         assert_eq!(cmd.integrate_calls.load(Ordering::SeqCst), 0);
@@ -778,6 +918,152 @@ integrate {{
         let inbox = reopened.inbox(&ctx)?;
         assert_eq!(inbox.len(), 1);
         assert!(inbox[0].line.contains("kudo-runner failed item"));
+        Ok(())
+    }
+
+    struct FlakyAcquirePuppet {
+        fail_first: AtomicUsize,
+        acquired: AtomicUsize,
+        released: AtomicUsize,
+    }
+
+    impl PuppetDriver for FlakyAcquirePuppet {
+        fn acquire<'a>(
+            &'a self,
+            worker: &'a WorkerSpec,
+        ) -> BoxFuture<'a, Result<PuppetHandle, String>> {
+            Box::pin(async move {
+                if self
+                    .fail_first
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err("timeout: puppet job did not acknowledge pairing within 90s".into());
+                }
+                let n = self.acquired.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(PuppetHandle {
+                    target: format!("flaky-{n}"),
+                    code: "111111".into(),
+                    job: format!("job-{n}"),
+                    node: worker.node.clone(),
+                    worktree: None,
+                    branch: None,
+                    pooled: false,
+                    owner: None,
+                })
+            })
+        }
+
+        fn prompt<'a>(
+            &'a self,
+            _handle: &'a PuppetHandle,
+            _seq: u64,
+            _prompt: &'a str,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, Result<String, String>> {
+            Box::pin(async move { Ok("ok".into()) })
+        }
+
+        fn release<'a>(&'a self, _handle: &'a PuppetHandle) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.released.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_transient_acquire_and_runs_post_batch_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = ContextStore::init(dir.path())?;
+        let spec = JobSpec::parse(
+            r#"
+name "post-batch-test"
+context "post-batch-ctx"
+concurrency 2
+acquire_retries 1
+worker {
+  node "edger::yolo"
+  variant "claude"
+  cwd "/tmp"
+  prompt_template "Convert {{slug}}"
+}
+post_batch {
+  argv ("rebuild-cmd")
+}
+"#,
+        )?;
+        let ctx = resolve_or_create_context(&store, &spec.context, 1000, true)?;
+        let _ = enqueue_item(&store, &ctx, &spec, r#"{"slug":"s1"}"#, &[], None, 1000)?;
+        let _ = enqueue_item(&store, &ctx, &spec, r#"{"slug":"s2"}"#, &[], None, 1000)?;
+
+        let puppet = Arc::new(FlakyAcquirePuppet {
+            fail_first: AtomicUsize::new(1),
+            acquired: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        });
+        let cmd = Arc::new(FakeCmd::new(false, false));
+
+        let summary = run_engine(
+            spec,
+            ctx,
+            store,
+            Arc::clone(&puppet) as Arc<dyn PuppetDriver>,
+            Arc::clone(&cmd) as Arc<dyn CommandRunner>,
+            None,
+            true,
+        )
+        .await?;
+
+        assert_eq!(
+            summary,
+            RunSummary {
+                succeeded: 2,
+                failed: 0,
+                post_batch_runs: 1,
+            }
+        );
+        assert_eq!(puppet.acquired.load(Ordering::SeqCst), 2);
+        assert_eq!(puppet.released.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_exits_service_mode_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = ContextStore::init(dir.path())?;
+        let spec = test_spec(1, 0)?;
+        let ctx = resolve_or_create_context(&store, &spec.context, 1000, true)?;
+        let puppet = Arc::new(FakePuppet::new());
+        let cmd = Arc::new(FakeCmd::new(false, false));
+        let (tx, rx) = watch::channel(false);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx.send(true);
+        });
+
+        let summary = run_engine_with_shutdown(
+            spec,
+            ctx,
+            store,
+            puppet,
+            cmd,
+            None,
+            false,
+            rx,
+        )
+        .await?;
+        assert_eq!(
+            summary,
+            RunSummary {
+                succeeded: 0,
+                failed: 0,
+                post_batch_runs: 0,
+            }
+        );
         Ok(())
     }
 }

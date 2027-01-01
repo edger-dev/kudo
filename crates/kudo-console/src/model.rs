@@ -54,7 +54,20 @@ pub struct MeasuresView {
     pub inbox_entries: usize,
 }
 
-/// The selected context: its head, trace, and measures.
+/// One inbox / runner-failure entry on a context, with optional one-tap retry payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxRow {
+    pub line: String,
+    pub lease: String,
+    /// Human-readable summary parsed from structured JSON `ask` payloads (e.g. `title — artist`).
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Original item payload to re-enqueue on a one-tap retry, when recoverable.
+    #[serde(default)]
+    pub retry_ask: Option<String>,
+}
+
+/// The selected context: its head, trace, measures, and inbox entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextDetail {
     pub id: String,
@@ -63,6 +76,8 @@ pub struct ContextDetail {
     pub forked: bool,
     pub trace: Vec<TraceRow>,
     pub measures: Option<MeasuresView>,
+    #[serde(default)]
+    pub inbox: Vec<InboxRow>,
 }
 
 /// A remote intake note and its provenance.

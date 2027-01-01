@@ -12,6 +12,7 @@ use crate::template::{self, TemplateError};
 
 pub const DEFAULT_CONCURRENCY: usize = 1;
 pub const DEFAULT_MAX_RETRIES: u32 = 1;
+pub const DEFAULT_ACQUIRE_RETRIES: u32 = 1;
 pub const DEFAULT_CLAIM_TTL_SECS: i64 = 1800;
 pub const DEFAULT_REPLY_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 180;
@@ -22,6 +23,9 @@ fn default_concurrency() -> usize {
 }
 fn default_max_retries() -> u32 {
     DEFAULT_MAX_RETRIES
+}
+fn default_acquire_retries() -> u32 {
+    DEFAULT_ACQUIRE_RETRIES
 }
 fn default_claim_ttl_secs() -> i64 {
     DEFAULT_CLAIM_TTL_SECS
@@ -76,6 +80,19 @@ pub struct IntegrateSpec {
     pub timeout_secs: u64,
 }
 
+/// Optional command run once after >=1 items succeed and the queue drains
+/// (e.g. rebuilding a static songbook or publishing artifacts).
+#[derive(Facet, Debug, Clone, PartialEq, Eq)]
+pub struct PostBatchSpec {
+    pub argv: Vec<String>,
+    #[facet(default)]
+    pub node: Option<String>,
+    #[facet(default)]
+    pub cwd: Option<String>,
+    #[facet(default = default_command_timeout_secs())]
+    pub timeout_secs: u64,
+}
+
 /// A validated declarative batch job specification.
 #[derive(Facet, Debug, Clone, PartialEq, Eq)]
 pub struct JobSpec {
@@ -85,6 +102,8 @@ pub struct JobSpec {
     pub concurrency: usize,
     #[facet(default = default_max_retries())]
     pub max_retries: u32,
+    #[facet(default = default_acquire_retries())]
+    pub acquire_retries: u32,
     #[facet(default = default_claim_ttl_secs())]
     pub claim_ttl_secs: i64,
     #[facet(default = default_reply_timeout_secs())]
@@ -96,6 +115,8 @@ pub struct JobSpec {
     pub verify: Option<VerifySpec>,
     #[facet(default)]
     pub integrate: Option<IntegrateSpec>,
+    #[facet(default)]
+    pub post_batch: Option<PostBatchSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +237,18 @@ impl JobSpec {
             }
             for arg in &integrate.argv {
                 let _ = template::extract_keys(arg)?;
+            }
+        }
+        if let Some(post_batch) = &self.post_batch {
+            if post_batch.argv.is_empty() {
+                return Err(SpecError::Validation(
+                    "`post_batch.argv` must not be empty".into(),
+                ));
+            }
+            if post_batch.timeout_secs == 0 {
+                return Err(SpecError::Validation(
+                    "`post_batch.timeout_secs` must be > 0".into(),
+                ));
             }
         }
         Ok(())
