@@ -20,6 +20,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod events;
 pub mod files;
+pub mod fleet;
 pub mod harness;
 pub mod hub;
 pub mod intake;

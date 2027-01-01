@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"assign","kind":"kin::assign","id":"697607e58bd62007b0f27e82950f08bd0ba44177fa7179ea1bd9a8293afeceb1","hash":"697607e58bd62007b0f27e82950f08bd0ba44177fa7179ea1bd9a8293afeceb1","parents":[],"ts":"2027-01-01T15:26:50.810341Z","author":"YJ Park","provenance":"spec: fleet repo_* and nix_* MCP tools","metadata":{"kin::target_root":"specs"}}
+{"event_kind":"store","kind":"markdown","id":"697607e58bd62007b0f27e82950f08bd0ba44177fa7179ea1bd9a8293afeceb1","hash":"697607e58bd62007b0f27e82950f08bd0ba44177fa7179ea1bd9a8293afeceb1","parents":[],"ts":"2027-01-01T15:26:50.810341Z","author":"YJ Park","provenance":"spec: fleet repo_* and nix_* MCP tools","metadata":{"name":"kudo::spec::fleet-mcp-tools"}}

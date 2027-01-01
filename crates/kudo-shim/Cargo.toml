@@ -28,6 +28,8 @@ serde_json = { workspace = true }
 # engine, so only bytes cross the hub — which is what keeps moco's facet 0.43
 # and hub's 0.50 from ever meeting.
 moco-job = { workspace = true }
+moco-repo = { workspace = true }
+moco-nix = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["process", "io-util"] }

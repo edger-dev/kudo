@@ -24,6 +24,7 @@ use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
 
 use crate::context_tools;
+use crate::fleet::{self, DEFAULT_NIX_CONNECTOR, DEFAULT_REPO_CONNECTOR};
 use crate::hub::HubClient;
 use crate::jobs::{self, DEFAULT_JOB_CONNECTOR};
 use crate::mesh::render_mesh;
@@ -71,6 +72,81 @@ pub struct RulesArgs {
     pub link: Option<String>,
     /// The rules connector's id on that node. Omit for `rules-0`.
     pub connector: Option<String>,
+}
+
+/// Which node's fleet repo connector to inspect.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct FleetNodeArgs {
+    /// The node's registry name, as shown by `nodes`.
+    pub node: String,
+    /// Which link of that node. Omit for the node's default (`stable`).
+    pub link: Option<String>,
+    /// Override the connector id (`repo-0` or `nix-0` by default).
+    pub connector: Option<String>,
+}
+
+/// Fetch one or all tracked repositories on a fleet node.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct RepoFetchArgs {
+    /// The node's registry name, as shown by `nodes`.
+    pub node: String,
+    /// Which link of that node. Omit for the node's default (`stable`).
+    pub link: Option<String>,
+    /// Override the repo connector id (`repo-0` by default).
+    pub connector: Option<String>,
+    /// Tracked repository name (e.g. `flakes`). Omit to fetch all tracked repos.
+    pub name: Option<String>,
+}
+
+/// Guarded fast-forward sync of a tracked repository on a fleet node.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct RepoSyncArgs {
+    /// The node's registry name, as shown by `nodes`.
+    pub node: String,
+    /// Which link of that node. Omit for the node's default (`stable`).
+    pub link: Option<String>,
+    /// Override the repo connector id (`repo-0` by default).
+    pub connector: Option<String>,
+    /// Tracked repository name (e.g. `flakes`).
+    pub name: String,
+    /// Optional target commit SHA or ref. Omit for the tracked upstream branch.
+    pub target_sha: Option<String>,
+    /// Run `fetch` for this repo before merging so fast-forward is a single call.
+    #[serde(default)]
+    pub fetch_first: bool,
+}
+
+/// Start a guarded Nix update job on a fleet node.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct NixUpdateArgs {
+    /// The node's registry name, as shown by `nodes`.
+    pub node: String,
+    /// Which link of that node. Omit for the node's default (`stable`).
+    pub link: Option<String>,
+    /// Override the nix connector id (`nix-0` by default).
+    pub connector: Option<String>,
+    /// Which profile(s) to update: `system`, `home`, or `both`.
+    pub scope: String,
+    /// Optional target commit SHA or flake ref.
+    pub target_sha: Option<String>,
+    /// Build without switching when true (default false).
+    #[serde(default)]
+    pub dry_build_only: bool,
+    /// Optional Tier 2 rollback timer deadline in seconds.
+    pub rollback_timeout_secs: Option<u64>,
+}
+
+/// Confirm an armed Tier 2 Nix rollback timer on a fleet node.
+#[derive(Deserialize, schemars::JsonSchema, Debug)]
+pub struct NixConfirmArgs {
+    /// The node's registry name, as shown by `nodes`.
+    pub node: String,
+    /// Which link of that node. Omit for the node's default (`stable`).
+    pub link: Option<String>,
+    /// Override the nix connector id (`nix-0` by default).
+    pub connector: Option<String>,
+    /// The confirmation token returned by `nix_update`.
+    pub token: String,
 }
 
 /// Start a job this workspace declares.
@@ -945,6 +1021,156 @@ impl ShimServer {
         )
     }
 
+    // implements: 697607e58bd62007b0f27e82950f08bd0ba44177fa7179ea1bd9a8293afeceb1@697607e58bd62007b0f27e82950f08bd0ba44177fa7179ea1bd9a8293afeceb1
+    #[tool(
+        name = "repo_status",
+        description = "Inspect tracked git repositories on a fleet node via its `repo-0` \
+                       connector: branch, HEAD SHA, ahead/behind counts, dirtiness, and \
+                       last error."
+    )]
+    async fn repo_status(
+        &self,
+        Parameters(args): Parameters<FleetNodeArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let connector = args.connector.as_deref().unwrap_or(DEFAULT_REPO_CONNECTOR);
+        reply(
+            fleet::repo_status(&hub, target(&args.node, &args.link), connector)
+                .await
+                .map(|r| fleet::render_repos(&r.repos)),
+        )
+    }
+
+    #[tool(
+        name = "repo_fetch",
+        description = "Run `git fetch` on one or all tracked repositories on a fleet node via \
+                       `repo-0` (using the node's configured proxy_env) and return refreshed \
+                       repository status."
+    )]
+    async fn repo_fetch(
+        &self,
+        Parameters(args): Parameters<RepoFetchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let connector = args.connector.as_deref().unwrap_or(DEFAULT_REPO_CONNECTOR);
+        reply(
+            fleet::repo_fetch(&hub, target(&args.node, &args.link), connector, args.name)
+                .await
+                .map(|r| fleet::render_repos(&r.repos)),
+        )
+    }
+
+    #[tool(
+        name = "repo_sync",
+        description = "Start a guarded fast-forward `git merge --ff-only` job on a fleet \
+                       node's tracked repository via `repo-0`. Set `fetch_first: true` to \
+                       fetch before merging in one call. Follow progress with `job_wait` / \
+                       `job_tail`."
+    )]
+    async fn repo_sync(
+        &self,
+        Parameters(args): Parameters<RepoSyncArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let connector = args.connector.as_deref().unwrap_or(DEFAULT_REPO_CONNECTOR);
+        let name = args.name.clone();
+        reply(
+            fleet::repo_sync(
+                &hub,
+                target(&args.node, &args.link),
+                connector,
+                args.name,
+                args.target_sha,
+                args.fetch_first,
+            )
+            .await
+            .map(|r| fleet::render_sync_reply(&name, &r)),
+        )
+    }
+
+    #[tool(
+        name = "nix_status",
+        description = "Inspect active NixOS / Darwin / Home Manager generations, active \
+                       update job, and any pending rollback timer on a fleet node via `nix-0`."
+    )]
+    async fn nix_status(
+        &self,
+        Parameters(args): Parameters<FleetNodeArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let connector = args.connector.as_deref().unwrap_or(DEFAULT_NIX_CONNECTOR);
+        reply(
+            fleet::nix_status(&hub, target(&args.node, &args.link), connector)
+                .await
+                .map(|r| fleet::render_nix_status(&r)),
+        )
+    }
+
+    #[tool(
+        name = "nix_update",
+        description = "Start a guarded Nix rebuild/switch job on a fleet node via `nix-0` \
+                       (using the node's configured proxy_env). Returns `job_id` and, when \
+                       Tier 2 confirmation is required, `confirm_token` for `nix_confirm`."
+    )]
+    async fn nix_update(
+        &self,
+        Parameters(args): Parameters<NixUpdateArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let scope = match fleet::parse_update_scope(&args.scope) {
+            Ok(scope) => scope,
+            Err(err) => return reply(Err(err)),
+        };
+        let connector = args.connector.as_deref().unwrap_or(DEFAULT_NIX_CONNECTOR);
+        let req = moco_nix::wire::UpdateRequest {
+            target_sha: args.target_sha,
+            scope,
+            dry_build_only: args.dry_build_only,
+            rollback_timeout_secs: args.rollback_timeout_secs,
+        };
+        reply(
+            fleet::nix_update(&hub, target(&args.node, &args.link), connector, req)
+                .await
+                .map(|r| fleet::render_update_reply(&r)),
+        )
+    }
+
+    #[tool(
+        name = "nix_confirm",
+        description = "Confirm an armed Tier 2 Nix rollback timer on a fleet node via `nix-0`, \
+                       disarming automatic rollback."
+    )]
+    async fn nix_confirm(
+        &self,
+        Parameters(args): Parameters<NixConfirmArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let hub = match self.need_hub().await {
+            Ok(hub) => hub,
+            Err(no_hub) => return Ok(no_hub),
+        };
+        let connector = args.connector.as_deref().unwrap_or(DEFAULT_NIX_CONNECTOR);
+        reply(
+            fleet::nix_confirm(&hub, target(&args.node, &args.link), connector, args.token)
+                .await
+                .map(|r| fleet::render_nix_status(&r)),
+        )
+    }
+
     #[tool(
         name = "recipes",
         description = "List a node's own recipes: named commands its manifest declares, each \
@@ -1735,6 +1961,24 @@ mod tests {
                 "{field} is not required: {schema}"
             );
         }
+    }
+
+    #[test]
+    fn fleet_repo_and_nix_tools_are_routed() {
+        let tools = ShimServer::tool_router().list_all();
+        for name in [
+            "repo_status",
+            "repo_fetch",
+            "repo_sync",
+            "nix_status",
+            "nix_update",
+            "nix_confirm",
+        ] {
+            assert!(tools.iter().any(|tool| tool.name == name), "{name}");
+        }
+        let sync = tools.iter().find(|t| t.name == "repo_sync").unwrap();
+        let schema = serde_json::to_value(&*sync.input_schema).unwrap();
+        assert!(schema["properties"]["fetch_first"].is_object(), "{schema}");
     }
 
     #[test]
