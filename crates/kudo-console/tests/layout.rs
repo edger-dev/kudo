@@ -46,6 +46,7 @@ fn sample() -> ConsoleData {
                 seq: 1,
                 line: "lease-start".into(),
             }],
+            inbox: vec![],
         }),
         error: None,
         approvals: vec![],
