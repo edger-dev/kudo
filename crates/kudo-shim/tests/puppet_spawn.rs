@@ -15,6 +15,23 @@ use kudo_shim::jobs::DEFAULT_JOB_CONNECTOR;
 use moco_job::{Caller, JobId, JobRegistry, NodePolicy, RuleSet, SeedConfig};
 use node::Connectors;
 
+async fn wait_for_node(addr: &str, node_name: &str) {
+    let client = kudo_shim::HubClient::dial_consumer(addr).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(topo) = client.topology().await
+            && topo.nodes.iter().any(|n| n.node.0 == node_name)
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node {node_name} never registered on hub {addr}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 // implements: 53bec0e7e328968fe76a65c9c77c36cf5bbba241a5f14c9e6606fd8f1cec12d0
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_cli_starts_discovers_and_pairs_without_screen_scraping() {
@@ -97,6 +114,7 @@ async fn spawn_cli_starts_discovers_and_pairs_without_screen_scraping() {
             .await;
         }
     });
+    wait_for_node(&addr, "alpha").await;
 
     let store = std::env::temp_dir().join(format!(
         "kudo-spawn-{}",
@@ -285,6 +303,7 @@ async fn run_spawn_cli_scenario(
             .await;
         }
     });
+    wait_for_node(&addr, "alpha").await;
 
     let store = std::env::temp_dir().join(format!(
         "kudo-spawn-{}",
